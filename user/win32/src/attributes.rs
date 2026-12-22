@@ -177,10 +177,16 @@ pub(crate) unsafe fn validate(
                 for index in 0..count {
                     let raw = unsafe { item.value.cast::<Handle>().add(index).read_unaligned() };
                     let value = u32::try_from(raw).map_err(|_| 6u32)?;
-                    if value == 0 || value & 3 != 0 || options.handles[..index].contains(&value) {
+                    if value & 3 != 0 || (value != 0 && options.handles[..index].contains(&value)) {
                         return Err(6);
                     }
                     options.handles[index] = value;
+                }
+                // Do not filter null entries. On build 26100 a mixed list
+                // preserves STARTF_USESTDHANDLES values but transfers no objects.
+                // A zero count would instead request unrestricted inheritance.
+                if options.handles[..count].iter().all(|&value| value == 0) {
+                    return Err(87);
                 }
                 options.handle_count = count as u32;
             }

@@ -284,6 +284,7 @@ unsafe fn objects() {
 #[unsafe(no_mangle)]
 pub extern "C" fn start() -> ! {
     unsafe {
+        engine::background_launch();
         strings();
         objects();
         protocols();

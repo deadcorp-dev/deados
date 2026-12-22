@@ -435,6 +435,11 @@ impl Disk {
     }
 }
 impl Block for Disk {
+    // Let retained pages use the same queue batch as candidate writes.
+    fn replacement_pages(&self) -> usize {
+        self.depth.min(deados_kernel::io::storage::READ_GROUP_PAGES)
+    }
+
     fn sectors(&self) -> u64 {
         self.capacity
     }

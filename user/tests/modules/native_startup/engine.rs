@@ -662,3 +662,174 @@ pub(super) unsafe fn run() {
         );
     }
 }
+
+#[link(name = "kernel32", kind = "raw-dylib")]
+unsafe extern "system" {
+    fn InitializeProcThreadAttributeList(
+        list: *mut c_void,
+        count: u32,
+        flags: u32,
+        size: *mut usize,
+    ) -> i32;
+    fn UpdateProcThreadAttribute(
+        list: *mut c_void,
+        flags: u32,
+        key: usize,
+        value: *mut c_void,
+        bytes: usize,
+        previous: *mut c_void,
+        returned: *mut usize,
+    ) -> i32;
+    fn DeleteProcThreadAttributeList(list: *mut c_void);
+}
+
+/// Exercise background launch with the same suspended, extended startup
+/// combination used by desktop applications spawning a helper.
+pub(super) unsafe fn background_launch() {
+    #[repr(C)]
+    struct Extended {
+        startup: StartupInfo,
+        attributes: *mut c_void,
+    }
+    const _: () =
+        assert!(size_of::<Extended>() == 112 && core::mem::offset_of!(Extended, attributes) == 104);
+    unsafe {
+        if *GetCommandLineW() == b'!' as u16 {
+            let console = GetConsoleWindow();
+            check(console.is_null() || IsWindowVisible(console) == 0, 122);
+            let transfer = *GetCommandLineW().add(1) == b'2' as u16;
+            let mut handles = [0usize; 3];
+            for (slot, value) in handles.iter_mut().enumerate() {
+                for i in 0..8 {
+                    let digit = *GetCommandLineW().add(2 + slot * 8 + i) as u32;
+                    *value = (*value << 4)
+                        | char::from_u32(digit).unwrap().to_digit(16).unwrap() as usize;
+                }
+            }
+            let [input, output, excluded] = handles;
+            check(
+                GetStdHandle(-10i32 as u32) as usize == input
+                    && GetStdHandle(-11i32 as u32) as usize == output,
+                132,
+            );
+            check((SetEvent(input as Handle) != 0) == transfer, 130);
+            check((SetEvent(output as Handle) != 0) == transfer, 131);
+            // An omitted numeric slot may have been reused in this process.
+            // Check the original event in the parent.
+            SetEvent(excluded as Handle);
+            ExitProcess(42)
+        }
+        let mut path = [0; 260];
+        let count = GetModuleFileNameW(null_mut(), path.as_mut_ptr(), path.len() as u32);
+        check(count > 0 && count < path.len() as u32, 123);
+        let mut events = [null_mut(); 3];
+        for event in &mut events {
+            *event = CreateEventW(null(), 0, 0, null());
+            check(
+                !event.is_null()
+                    && u32::try_from(*event as usize).is_ok()
+                    && SetHandleInformation(*event, 1, 1) != 0,
+                133,
+            );
+        }
+        let [input, output, excluded] = events;
+        let mut command = [0u16; 27];
+        command[0] = b'!' as u16;
+        for (slot, event) in events.into_iter().enumerate() {
+            for i in 0..8 {
+                command[slot * 8 + 9 - i] =
+                    b"0123456789abcdef"[(event as usize >> (4 * i)) & 15] as u16;
+            }
+        }
+        let mut startup: Extended = core::mem::zeroed();
+        startup.startup.size = size_of::<Extended>() as u32;
+        let mut child: ProcessInformation = core::mem::zeroed();
+        let mut storage = [0usize; 64];
+        startup.attributes = storage.as_mut_ptr().cast();
+        // All-null, valid and mixed lists, in that order. The zero
+        // case still passes three entries to UpdateProcThreadAttribute.
+        for count in [0, 2, 3] {
+            let mut bytes = size_of_val(&storage);
+            let mut selected = [null_mut(); 3];
+            if count != 0 {
+                selected = [input, output, null_mut()];
+                startup.startup.flags = 0x100;
+                startup.startup.standard_input = input;
+                startup.startup.standard_output = output;
+            }
+            check(
+                InitializeProcThreadAttributeList(startup.attributes, 1, 0, &mut bytes) != 0,
+                134,
+            );
+            check(
+                UpdateProcThreadAttribute(
+                    startup.attributes,
+                    0,
+                    0x20002,
+                    selected.as_mut_ptr().cast(),
+                    if count == 2 {
+                        2 * size_of::<Handle>()
+                    } else {
+                        size_of_val(&selected)
+                    },
+                    null_mut(),
+                    null_mut(),
+                ) != 0,
+                135,
+            );
+            let mut text = command;
+            text[1] = b'0' as u16 + count;
+            let created = CreateProcessW(
+                path.as_ptr(),
+                text.as_mut_ptr(),
+                null(),
+                null(),
+                1,
+                0x0800_0000 | 0x80000 | 0x400 | 4,
+                null(),
+                null(),
+                &startup.startup,
+                &mut child,
+            );
+            let error = GetLastError();
+            DeleteProcThreadAttributeList(startup.attributes);
+            if count == 0 {
+                check(created == 0 && error == 87, 136);
+                continue;
+            }
+            check(created != 0, 124);
+            check(
+                child.process_id != 0
+                    && child.thread_id != 0
+                    && WaitForSingleObject(child.process, 0) == 258,
+                125,
+            );
+            check(ResumeThread(child.thread) == 1, 126);
+            check(WaitForSingleObject(child.process, 15000) == 0, 127);
+            let mut status = 0;
+            check(GetExitCodeProcess(child.process, &mut status) != 0, 128);
+            check(
+                status == 42,
+                if (130..=132).contains(&status) {
+                    status
+                } else {
+                    128
+                },
+            );
+            check(
+                CloseHandle(child.thread) != 0 && CloseHandle(child.process) != 0,
+                129,
+            );
+            let expected = if count == 2 { 0 } else { 258 };
+            check(
+                WaitForSingleObject(input, 0) == expected
+                    && WaitForSingleObject(output, 0) == expected,
+                137,
+            );
+            check(WaitForSingleObject(excluded, 0) == 258, 138);
+        }
+        for event in events {
+            check(CloseHandle(event) != 0, 139);
+        }
+    }
+}

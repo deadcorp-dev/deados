@@ -409,6 +409,36 @@ struct EditSource<'a, 'p, P: PatchBytes + ?Sized> {
     disk_bytes: usize,
 }
 impl<P: PatchBytes + ?Sized> ReplacementSource for EditSource<'_, '_, P> {
+    fn fill_window(
+        &mut self,
+        offset: usize,
+        output: &mut [u8],
+        old: &mut dyn FnMut(usize, &mut [u8]) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        let first = offset / PAGE;
+        let pages = output.len() / PAGE;
+        // A run entirely on disk can use one checked read. A resident
+        // baseline, mapped writer, patch or partial page needs composition.
+        if (2..=READ_GROUP_PAGES).contains(&pages)
+            && self.edit.unchanged_pages(offset, output.len())
+            && self.record.cold_run(first, first + pages) == pages
+            && !output
+                .chunks_mut(PAGE)
+                .enumerate()
+                .any(|(i, page)| (self.overlay)(first + i, page))
+        {
+            self.disk_bytes += output.len();
+            self.record.read_disk_run_with(first, pages, output, old)?;
+            self.stamps[first..first + pages]
+                .copy_from_slice(&self.record.stamps()[first..first + pages]);
+            return Ok(());
+        }
+        for (i, page) in output.chunks_mut(PAGE).enumerate() {
+            self.fill(offset + i * PAGE, page, old)?;
+        }
+        Ok(())
+    }
+
     fn fill(
         &mut self,
         offset: usize,

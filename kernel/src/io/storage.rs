@@ -41,7 +41,7 @@ pub trait Block {
         Ok(())
     }
     /// Preferred number of logical pages to group before submitting
-    /// adjacent candidate sectors. Queued transports keep page granularity.
+    /// adjacent candidate sectors and reading retained file data.
     fn replacement_pages(&self) -> usize {
         1
     }
@@ -83,6 +83,20 @@ pub fn check_sectors(capacity: u64, sector: u64, bytes: usize) -> Result<(), Err
 /// metadata or access the newly allocated extent through that reader.
 pub const STREAM_PAGE: usize = 4096;
 pub trait ReplacementSource {
+    /// Compose adjacent pages in the existing staging window. Sources that
+    /// can validate an unchanged run may read it in one request.
+    fn fill_window(
+        &mut self,
+        offset: usize,
+        output: &mut [u8],
+        old: &mut dyn FnMut(usize, &mut [u8]) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        for (i, page) in output.chunks_mut(STREAM_PAGE).enumerate() {
+            self.fill(offset + i * STREAM_PAGE, page, old)?;
+        }
+        Ok(())
+    }
+
     fn fill(
         &mut self,
         offset: usize,
@@ -144,6 +158,17 @@ impl<'a, P: PatchBytes + ?Sized> RangeEdit<'a, P> {
             offset,
             patch,
         })
+    }
+    /// Only complete old pages outside the patch can reuse their stamps.
+    pub fn unchanged_pages(&self, at: usize, bytes: usize) -> bool {
+        at % STREAM_PAGE == 0
+            && bytes % STREAM_PAGE == 0
+            && at.checked_add(bytes).is_some_and(|end| {
+                end <= self.old.min(self.new)
+                    && (self.patch.len() == 0
+                        || end <= self.offset
+                        || at >= self.offset + self.patch.len())
+            })
     }
     /// Return whether this page was edited (or resized). Read the old
     /// *complete* logical page when a retained fragment needs validation.
@@ -228,38 +253,38 @@ pub fn stream_replacement<D: Block>(
     for first in (0..sectors).step_by(per_group) {
         let count = (sectors - first).min(per_group);
         let window = &mut group[..count * SECTOR];
-        for (i, page) in window.chunks_mut(STREAM_PAGE).enumerate() {
-            let at = first * SECTOR + i * STREAM_PAGE;
-            let logical = length.saturating_sub(at).min(page.len());
-            page[logical..].fill(0);
-            if logical != 0 {
-                let mut write_error = None;
-                let result = source.fill(at, &mut page[..logical], &mut |offset, output| {
-                    // The transport may otherwise complete pending writes as
-                    // part of a read. Attribute that failure to the candidate,
-                    // not to the independently published old extent.
-                    if let Err(error) = device.complete_staged_writes() {
-                        write_error = Some(error);
-                        return Err(error);
-                    }
-                    read_old(device, offset, output)
-                });
-                if let Some(error) = write_error {
-                    device.abort_staged_writes();
-                    return Err(StreamError::Device(error));
+        let at = first * SECTOR;
+        let logical = length.saturating_sub(at).min(window.len());
+        window[logical..].fill(0);
+        if logical != 0 {
+            let mut write_error = None;
+            let result = source.fill_window(at, &mut window[..logical], &mut |offset, output| {
+                // The transport may otherwise complete pending writes as
+                // part of a read. Attribute that failure to the candidate,
+                // not to the independently published old extent.
+                if let Err(error) = device.complete_staged_writes() {
+                    write_error = Some(error);
+                    return Err(error);
                 }
-                if let Err(error) = result {
-                    // Retire any already staged candidate writes before the
-                    // owner can cleanly abort and continue using the old file.
-                    if first != 0 {
-                        if let Err(error) = device.flush() {
-                            device.abort_staged_writes();
-                            return Err(StreamError::Device(error));
-                        }
+                read_old(device, offset, output)
+            });
+            if let Some(error) = write_error {
+                device.abort_staged_writes();
+                return Err(StreamError::Device(error));
+            }
+            if let Err(error) = result {
+                // Retire any already staged candidate writes before the
+                // owner can cleanly abort and continue using the old file.
+                if first != 0 {
+                    if let Err(error) = device.flush() {
+                        device.abort_staged_writes();
+                        return Err(StreamError::Device(error));
                     }
-                    return Err(StreamError::Source(error));
                 }
-                observe(&page[..logical]);
+                return Err(StreamError::Source(error));
+            }
+            for page in window[..logical].chunks(STREAM_PAGE) {
+                observe(page);
             }
         }
         let mut lbas = [0; MAX_PAGES * STREAM_PAGE / SECTOR];
@@ -636,6 +661,23 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn unchanged_runs_exclude_patch_edges_and_resized_pages() {
+        let n = STREAM_PAGE;
+        let edit = RangeEdit::new(8 * n, 7 * n + 4, 3 * n - 1, b"ab").unwrap();
+        assert!(edit.unchanged_pages(0, 2 * n));
+        assert!(edit.unchanged_pages(4 * n, 3 * n));
+        assert!(!edit.unchanged_pages(0, 3 * n));
+        assert!(!edit.unchanged_pages(3 * n, 2 * n));
+        assert!(!edit.unchanged_pages(4 * n, 4 * n));
+        assert!(!edit.unchanged_pages(1, n));
+        assert!(!edit.unchanged_pages(0, n - 1));
+        assert!(!edit.unchanged_pages(n, usize::MAX - n + 1));
+        let grow = RangeEdit::new(2 * n - 1, 3 * n, 0, &[]).unwrap();
+        assert!(!grow.unchanged_pages(0, 2 * n));
+        assert!(grow.unchanged_pages(0, n));
+    }
+
     #[test]
     fn grouped_replacement_combines_pages_and_splits_at_fragment_and_tail() {
         let mut disk = StagedDisk::new();

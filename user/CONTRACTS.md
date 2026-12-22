@@ -2365,8 +2365,11 @@ external edits to a live mounted image. A separate writable allocation
 bitmap scales with the actual cluster count. Larger volumes retain a
 physical memory loan until their last filesystem reference is retired.
 
-Writes and EOF changes compose candidate data one 4 KiB page at a time.
-USB storage groups up to eight pages into a 32 KiB output window. Other
+Writes and EOF changes compose candidate data in 4 KiB pages.
+USB storage and VirtIO block group up to eight pages into a 32 KiB
+window. A window of unchanged, nonresident full pages can use a
+single checked read when no mapped view supplies newer data. Patches,
+partial pages and resident baselines use per-page composition. Other
 transports keep a single-page window. A source failure discards any
 incomplete window. Unchanged data comes from the old resident cache or the
 admitted old disk extent, with cold pages checked against published CRCs.
@@ -2791,7 +2794,10 @@ cursor. STARTF_USESHOWWINDOW admits SW_HIDE and SW_SHOWNORMAL, supplied on
 the first ShowWindow call and on SW_SHOWDEFAULT. STARTF_USESTDHANDLES supports
 null handles and inheritable handles selected for the child. Output and
 error may refer to a single listed handle. CREATE_SUSPENDED holds the initial thread
-until resume. DETACHED_PROCESS uses the existing detached startup path.
+until resume. DETACHED_PROCESS and CREATE_NO_WINDOW suppress attachment
+to the parent's console. A GUI image never inherits that console.
+Explicit standard handles still use the normal inheritance checks.
+DeadOS does not allocate a separate hidden console for the child.
 The W path accepts a named noninteractive station and desktop of up to
 255 UTF-16 units. The first connection resolves the pair and checks both
 grants. A pending or private desktop cannot display session windows or
@@ -2801,9 +2807,12 @@ With EXTENDED_STARTUPINFO_PRESENT and bInheritHandles set, an explicit
 PROC_THREAD_ATTRIBUTE_HANDLE_LIST selects up to 32 distinct inheritable
 handles. The child retains the same numeric slots, granted access and
 flags for objects supported by DuplicateHandle. A failed transfer unwinds
-earlier copies before cancelling the unpublished process. Without a
-handle list, bInheritHandles selects all inheritable handles within the
-same limit. Unredirected console children can share the parent console.
+earlier copies before cancelling the unpublished process. A mixed list
+of real handles and null entries preserves the supplied standard handle
+numbers but transfers no objects. An all-null list fails with
+ERROR_INVALID_PARAMETER. These null-entry cases are observations on
+Windows build 26100 AMD64. Without a handle list, bInheritHandles
+selects all inheritable handles within the same limit. Unredirected console children can share the parent console.
 PROC_THREAD_ATTRIBUTE_JOB_LIST accepts one job for a parent outside a
 job. Membership is installed before initial dispatch.
 

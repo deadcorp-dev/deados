@@ -41,11 +41,15 @@ def check_interaction(out):
     print("Inspect address.ppm and navigation.ppm for the text and loaded page.")
 
 
-def attach_profile(cmd, folder):
+def attach_profile(cmd, folder, source=None):
     volume = folder / "data.raw"
-    with volume.open("xb") as file:
-        file.truncate(512 * 1024 * 1024)
-    subprocess.run(["mkfs.fat", "-F", "32", "-s", "8", volume], check=True)
+    if source is None:
+        with volume.open("xb") as file:
+            file.truncate(512 * 1024 * 1024)
+        subprocess.run(["mkfs.fat", "-F", "32", "-s", "8", volume], check=True)
+    else:
+        # Never pass the saved profile to QEMU. Even a failed boot can write it.
+        subprocess.run(["cp", "--sparse=always", "--", source, volume], check=True)
     cmd.extend(["-drive", f"file={volume},format=raw,if=none,id=profile",
                 "-device", "virtio-blk-pci,drive=profile,disable-modern=on"])
     return volume
@@ -115,16 +119,21 @@ def exercise(vm, log, out, probe, profile, observe, interact):
         data = log.read_bytes()[start:]
         if not window_activity(data, pid)[1] or re.search(exited, data):
             raise RuntimeError(f"No live Firefox show request. See {out}")
-        send("sendkey ctrl-l 90", 1)
+        send("sendkey ctrl-l 130", 3)
         for key in ["a", "b", "o", "u", "t", "shift-semicolon", "a", "b", "o", "u", "t"]:
-            send(f"sendkey {key} 55")
+            send(f"sendkey {key} 110", .48)
         send(f"screendump {shot}", .7)
         shutil.copyfile(shot, out / "address.ppm")
         send("sendkey ret 80", 10)
         send(f"screendump {shot}", .7)
         shutil.copyfile(shot, out / "navigation.ppm")
         if not re.search(exited, log.read_bytes()[start:]):
-            send("sendkey alt-f4 100", 8)
+            before_close = log.stat().st_size
+            send("sendkey alt-f4 100", 15)
+            destroyed = re.findall(rb"window destroyed role=4 pid=" + pid + rb" hwnd=(\d+)",
+                                   log.read_bytes()[before_close:])
+            if destroyed:
+                print(f"Firefox destroyed {len(destroyed)} window(s) after Alt+F4.")
             send(f"screendump {shot}", .7)
             shutil.copyfile(shot, out / "close.ppm")
     data = log.read_bytes()[start:]
@@ -156,12 +165,23 @@ def main():
                           help="Use a disposable FAT32 profile on D: with DOSFS on C:")
     profiles.add_argument("--profile", action="store_const", const=r"c:\profile",
                           help="Use an explicit profile on a disposable DOSFS disk")
+    profiles.add_argument("--profile-image", type=Path,
+                          help="Boot a disposable copy of a previous test's profile.raw on D:")
+    parser.add_argument("--keep-profile", action="store_true",
+                        help="Save the FAT32 disk after QEMU stops for another test boot")
+    parser.add_argument("--cpus", type=int, choices=[1, 2], default=2)
     parser.add_argument("--observe", type=int, default=45,
                         help="Seconds to observe Firefox after loading XUL")
     parser.add_argument("--interact", action="store_true",
                         help="After a show request, capture Ctrl+L, about:about and Alt+F4")
     parser.add_argument("--kvm", action="store_true")
     args = parser.parse_args()
+    if args.profile_image:
+        if not args.profile_image.is_file() or args.profile_image.stat().st_size != 512 * 1024 * 1024:
+            parser.error("Expected a 512 MiB raw test profile image")
+        args.profile = r"d:\profile"
+    if args.keep_profile and args.profile != r"d:\profile":
+        parser.error("--keep-profile requires --fat-profile or --profile-image")
     if args.observe < 1:
         parser.error("--observe must be positive")
     for path in (args.core / "firefox.exe", args.core / "xul.dll", args.ucrt):
@@ -187,14 +207,14 @@ def main():
                         "--fixture-tree", tree, "--output", iso], check=True)
         cmd = guest(iso, log, args.kvm, desktop=True)
         cmd[cmd.index("-m") + 1] = "4G"
-        cmd[cmd.index("-smp") + 1] = "2"
+        cmd[cmd.index("-smp") + 1] = str(args.cpus)
         cmd.extend(["-device", "qemu-xhci,id=hc", "-device", "usb-kbd", "-device", "usb-mouse"])
         volume = None
         if args.profile:
             disk = create(folder / "profile.raw", files=30)
             cmd.extend(["-drive", f"file={disk},format=raw,if=ide,index=0"])
             if args.profile.startswith("d:"):
-                volume = attach_profile(cmd, folder)
+                volume = attach_profile(cmd, folder, args.profile_image)
         with subprocess.Popen(cmd, cwd=folder, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL) as vm:
             try:
                 exercise(vm, log, out, args.probe, args.profile, args.observe, args.interact)
@@ -210,6 +230,8 @@ def main():
                     shutil.copyfile(log, out / "serial.log")
         if volume:
             # Read the profile only after QEMU has released the disk.
+            if args.keep_profile:
+                subprocess.run(["cp", "--sparse=always", volume, out / "profile.raw"], check=True)
             listing = subprocess.run(["mdir", "-b", "-i", volume, "::/profile"],
                                      stdout=subprocess.PIPE, check=True).stdout
             (out / "profile.txt").write_bytes(listing)

@@ -2461,8 +2461,9 @@ impl World {
             use deados_kernel::process::startup;
             ((startup::PARAMETERS - startup::BASE) as usize, deados_parameters::PointerWidth::Bits64)
         };
-        // Inheritance preserves numeric handle values. Only publish these
-        // parameters if all transfers into the child succeed below.
+        // Standard stream values are startup data. Windows build 26100
+        // preserves these numbers even when a null in the explicit handle
+        // list prevents the corresponding objects from being inherited.
         for (field, index) in width.standard_offsets().into_iter().zip(options.standard) {
             if index != 0 {
                 let handle = options.handles.get(usize::from(index) - 1).ok_or(87u32)?;
@@ -2682,9 +2683,9 @@ impl World {
                 return Err(8);
             }
         };
-        if let Some(parent) = parent && options.handle_count != 0 {
+        let list = &options.handles[..options.handle_count as usize];
+        if let Some(parent) = parent && !list.is_empty() && !list.contains(&0) {
             self.process_refs[slot] = Some(reference);
-            let list = &options.handles[..options.handle_count as usize];
             let inherited = self.inherit_handles(parent, slot, list);
             reference = self.process_refs[slot].take().unwrap();
             if let Err(error) = inherited {

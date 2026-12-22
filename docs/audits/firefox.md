@@ -23,7 +23,61 @@ In a separate run, 55 seconds after XUL loaded, the test moved the
 pointer to (416, 88) inside the address bar and clicked before repeating
 the keyboard sequence. The pointer moved, but no caret or text appeared.
 The captures after typing, Enter and Alt+F4 matched the post-click
-capture byte for byte. The cause of the stalled UI remains unresolved.
+capture byte for byte.
+
+## Profile I/O and input
+
+A longer single-vCPU run showed the main thread continuing through
+JavaScript compilation after the toolbar appeared. Repeated samples
+then showed WriteFile with Mozilla stack candidates in Places database
+initialization and SQLite transactions. The stopped guest had a 5 MiB
+places.sqlite and a 5 MiB favicons.sqlite. Each short update previously
+read and wrote the entire cold file in individual 4 KiB steps.
+
+On a disposable 512 MiB FAT32 VirtIO disk, a fixed guest probe opened
+a 5 MiB file containing a repeating 0..255 pattern, waited 1.4 seconds
+and wrote 32 KiB of 0x35 at each of 24 successive 64 KiB boundaries.
+GetTickCount64 around the writes and FlushFileBuffers measured 18,693 ms
+before and 3,248 ms after grouping retained reads and staged writes
+and using table-based CRC-32. The complete files extracted with mcopy
+after QEMU exit matched the expected bytes. These are individual KVM
+runs, not browser launch times. SQLite integrity_check returned ok for
+Places, favicons and cookies on extracted copies with their journals
+before and after the change.
+
+With a disposable copy of a previous guest profile, temporary USER
+logging showed the main Firefox thread retrieving Ctrl+L, the letter
+keys and Enter. In the 128-second run Alt+F4 hid and destroyed the
+shown window. The desktop reappeared, but the taskbar item remained
+and no clean process exit was observed. The address and navigation
+captures stayed unchanged. The reused profile showed an incomplete
+toolbar with a separate system caption. These runs used one vCPU
+after two diagnostic boots stopped at the secondary CPU work check.
+
+On a further repeat with a 125-second observation period, Alt+F4
+destroyed five remaining windows. The initial process returned zero
+and retired its mappings. The taskbar still showed Mozilla Firefox at
+capture time. The three extracted SQLite databases passed integrity
+checks. A 95-second run destroyed two windows and did not show an exit
+within the observation period. Neither run showed address entry.
+
+The same diagnostic runs recorded a suspended CreateProcess call
+with flags 0x08080404 and STARTF_USESTDHANDLES. It specified two
+nonzero handles followed by a null slot in both the startup data
+and PROC_THREAD_ATTRIBUTE_HANDLE_LIST. The provider rejected the
+third list entry with ERROR_INVALID_HANDLE. The trace did not identify
+the helper's role.
+
+On the rebuilt guest without diagnostic logging, the 125-second
+repeat reached import resolution for crashreporter.exe. The browser
+process received error 127 because KERNEL32.GetProcessWorkingSetSize
+was missing. No exception was logged for the browser. The reason for
+launching the reporter and any connection to navigation remain unknown.
+The initial, address and navigation captures were byte identical.
+Alt+F4 destroyed five windows, the initial process and the other
+Mozilla process exited with status zero and retired their mappings,
+and the taskbar item remained in the capture. Places, favicons and
+cookies passed integrity_check on the stopped guest's profile copy.
 
 ## Earlier failures
 
@@ -155,14 +209,18 @@ TMPDIR=/dev/shm python3 -B scripts/verify_firefox.py \
     --probe target/firefox/probe/probe.exe --kvm --fat-profile --observe 75 --interact
 ```
 
-The check boots an offline QEMU guest with two CPUs, 4 GiB RAM, standard
+The check defaults to an offline QEMU guest with two CPUs, 4 GiB RAM, standard
 VGA and xHCI input. It uses a fresh ISO and no host profile. The
 `--fat-profile` option requires mkfs.fat and mdir. It attaches a 30-record
 DOSFS disk on C: and a disposable 512 MiB VirtIO FAT32 volume on D:,
 passes `-profile D:\profile` and checks for prefs.js and compatibility.ini
 after QEMU stops. The file listing is saved as profile.txt. The smaller
 `--profile` configuration keeps the profile on C: and omits the FAT32
-disk. Omitting both options boots without a data disk.
+disk. Omitting the profile options boots without a data disk.
+For a repeat launch use --fat-profile --keep-profile, then pass the
+saved profile.raw via --profile-image on a separate run. Only the copy
+is attached. The saved disk reflects a VM stop and can require recovery.
+Use --cpus 1 to test a single-vCPU guest.
 
 It launches both programs through Run. The load check requires the
 optional probe to exit zero when supplied and Firefox to load NSS and
@@ -183,7 +241,7 @@ this failure. Changed pixels still require visual review.
 
 The unchanged probe exited zero on non-elevated Windows 11 build 26100
 AMD64 and in the DeadOS guest. The tested probe SHA-256 was
-`352769D3D14081192908C0BD50968B8A40A877871E6B79901A4A00495D1DADE9`.
+`2BCAAA6E6F0C560CA951C886C966183225D4A8DCFB1BC0FBB7217E6FA53F70CA`.
 Failure codes cover individual checks.
 
 | Exit codes | Checks |
@@ -207,6 +265,24 @@ Failure codes cover individual checks.
 | 111-115 | Connected state, direct proxy sizing and output, short buffer clearing and invalid option |
 | 116-119 | Resolve NtQueryObject to an executable page in NTDLL, query a live event through that address and release it |
 | 120-121 | Maximize and restore, checking synchronous window position, visibility, size state and client dimensions |
+| 122-129 | Create a suspended helper with extended startup data and CREATE_NO_WINDOW, check for no visible console, resume, wait, verify exit code and close handles |
+| 130-139 | Compare standard handle values, event transfers and exclusion, all-null rejection, mixed lists, attribute storage and event cleanup |
+
+The first background launch probe failed at 124 before admitting
+CREATE_NO_WINDOW. The expanded probe failed at 136 on the old runtime.
+On the updated guest and Windows, both children returned 42 and the
+parent returned zero. The test checks console visibility. An earlier
+Windows check expecting null standard error failed. DeadOS does not
+reproduce the hidden console's default stream assignment.
+
+Microsoft documents [inheritable handles and exclusion of pseudo handles](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-updateprocthreadattribute).
+The following results are specific to the tested build. An all-null
+list failed at process creation with error 87. With two inheritable
+events, the child signaled both. Adding a third null entry preserved
+the two standard handle numbers but neither event could be signaled.
+In both cases an omitted inheritable event remained unsignaled.
+Filtering out the null would have transferred objects that Windows
+did not transfer.
 
 The network checks assume a direct connection or an offline desktop.
 The reference host reported LAN and RAS installed, and a three-character
@@ -215,11 +291,11 @@ adapter. On Windows build 26100 a short 23-byte proxy query cleared all
 23 bytes, preserved the following byte and reported 24 required. The
 initial probe incorrectly expected unchanged bytes.
 
-The Windows-hosted library suite passed 908 tests with 18 ignored.
-The AMD64 PE contract check passed. The I386 runtime also built with
-the updated providers. Firefox itself was tested only on AMD64.
+The Windows-hosted library suite passed 910 tests with 18 ignored.
+Firefox itself was tested only on AMD64.
 
-References include the Windows SDK declarations, the
+References include the Windows SDK declarations,
+[process creation flags](https://learn.microsoft.com/en-us/windows/win32/procthread/process-creation-flags), the
 [PE export address table](https://learn.microsoft.com/en-us/windows/win32/debug/pe-format#export-address-table),
 [WM_WINDOWPOSCHANGED](https://learn.microsoft.com/en-us/windows/win32/winmsg/wm-windowposchanged)
 and Microsoft documentation

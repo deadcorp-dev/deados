@@ -813,8 +813,12 @@ unsafe fn create_process(
     unsafe {
         let extended = flags & 0x80000 != 0;
         let suspended = u32::from(flags & 4 != 0);
-        let detached = u8::from(flags & 8 != 0);
-        let flags = flags & !0x8000c;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        // The desktop only attaches console images to the parent's
+        // console. Both flags suppress that attachment. Explicit standard
+        // handles still follow STARTF_USESTDHANDLES below.
+        let detached = u8::from(flags & (8 | CREATE_NO_WINDOW) != 0);
+        let flags = flags & !(0x8000c | CREATE_NO_WINDOW);
         if !process_attributes.is_null()
             || !thread_attributes.is_null()
             || flags & !(0x400 | deados_abi::PRIORITY_CLASS_MASK) != 0

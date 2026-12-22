@@ -55,12 +55,35 @@ fn u32_at(bytes: &[u8], at: usize) -> u32 {
 fn u64_at(bytes: &[u8], at: usize) -> u64 {
     u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap())
 }
-fn update(mut crc: u32, bytes: &[u8]) -> u32 {
-    for &byte in bytes {
-        crc ^= u32::from(byte);
-        for _ in 0..8 {
-            crc = (crc >> 1) ^ (0xedb88320 & 0u32.wrapping_sub(crc & 1));
+// The volume cache checks each cold page during file replacement.
+// Precompute the same reflected CRC-32 recurrence for four byte positions.
+const CRC: [[u32; 256]; 4] = {
+    let mut table = [[0; 256]; 4];
+    let mut i = 0;
+    while i < 256 {
+        let mut crc = i as u32;
+        let mut n = 0;
+        while n < 4 {
+            let mut bit = 0;
+            while bit < 8 {
+                crc = (crc >> 1) ^ (0xedb88320 & 0u32.wrapping_sub(crc & 1));
+                bit += 1;
+            }
+            table[n][i] = crc;
+            n += 1;
         }
+        i += 1;
+    }
+    table
+};
+fn update(mut crc: u32, bytes: &[u8]) -> u32 {
+    let (words, tail) = bytes.as_chunks::<4>();
+    for &word in words {
+        let [a, b, c, d] = (crc ^ u32::from_le_bytes(word)).to_le_bytes();
+        crc = CRC[3][a as usize] ^ CRC[2][b as usize] ^ CRC[1][c as usize] ^ CRC[0][d as usize];
+    }
+    for &byte in tail {
+        crc = (crc >> 8) ^ CRC[0][(crc as u8 ^ byte) as usize];
     }
     crc
 }
@@ -682,6 +705,26 @@ impl<'a, D: Block> Store<'a, D> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn page_checksums_match_bitwise_crc_across_stream_boundaries() {
+        assert_eq!(checksum(b"123456789"), 0xcbf43926);
+        let data: [u8; 4099] = core::array::from_fn(|i| (i ^ (i >> 3)) as u8);
+        let mut reference = u32::MAX;
+        for (i, &byte) in data.iter().enumerate() {
+            reference ^= u32::from(byte);
+            for _ in 0..8 {
+                reference = (reference >> 1) ^ (0xedb88320 & 0u32.wrapping_sub(reference & 1));
+            }
+            if i < 10 || i >= 4095 {
+                for split in 0..=(i + 1).min(7) {
+                    let part = update(u32::MAX, &data[..split]);
+                    assert_eq!(update(part, &data[split..=i]), reference);
+                }
+            }
+        }
+    }
+
     extern crate std;
     use std::{boxed::Box, collections::BTreeMap};
     #[derive(Default)]
