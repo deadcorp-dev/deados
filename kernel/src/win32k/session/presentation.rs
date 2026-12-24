@@ -16,6 +16,13 @@ pub struct DirectClient {
     pub region: Region,
 }
 
+impl DirectClient {
+    /// Successive paints can have different DCs for the same scanout.
+    pub fn same_target(self, next: Self) -> bool {
+        self.owner == next.owner && self.window == next.window && self.region == next.region
+    }
+}
+
 /// First window check that requires ordinary desktop composition.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SwapBlock {
@@ -46,12 +53,18 @@ impl Session<'_> {
     /// must still restore before publishing any resulting desktop change.
     pub fn retain_direct_input(
         &self,
-        client: DirectClient,
+        front: Option<DirectClient>,
+        staged: Option<DirectClient>,
         cursor: &Cursor,
         event: Event,
-        published_only: bool,
     ) -> bool {
-        if !self.clean_frame()
+        let Some(client) = front.or(staged) else {
+            return false;
+        };
+        if front
+            .zip(staged)
+            .is_some_and(|(old, next)| !old.same_target(next))
+            || !self.clean_frame()
             || self.buttons != 0
             || self.capture != 0
             || self.drag.is_some()
@@ -66,9 +79,9 @@ impl Session<'_> {
             // Cursor hide and show flush separately. A jump across the
             // client only touches the two endpoint rectangles.
             Event::Pointer(p) if p.buttons == 0 && !p.x_overflow && !p.y_overflow => {
-                // Only a published color can erase a moving glyph.
-                // A staged paint still requires disjoint endpoints.
-                if published_only {
+                // The cursor reads the last published color. Staging
+                // captures draw inputs without replacing that color.
+                if front.is_some() {
                     return true;
                 }
                 let next = cursor.relative_position(i32::from(p.dx), -i32::from(p.dy));

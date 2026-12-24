@@ -1950,6 +1950,47 @@ float4 rgbRead(Varyings v) : SV_Target {
     return image.Load(int3(v.position.xy,0));
 }
 
+Texture1D<float4> lineImage : register(t2);
+Texture1DArray<float4> lineArray : register(t2);
+float4 lineDirect(Varyings v) : SV_Target {
+    return lineImage.Sample(filtering, v.color.y);
+}
+float4 lineLevel(Varyings v) : SV_Target {
+    return lineImage.SampleLevel(filtering, v.color.x, 0);
+}
+float4 lineLoad(Varyings v) : SV_Target {
+    return lineImage.Load(int2(uint(v.position.x),0), -1);
+}
+float4 lineFetch(Varyings v) : SV_Target {
+    return lineArray.Load(int3(uint(v.position.x),1,0), 1);
+}
+float4 lineInfo(Varyings v) : SV_Target {
+    uint width, layers, levels;
+    lineArray.GetDimensions(uint(v.position.x), width, layers, levels);
+    return float4(width, layers, levels, 255) / 255.0;
+}
+float4 lineGrad(Varyings v) : SV_Target {
+    return lineArray.SampleGrad(filtering, float2(0.25, 1.25), 0.25, 0, 1);
+}
+float4 lineAuto(Varyings v) : SV_Target {
+    return lineArray.Sample(filtering, float2(v.color.x, v.color.y*10-2.5));
+}
+
+Texture3D<float4> volumeImage : register(t2);
+float4 volumeLoad(Varyings v) : SV_Target {
+    return volumeImage.Load(int4(uint(v.position.x),0,3,0),int3(0,0,-1));
+}
+float4 volumeLevel(Varyings v) : SV_Target {
+    return volumeImage.SampleLevel(filtering, float3(0.5, 0.5, v.color.x), 0);
+}
+float4 volumeGrad(Varyings v) : SV_Target {
+    return volumeImage.SampleGrad(filtering, float3(0.25, 0.5, 0.125),
+                                  float3(0,0,0.25), float3(0,0,0), int3(0,0,1));
+}
+float4 volumeAuto(Varyings v) : SV_Target {
+    return volumeImage.Sample(filtering, float3(0.25,0.5,v.color.x));
+}
+
 TextureCube<float4> environment : register(t2);
 cbuffer CubeDirections : register(b1) { float4 directions[24]; };
 

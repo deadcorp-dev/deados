@@ -108,15 +108,10 @@ impl Format {
     }
 
     pub fn range(self, bytes: usize, first: u32, count: u32) -> Option<core::ops::Range<usize>> {
-        let width = self.bytes as usize;
-        let end = first.checked_add(count)? as usize;
-        if count == 0 || end > bytes / width {
-            return None;
-        }
-        Some(first as usize * width..end * width)
+        BufferLayout::Typed(self).range(bytes, first, count)
     }
 
-    fn kind(self) -> BufferKind {
+    pub(crate) fn kind(self) -> BufferKind {
         use Encoding::*;
         match self.encoding {
             Uint32 | Uint16 | Uint8 | Rgb10A2Uint => BufferKind::Uint,
@@ -194,33 +189,104 @@ pub(crate) enum BufferKind {
     Float,
     Sint,
     Uint,
+    Raw,
+    Structured(u16),
+}
+
+pub(crate) fn structure_stride(stride: u32) -> Option<u16> {
+    (stride % 4 == 0 && (4..=2048).contains(&stride)).then_some(stride as u16)
 }
 
 #[derive(Clone, Copy)]
-pub(crate) struct TypedBuffer<'a> {
-    format: Format,
-    data: &'a [u8],
+pub(crate) enum BufferLayout {
+    Typed(Format),
+    Raw,
+    Structured(u16),
 }
 
-impl<'a> TypedBuffer<'a> {
+impl BufferLayout {
+    pub fn untyped(kind: BufferKind) -> Option<Self> {
+        match kind {
+            BufferKind::Raw => Some(Self::Raw),
+            BufferKind::Structured(stride) => Some(Self::Structured(stride)),
+            _ => None,
+        }
+    }
+
+    pub fn kind(self) -> BufferKind {
+        match self {
+            Self::Typed(format) => format.kind(),
+            Self::Raw => BufferKind::Raw,
+            Self::Structured(stride) => BufferKind::Structured(stride),
+        }
+    }
+
+    pub fn width(self) -> usize {
+        match self {
+            Self::Typed(format) => format.bytes as usize,
+            Self::Raw => 4,
+            Self::Structured(stride) => usize::from(stride),
+        }
+    }
+
+    pub fn range(self, bytes: usize, first: u32, count: u32) -> Option<core::ops::Range<usize>> {
+        let width = self.width();
+        let end = first.checked_add(count)? as usize;
+        if count == 0 || width == 0 || end > bytes / width {
+            return None;
+        }
+        Some(first as usize * width..end * width)
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct ShaderBuffer<'a> {
+    pub layout: BufferLayout,
+    pub data: &'a [u8],
+}
+
+impl<'a> ShaderBuffer<'a> {
     pub fn new(dxgi: u32, data: &'a [u8], first: u32, count: u32) -> Option<Self> {
         let format = Format::from_dxgi(dxgi)?;
         let range = format.range(data.len(), first, count)?;
         Some(Self {
-            format,
+            layout: BufferLayout::Typed(format),
             data: &data[range],
         })
     }
 
     pub fn kind(self) -> BufferKind {
-        self.format.kind()
+        self.layout.kind()
     }
 
-    pub fn load(self, index: u32) -> [f32; 4] {
-        // A load outside the view must not reach a neighboring element,
-        // even when that element belongs to the same allocation.
-        let offset = (index as usize).saturating_mul(self.format.bytes as usize);
-        self.format.fetch(self.data, offset)
+    pub fn load(self, index: u32, field: u32) -> [f32; 4] {
+        // LD_RAW addresses bytes. LD_STRUCTURED adds a byte offset
+        // inside one record. Limit both to the actual bound slice.
+        let (bytes, offset) = match self.layout {
+            BufferLayout::Typed(format) => {
+                let offset = (index as usize).saturating_mul(format.bytes as usize);
+                return format.fetch(self.data, offset);
+            }
+            BufferLayout::Raw => (self.data, index),
+            BufferLayout::Structured(stride) => {
+                let width = usize::from(stride);
+                let start = (index as usize).saturating_mul(width);
+                let Some(record) = self.data.get(start..).and_then(|b| b.get(..width)) else {
+                    return [0.; 4];
+                };
+                (record, field)
+            }
+        };
+        let mut value = [0.; 4];
+        if offset % 4 == 0
+            && let Some(data) = bytes.get(offset as usize..)
+        {
+            // The raw view boundary applies separately to each component.
+            for (lane, word) in value.iter_mut().zip(data.chunks_exact(4)) {
+                *lane = f32::from_le_bytes(word.try_into().unwrap());
+            }
+        }
+        value
     }
 }
 

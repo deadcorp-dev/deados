@@ -825,7 +825,7 @@ mod tests {
             let client = gui.direct_client(1, dc, &cursor).unwrap();
             assert!(!gui.finish_scanout(1, paint, Ok(true)).unwrap().0);
             let clear = |gui: &Session<'_>, cursor: &Cursor, event| {
-                gui.retain_direct_input(client, cursor, event, false)
+                gui.retain_direct_input(None, Some(client), cursor, event)
             };
             assert!(clear(gui, &cursor, key()));
             assert!(clear(gui, &cursor, pointer(i16::MAX, i16::MIN, 0)));
@@ -842,14 +842,24 @@ mod tests {
             assert!(!clear(gui, &cursor, pointer(right + 20, dy, 0)));
             assert!(!clear(gui, &cursor, pointer(right - 1, dy, 0)));
 
-            assert!(gui.retain_direct_input(client, &cursor, pointer(right - 1, dy, 0), true));
-            assert!(!gui.retain_direct_input(client, &cursor, pointer(right - 1, dy, 1), true));
+            assert!(gui.retain_direct_input(
+                Some(client),
+                None,
+                &cursor,
+                pointer(right - 1, dy, 0)
+            ));
+            assert!(!gui.retain_direct_input(
+                Some(client),
+                None,
+                &cursor,
+                pointer(right - 1, dy, 1)
+            ));
 
             // A staged paint cannot supply the old cursor underlay.
             let (dx, dy) = (i32::from(right - 1), -i32::from(dy));
             cursor.move_relative(&mut display, dx, dy).unwrap();
             assert!(!clear(gui, &cursor, pointer(i16::MAX, 0, 0)));
-            assert!(gui.retain_direct_input(client, &cursor, pointer(i16::MAX, 0, 0), true));
+            assert!(gui.retain_direct_input(Some(client), None, &cursor, pointer(i16::MAX, 0, 0)));
             assert!(clear(gui, &cursor, key()));
             assert_eq!(cursor.move_relative(&mut display, -dx, -dy).unwrap(), (x, y));
 
@@ -864,6 +874,53 @@ mod tests {
             gui.drag = None;
             gui.invalidate_frame();
             assert!(!clear(gui, &cursor, key()));
+        });
+    }
+
+    #[test]
+    fn staged_paint_keeps_the_published_cursor_underlay_until_end_paint() {
+        session(|gui| {
+            let w = window(gui, 1, 20);
+            gui.show(1, w, 5).unwrap();
+            let mut display = RecordingScanout::new();
+            let mut cursor = Cursor::new(320, 240).unwrap();
+            gui.present(&mut display, &mut cursor);
+            let first = gui.acquire_paint_dc(1, w).unwrap();
+            let front = gui.direct_client(1, first, &cursor).unwrap();
+            assert!(!gui.finish_scanout(1, first, Ok(true)).unwrap().0);
+
+            let next = gui.acquire_paint_dc(1, w).unwrap();
+            let paint = gui.paint_client(1, next).unwrap();
+            let (x, y) = cursor.position();
+            let dx = paint.region.x as i16 - x as i16;
+            let dy = y as i16 - paint.region.y as i16;
+            let enter = pointer(dx, dy, 0);
+            let keep = |front, staged, cursor: &Cursor, event| {
+                gui.retain_direct_input(front, staged, cursor, event)
+            };
+            assert!(!keep(None, None, &cursor, enter));
+            assert!(!keep(None, Some(paint), &cursor, enter));
+            assert!(keep(Some(front), Some(paint), &cursor, enter));
+            assert!(!keep(Some(front), Some(paint), &cursor, pointer(dx, dy, 1)));
+            let mut other = paint;
+            other.region.x += 1;
+            assert!(!keep(Some(front), Some(other), &cursor, enter));
+            other = paint;
+            other.window += 1;
+            assert!(!keep(Some(front), Some(other), &cursor, enter));
+            other = paint;
+            other.owner += 1;
+            assert!(!keep(Some(front), Some(other), &cursor, enter));
+
+            let masks = cursor
+                .move_direct(&mut display, front.region, i32::from(dx), -i32::from(dy))
+                .unwrap();
+            assert!(masks.0.is_none() && masks.1.is_some());
+            let leave = pointer(-dx, -dy, 0);
+            assert!(keep(Some(front), Some(paint), &cursor, leave));
+            assert!(!keep(None, Some(paint), &cursor, leave));
+            assert!(gui.paint_client(1, next) == Some(paint));
+            assert!(!gui.finish_scanout(1, next, Ok(true)).unwrap().0);
         });
     }
 

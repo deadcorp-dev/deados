@@ -4,7 +4,7 @@
 use super::super::arithmetic::{
     compare, dot, flush, integer, integer_mad, integer_pair, min_max, root, rounding, saturate,
 };
-use super::super::{Lod, TextureKind, TextureRead, Vector, cube, transcendental};
+use super::super::{Lod, TextureRead, Vector, cube, transcendental};
 use super::{Compute, INPUTS, Operand, Step, TEMPS, Value};
 use alloc::vec::Vec;
 
@@ -54,16 +54,10 @@ impl Lane {
         let kind = p.textures[step.slot]?;
         let float = |arg, i| f32::from_bits(read(arg, i));
         let query = match step.opcode {
-            45 => TextureRead::Load([
-                read(0, 0).wrapping_add_signed(i32::from(step.texel_offset[0])),
-                read(0, 1).wrapping_add_signed(i32::from(step.texel_offset[1])),
-                if kind == TextureKind::Array {
-                    read(0, 2)
-                } else {
-                    0
-                },
-                read(0, 3),
-            ]),
+            45 => {
+                let [x, y, slice] = kind.load_position(|i| read(0, i), step.texel_offset);
+                TextureRead::Load([x, y, slice, read(0, 3)])
+            }
             61 => TextureRead::Dimensions(read(0, 0)),
             72 | 73 => {
                 let coord = cube::Location::new(kind, |i| float(0, i));
@@ -89,7 +83,7 @@ impl Lane {
         };
         let mut v = (work.texture)(step.slot, query);
         if step.opcode == 61 {
-            v = super::super::dimensions(v, step.info_mode);
+            v = super::super::dimensions(v, step.info_mode, kind);
         }
         Some(v.map(f32::to_bits))
     }
@@ -285,7 +279,14 @@ impl Step {
             }
             Some((address / 4) as usize)
         } else {
-            Some(address as usize * self.stride as usize + self.offset as usize)
+            // An out-of-range record must stay out of range on i386.
+            // Leave room for the four component indices in the caller.
+            Some(
+                (address as usize)
+                    .saturating_mul(self.stride as usize)
+                    .saturating_add(self.offset as usize)
+                    .min(usize::MAX - 3),
+            )
         }
     }
 }
@@ -309,18 +310,44 @@ impl Compute {
         constants: &[&[u32]],
         inputs: [&[u32]; INPUTS],
         output: &mut [u32],
+        texture: impl FnMut(usize, TextureRead) -> Vector,
+    ) -> Option<()> {
+        self.dispatch_grid(
+            [groups[0], groups[1], 1],
+            constants,
+            inputs,
+            output,
+            texture,
+        )
+    }
+
+    pub fn valid_grid(&self, groups: [u32; 3]) -> bool {
+        groups.iter().all(|&n| n <= 65535)
+            && (groups.contains(&0)
+                || groups
+                    .into_iter()
+                    .try_fold(self.width * self.height * self.depth, u32::checked_mul)
+                    .is_some_and(|n| n <= 1 << 20))
+    }
+
+    pub fn dispatch_grid(
+        &self,
+        groups: [u32; 3],
+        constants: &[&[u32]],
+        inputs: [&[u32]; INPUTS],
+        output: &mut [u32],
         mut texture: impl FnMut(usize, TextureRead) -> Vector,
     ) -> Option<()> {
-        let [nx, ny] = groups;
-        let size = self.width * self.height;
-        if nx > 65535 || ny > 65535 || (nx * ny).checked_mul(size)? > 1 << 20 {
+        let [nx, ny, nz] = groups;
+        let size = self.width * self.height * self.depth;
+        if !self.valid_grid(groups) {
             return None;
         }
-        if nx == 0 || ny == 0 {
+        if groups.contains(&0) {
             return Some(());
         }
-        // Allocate once per dispatch. Each group owns at most 768 lanes
-        // and 16 bytes of shared storage per lane.
+        // Allocate once per dispatch. SV_GroupIndex increases first
+        // across X, then Y, then Z. Each group gets fresh shared data.
         let mut lanes = Vec::new();
         lanes.try_reserve_exact(size as usize).ok()?;
         for index in 0..size {
@@ -328,7 +355,11 @@ impl Compute {
                 index,
                 id: [0; 3],
                 group: [0; 3],
-                local: [index % self.width, index / self.width, 0],
+                local: [
+                    index % self.width,
+                    index / self.width % self.height,
+                    index / (self.width * self.height),
+                ],
                 temps: [0; TEMPS * 4],
                 budget: 0,
             });
@@ -345,27 +376,29 @@ impl Compute {
             shared,
             budget: 1 << 25,
         };
-        for gy in 0..ny {
-            for gx in 0..nx {
-                work.shared.fill(0);
-                for lane in &mut lanes {
-                    lane.group = [gx, gy, 0];
-                    lane.id = [
-                        gx * self.width + lane.local[0],
-                        gy * self.height + lane.local[1],
-                        0,
-                    ];
-                    lane.budget = 4096;
-                    // The decoder validates definite initialization of all
-                    // temporary components, including at control-flow joins.
-                }
-                let mut start = 0;
-                for end in 0..=self.steps.len() {
-                    if end == self.steps.len() || self.steps[end].opcode == 190 {
-                        for lane in &mut lanes {
-                            lane.phase(self, &mut work, start, end)?;
+        for gz in 0..nz {
+            for gy in 0..ny {
+                for gx in 0..nx {
+                    work.shared.fill(0);
+                    for lane in &mut lanes {
+                        lane.group = [gx, gy, gz];
+                        lane.id = [
+                            gx * self.width + lane.local[0],
+                            gy * self.height + lane.local[1],
+                            gz * self.depth + lane.local[2],
+                        ];
+                        lane.budget = 4096;
+                        // The decoder validates definite initialization of all
+                        // temporary components, including at control-flow joins.
+                    }
+                    let mut start = 0;
+                    for end in 0..=self.steps.len() {
+                        if end == self.steps.len() || self.steps[end].opcode == 190 {
+                            for lane in &mut lanes {
+                                lane.phase(self, &mut work, start, end)?;
+                            }
+                            start = end + 1;
                         }
-                        start = end + 1;
                     }
                 }
             }

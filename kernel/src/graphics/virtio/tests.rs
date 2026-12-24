@@ -128,6 +128,45 @@ fn virgl_lighting_checks_complete_groups_and_reuses_geometry_across_matrix_chang
 }
 
 #[test]
+fn virgl_directional_group_width_and_extra_constants_are_checked() {
+    use deados_abi::graphics::{
+        TRIANGLE_GROUP_WORDS as SHORT, TRIANGLE_GROUPS as MAX, TRIANGLE_MULTI_LIGHT,
+        TRIANGLE_MULTI_WORDS as LONG, triangle_group_words,
+    };
+    let flag = TRIANGLE_MULTI_LIGHT as usize;
+    assert_eq!(triangle_group_words(0), Some(0));
+    for n in 1..=MAX {
+        assert_eq!(triangle_group_words(n), Some(n * SHORT));
+        assert_eq!(triangle_group_words(n | flag), Some(n * LONG));
+    }
+    for n in [MAX + 1, flag, flag | (MAX + 1), flag | 0x10001, usize::MAX] {
+        assert_eq!(triangle_group_words(n), None);
+    }
+    let mut group = [0; LONG];
+    group[0] = 6;
+    group[36] = 1f32.to_bits();
+    group[91] = 1f32.to_bits();
+    group[95] = (-0.5f32).to_bits();
+    assert!(virgl::valid_groups(6, &group));
+    for end in SHORT + 1..LONG {
+        assert!(!virgl::valid_groups(6, &group[..end]));
+    }
+    for (i, bad) in [
+        (41, f32::NAN.to_bits()),
+        (44, 1),
+        (48, 1),
+        (89, f32::INFINITY.to_bits()),
+        (92, 1),
+        (95, 65537f32.to_bits()),
+        (96, 1),
+    ] {
+        let mut bad_group = group;
+        bad_group[i] = bad;
+        assert!(!virgl::valid_groups(6, &bad_group));
+    }
+}
+
+#[test]
 fn virgl_images_pin_exact_levels_and_allow_new_sampler_state() {
     use super::virgl::{ImageHandles, Texture};
     use deados_abi::graphics as op;
@@ -558,11 +597,13 @@ fn virgl_texture_validates_image_extent_sampler_and_exact_pixel_count() {
 #[test]
 fn virgl_full_textured_lighting_packet_fits_and_reuses_all_streams() {
     use super::virgl::{GEOMETRY_BYTES, Geometry, Lighting, PACKET, Readback, Texture};
-    use deados_abi::graphics::{TRIANGLE_GROUP_WORDS, TRIANGLE_GROUPS, TRIANGLE_VERTICES as COUNT};
-    let mut groups = [0; TRIANGLE_GROUPS * TRIANGLE_GROUP_WORDS];
-    for (i, g) in groups.chunks_exact_mut(TRIANGLE_GROUP_WORDS).enumerate() {
+    use deados_abi::graphics::{TRIANGLE_GROUPS, TRIANGLE_MULTI_WORDS, TRIANGLE_VERTICES as COUNT};
+    let mut groups = [0; TRIANGLE_GROUPS * TRIANGLE_MULTI_WORDS];
+    for (i, g) in groups.chunks_exact_mut(TRIANGLE_MULTI_WORDS).enumerate() {
         g[0] = ((i + 1) * COUNT / TRIANGLE_GROUPS) as u32;
         g[36] = 1f32.to_bits();
+        g[91] = 1f32.to_bits();
+        g[95] = (i as f32 * 0.125).to_bits();
     }
     let mut data = vec![0; COUNT * 10];
     for (i, v) in data[..COUNT * 8].chunks_exact_mut(8).enumerate() {
@@ -590,6 +631,14 @@ fn virgl_full_textured_lighting_packet_fits_and_reuses_all_streams() {
                 },
             )
             .unwrap();
+        let stream = &out[8..words];
+        assert!(stream.windows(3).any(|p| p == [0x2001f, 70, 0]));
+        let packets = stream.windows(99).filter(|p| p[..3] == [0x62000c, 0, 0]);
+        assert!(
+            packets
+                .map(|p| &p[3..])
+                .eq(groups.chunks_exact(TRIANGLE_MULTI_WORDS).map(|g| &g[1..]))
+        );
         assert_eq!(cache.stats.vertex_bytes, (COUNT * 40) as u64);
         assert_eq!(cache.stats.indexed, 0);
         assert_eq!(words > data.len(), cache.stats.batches == 1);
@@ -1064,6 +1113,148 @@ fn virgl_second_frame_draws_offscreen_and_blits_from_the_matching_surface() {
 }
 
 #[test]
+fn retained_frame_snapshots_color_before_scanout() {
+    use super::virgl::{
+        Op,
+        Resource::{FrameColor, SecondColor},
+        SIDE, frame,
+    };
+    let screen = Region::full(1024, 768);
+    let dst = Region {
+        x: 200,
+        y: 200,
+        width: 80,
+        height: 64,
+    };
+    let mut packet = [0; 44];
+    let slot = frame::SURFACES - 1;
+    let op = Op::PublishFrame(slot, dst, screen, None);
+    assert_eq!(op.encode(1, &mut packet), Some(44));
+    // Copy exactly the caller's color through the secondary target. The
+    // scanout blit, unlike the copy, reverses the source Y direction.
+    assert_eq!(packet[8], 0x0d0011);
+    assert_eq!(packet[9], SecondColor as u32);
+    assert_eq!(packet[14], frame::surface_resource(slot, false));
+    assert_eq!(&packet[19..22], &[80, 64, 1]);
+    assert_eq!(packet[22], 0x150010);
+    assert_eq!(packet[26], 1);
+    assert_eq!(&packet[29..31], &[200, 504]);
+    assert_eq!(packet[35], SecondColor as u32);
+    assert_eq!(packet[42], (-64i32) as u32);
+    assert!(op.encode(1, &mut packet[..43]).is_none());
+    for (width, height) in [(SIDE + 1, 64), (64, SIDE + 1), (801, 561)] {
+        let client = Region {
+            width,
+            height,
+            ..dst
+        };
+        assert_eq!(
+            Op::PublishFrame(slot, client, screen, None).encode(1, &mut packet),
+            Some(44)
+        );
+        assert_eq!(&packet[19..22], &[width, height, 1]);
+        assert_eq!(packet[9], packet[35]);
+        assert_eq!(packet[9], FrameColor as u32);
+        assert!(
+            Op::Blit(SecondColor, client, screen, None)
+                .encode(1, &mut packet)
+                .is_none()
+        );
+    }
+    for (index, client) in [
+        (frame::SURFACES, dst),
+        (slot, Region { width: 825, ..dst }),
+        (slot, Region { x: u32::MAX, ..dst }),
+        (slot, Region { y: 710, ..dst }),
+        (slot, Region { height: 0, ..dst }),
+    ] {
+        assert!(
+            Op::PublishFrame(index, client, screen, None)
+                .encode(1, &mut packet)
+                .is_none()
+        );
+    }
+}
+
+#[test]
+fn large_frame_snapshot_bounds_backing_transfer_and_cursor_erase() {
+    use super::virgl::{CursorMove, Op, Resource::*, Snapshot, frame};
+    use crate::graphics::present::CursorMask;
+    use deados_abi::graphics::frame::MAX_SIDE;
+
+    let screen = Region::full(1024, 768);
+    let extent = Snapshot::for_screen(screen);
+    assert_eq!(extent.bytes(), 1024 * 768 * 4);
+    for address in [0, 4097, u64::MAX - 4095] {
+        assert!(extent.create(address).is_none());
+    }
+    let id = FrameColor as u32;
+    assert!(id < frame::VBO);
+    let mut packet = [0; 44];
+    let [create, attach, link] = extent.create(0x1_0000_2000).unwrap();
+    assert_eq!(create.encode(1, &mut packet), Some(18));
+    assert_eq!(&packet[6..12], &[id, 2, 1, 10, 1024, 768]);
+    assert_eq!(attach.encode(2, &mut packet), Some(12));
+    assert_eq!(&packet[6..12], &[id, 1, 8192, 1, 1024 * 768 * 4, 0]);
+    assert_eq!(link.encode(3, &mut packet), Some(8));
+    assert_eq!((packet[0], packet[6]), (0x202, id));
+    let client = Region {
+        x: 64,
+        y: 64,
+        width: 801,
+        height: 601,
+    };
+    let (read, bytes) = extent.read(client).unwrap();
+    assert_eq!(bytes, 801 * 601 * 4);
+    assert_eq!(read.encode(4, &mut packet), Some(18));
+    assert_eq!(packet[0], 0x206);
+    assert_eq!(
+        &packet[6..18],
+        &[0, 0, 0, 801, 601, 1, 0, 0, id, 0, 3204, 0]
+    );
+    for (w, h) in [(0, 601), (1025, 400), (1, 769), (512, 512)] {
+        assert!(extent.read(Region::full(w, h)).is_none());
+    }
+    let huge = Region::full(4096, 2160);
+    let max = Region::full(MAX_SIDE, MAX_SIDE);
+    let large = Snapshot::for_screen(huge);
+    assert_eq!(large.bytes(), 4 * (MAX_SIDE as usize).pow(2));
+    assert_eq!(large.read(max).unwrap().1, large.bytes());
+    assert_eq!(
+        Op::PublishFrame(0, max, huge, None).encode(1, &mut packet),
+        Some(44)
+    );
+    assert!(
+        Op::PublishFrame(0, Region::full(MAX_SIDE + 1, 1), huge, None)
+            .encode(1, &mut packet)
+            .is_none()
+    );
+    let mut old = CursorMask {
+        x: 799,
+        y: 600,
+        ..Default::default()
+    };
+    old.rows[0] = 3;
+    let leave = CursorMove::new(client, screen, Some(&old), None).unwrap();
+    assert_eq!(leave.secondary_color(), FrameColor);
+    assert_eq!(
+        Op::MoveCursor(FrameColor, leave).encode(5, &mut packet),
+        Some(30)
+    );
+    assert_eq!(&packet[15..22], &[863, 103, 0, 2, 1, 1, id]);
+    assert_eq!(&packet[24..30], &[799, 601, 0, 2, u32::MAX, 1]);
+    for source in [Color, SecondColor] {
+        assert!(
+            Op::MoveCursor(source, leave)
+                .encode(5, &mut packet)
+                .is_none()
+        );
+    }
+    old.rows[0] = 7;
+    assert!(CursorMove::new(client, screen, Some(&old), None).is_none());
+}
+
+#[test]
 fn virgl_present_checks_both_planes_and_only_blits_to_scanout() {
     use super::virgl::PACKET;
     use deados_abi::graphics::TRIANGLE_VERTICES;
@@ -1161,6 +1352,23 @@ fn pci_capabilities_are_bounded_and_non_overlapping() {
     let registers = parse(&pci).unwrap();
     assert_eq!(registers.doorbell(3), Some(0x300c));
     assert_eq!(registers.doorbell(1024), None);
+    assert_eq!(registers.capsets, None);
+    let mut device = pci;
+    device[20] = 0x0214_6409;
+    device[25..29].copy_from_slice(&[0x0410_0009, 2, 0x2000, 16]);
+    assert_eq!(parse(&device).unwrap().capsets, Some(0x200c));
+    for (index, value) in [
+        (26, 4),
+        (27, 0),
+        (27, 0x2001),
+        (27, 0x2ffc),
+        (27, 0x4000),
+        (28, 15),
+    ] {
+        let mut bad = device;
+        bad[index] = value;
+        assert_eq!(parse(&bad).unwrap().capsets, None);
+    }
     for (index, value) in [
         (16, 0x0110_4009),
         (16, 0x0110_5109),

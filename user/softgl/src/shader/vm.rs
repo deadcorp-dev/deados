@@ -1,6 +1,7 @@
 //! Local, bounded vector bytecode. A register holds one scalar (splat),
 //! vector or column. Sampler operands refer to texture units, never pointers.
-use crate::texture::Textures;
+use super::ShaderInputs;
+use crate::texture::TextureUnit;
 use alloc::vec::Vec;
 pub(super) type V = [f32; 4];
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -41,12 +42,16 @@ pub(super) enum Builtin {
     Pow,
     Exp2,
     Log2,
-    Int,
     Any,
     All,
     Less,
     Greater,
     Tex,
+    Tex1D,
+    Fetch1D,
+    Size1D,
+    Fetch { ms: bool },
+    Size { ms: bool },
     Shadow { projected: bool, scalar: bool },
     Dx,
     Dy,
@@ -58,8 +63,12 @@ pub(super) enum Op {
     Insert(usize, usize, [u8; 4], usize),
     Index(usize, usize, usize, usize, usize),
     Lane(usize, usize, usize, usize),
+    SizeBuffer(usize, usize),
+    // Destination, sampler, integer index and result component type.
+    FetchBuffer(usize, usize, usize, u32),
     Math(Builtin, usize, [usize; 3], usize),
-    Mat(usize, usize, usize, usize, bool),
+    Integer(super::Word, super::Sign, usize, [usize; 3], usize),
+    Mat(usize, usize, usize, [usize; 2], bool),
     Jump(usize),
     False(usize, usize),
     Call(usize),
@@ -95,7 +104,7 @@ fn sqrt(v: f32) -> f32 {
     out
 }
 #[inline]
-pub(super) fn log2(v: f32) -> f32 {
+pub(crate) fn log2(v: f32) -> f32 {
     if v <= 0. {
         return f32::NEG_INFINITY;
     }
@@ -108,7 +117,7 @@ pub(super) fn log2(v: f32) -> f32 {
             * z
             * (1. + t * (1. / 3. + t * (1. / 5. + t * (1. / 7. + t / 9.))))
 }
-pub(super) fn exp2(v: f32) -> f32 {
+pub(crate) fn exp2(v: f32) -> f32 {
     if v < -126. {
         return 0.;
     }
@@ -151,7 +160,6 @@ pub(super) fn math(op: Builtin, a: V, b: V, c: V, n: usize) -> V {
         Greater => F4::from(a).cmp_gt(F4::from(b)).array(),
         Any => scalar(a[..n].iter().any(|&v| v != 0.)),
         All => scalar(a[..n].iter().all(|&v| v != 0.)),
-        Int => a.map(|x| x as i32 as f32),
         Abs => F4::from(a).abs().array(),
         Sign => a.map(|x| yes(x > 0.) - yes(x < 0.)),
         Min => F4::from(a).min(F4::from(b)).array(),
@@ -236,7 +244,9 @@ pub(super) fn math(op: Builtin, a: V, b: V, c: V, n: usize) -> V {
                 [0.; 4]
             }
         }
-        Dx | Dy | Tex | Shadow { .. } => unreachable!("the caller reads textures and gradients"),
+        Dx | Dy | Tex | Tex1D | Size1D | Fetch1D | Shadow { .. } | Size { .. } | Fetch { .. } => {
+            unreachable!("the caller reads textures and gradients")
+        }
     }
 }
 #[derive(Clone, Copy, Default)]
@@ -260,14 +270,14 @@ impl Machine {
         grad.resize(values.len(), Grad::default());
         Ok(Self { r, grad })
     }
-    pub fn run(&mut self, code: &[Op], textures: &Textures) -> bool {
+    pub fn run(&mut self, code: &[Op], textures: ShaderInputs<'_>) -> bool {
         self.run_impl::<false>(code, textures, None)
     }
 
     pub fn run_sampled(
         &mut self,
         code: &[Op],
-        textures: &Textures,
+        textures: ShaderInputs<'_>,
         samples: Option<(&crate::SampleTiles, usize, usize)>,
         gradients: bool,
     ) -> bool {
@@ -281,10 +291,11 @@ impl Machine {
     fn run_impl<const GRADIENTS: bool>(
         &mut self,
         code: &[Op],
-        textures: &Textures,
+        textures: ShaderInputs<'_>,
         samples: Option<(&crate::SampleTiles, usize, usize)>,
     ) -> bool {
         use crate::simd::F4;
+        let (textures, buffers) = textures;
         let r = &mut self.r;
         let g = &mut self.grad;
         let mut stack = [0; 32];
@@ -395,10 +406,10 @@ impl Machine {
                         };
                     }
                 }
-                Op::Mat(d, m, v, n, transpose) => {
+                Op::Mat(d, m, v, [outputs, n], transpose) => {
                     let val = r[v];
                     let mut o = [0.; 4];
-                    for j in 0..n {
+                    for j in 0..outputs {
                         if transpose {
                             o[j] = dot(r[m + j], val, n)
                         } else {
@@ -407,7 +418,39 @@ impl Machine {
                             }
                         }
                     }
+                    if GRADIENTS {
+                        // Each result is a sum of products. Either the
+                        // matrix or the vector may vary across the triangle.
+                        let mut grad = Grad::default();
+                        for j in 0..outputs {
+                            for k in 0..n {
+                                let (col, row) = if transpose { (m + j, k) } else { (m + k, j) };
+                                grad.x[j] += g[col].x[row] * val[k] + r[col][row] * g[v].x[k];
+                                grad.y[j] += g[col].y[row] * val[k] + r[col][row] * g[v].y[k];
+                            }
+                        }
+                        g[d] = grad;
+                    }
                     r[d] = o;
+                }
+                Op::SizeBuffer(d, a) => {
+                    let width = textures.buffer_size(buffers, r[a][0] as usize);
+                    r[d] = [f32::from_bits(width as u32); 4];
+                }
+                Op::FetchBuffer(d, a, b, component) => {
+                    let unit = r[a][0] as usize;
+                    let index = r[b][0].to_bits() as i32;
+                    let one = if component == super::FLOAT {
+                        1.
+                    } else {
+                        f32::from_bits(1)
+                    };
+                    r[d] = textures
+                        .buffer_fetch(buffers, unit, index, component)
+                        .unwrap_or([0., 0., 0., one]);
+                }
+                Op::Integer(op, sign, d, [a, b, c], n) => {
+                    r[d] = op.eval(sign, r[a], r[b], r[c], n);
                 }
                 Op::Math(op, d, [ia, ib, ic], n) => {
                     use self::Builtin::*;
@@ -447,15 +490,54 @@ impl Machine {
                     r[d] = match op {
                         Dx => g[ia].x,
                         Dy => g[ia].y,
-                        Tex | Shadow { .. } => {
-                            if op == Tex
+                        Size1D | Fetch1D => {
+                            let binding = TextureUnit {
+                                unit: a[0] as usize,
+                                line: true,
+                            };
+                            if op == Size1D {
+                                [textures.explicit_size(binding, b[0] as i32)[0] as f32; 4]
+                            } else {
+                                textures
+                                    .fetch_level(binding, [b[0] as i32, 0], c[0] as i32)
+                                    .unwrap_or([0., 0., 0., 1.])
+                            }
+                        }
+                        Size { ms } => {
+                            let unit = a[0] as usize;
+                            let [w, h] = if ms {
+                                textures.multisample_size(unit)
+                            } else {
+                                textures.explicit_size(unit, b[0] as i32)
+                            };
+                            [w as f32, h as f32, 0., 0.]
+                        }
+                        Fetch { ms } => {
+                            let unit = a[0] as usize;
+                            let xy = [b[0] as i32, b[1] as i32];
+                            // The third argument selects a sample or a level.
+                            // Neither fetch applies filtering or wrapping.
+                            let index = c[0] as i32;
+                            if ms {
+                                textures.fetch_multisample(unit, xy, index)
+                            } else {
+                                textures.fetch_level(unit, xy, index)
+                            }
+                            .unwrap_or([0., 0., 0., 1.])
+                        }
+                        Tex | Tex1D | Shadow { .. } => {
+                            let line = op == Tex1D;
+                            if (op == Tex || line)
                                 && let Some((tiles, x, y)) = samples
                                 && let Some(value) = tiles.color(pc - 1, x, y)
                             {
                                 r[d] = value;
                                 continue;
                             }
-                            let Some(tex) = textures.sampler_at(a[0] as usize) else {
+                            let Some(tex) = textures.sampler_at(TextureUnit {
+                                unit: a[0] as usize,
+                                line,
+                            }) else {
                                 r[d] = [0., 0., 0., 1.];
                                 continue;
                             };
@@ -475,12 +557,16 @@ impl Machine {
                                 r[d] = tex.compare_point(value[0], b[2] / q, scalar);
                                 continue;
                             }
-                            let uv = [b[0] / q, b[1] / q];
+                            let uv = [b[0] / q, if line { 0.5 } else { b[1] / q }];
                             let rho = if tex.needs_footprint() {
                                 let footprint = |v: V| {
                                     let dq = if projected { v[3] } else { 0. };
                                     let x = w * (v[0] - uv[0] * dq) / q;
-                                    let y = h * (v[1] - uv[1] * dq) / q;
+                                    let y = if line {
+                                        0.
+                                    } else {
+                                        h * (v[1] - uv[1] * dq) / q
+                                    };
                                     x * x + y * y
                                 };
                                 footprint(g[ib].x).max(footprint(g[ib].y))

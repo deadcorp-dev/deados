@@ -6,7 +6,7 @@ use super::*;
 use deados_softgl::BlockFormat;
 
 #[derive(Clone, Copy)]
-pub(super) enum Compression {
+pub(in crate::dxgi) enum Compression {
     Rgba8(BlockFormat),
     Bc4,
     Bc5,
@@ -15,7 +15,17 @@ pub(super) enum Compression {
 }
 
 impl Compression {
-    pub(super) fn bytes(self) -> usize {
+    // D3D12 currently requires a typed resource and a matching view.
+    // D3D10/11 also use compression() for typeless storage.
+    pub(in crate::dxgi) fn typed(format: u32) -> Option<Self> {
+        if typeless(format) {
+            None
+        } else {
+            compression(format)
+        }
+    }
+
+    pub(in crate::dxgi) fn bytes(self) -> usize {
         match self {
             Self::Rgba8(fmt) => fmt.bytes(),
             Self::Bc4 | Self::Bc4Signed => 8,
@@ -24,7 +34,7 @@ impl Compression {
     }
 
     // The caller slices one whole physical block, even at a mip edge.
-    fn decode(self, bytes: &[u8]) -> [u32; 16] {
+    pub(in crate::dxgi) fn decode(self, bytes: &[u8]) -> [u32; 16] {
         match self {
             Self::Rgba8(fmt) => fmt.decode(bytes).unwrap().map(u32::from_le_bytes),
             Self::Bc4 => unorm::bc4(bytes.try_into().unwrap()),
@@ -65,7 +75,9 @@ pub(in crate::dxgi::d3d11) unsafe extern "system" fn format_support(
     const BUFFER: u32 = 1;
     const IA_VERTEX_BUFFER: u32 = 2;
     const IA_INDEX_BUFFER: u32 = 4;
+    const TEXTURE1D: u32 = 0x10;
     const TEXTURE2D: u32 = 0x20;
+    const TEXTURE3D: u32 = 0x40;
     const TEXTURECUBE: u32 = 0x80;
     const LOAD: u32 = 0x100;
     const SAMPLE: u32 = 0x200;
@@ -90,7 +102,7 @@ pub(in crate::dxgi::d3d11) unsafe extern "system" fn format_support(
     }
     let flags = match format {
         _ if typeless(format) => TEXTURE2D | TEXTURECUBE | MIP | LOCK,
-        28 | 29 | BGRA | 91 => color,
+        28 | 29 | BGRA | 91 => color | MIP_AUTOGEN,
         A8_UNORM | R8_UNORM | RG8_UNORM | R16_FLOAT | RG16_FLOAT | RG16_UNORM | RGBA16_FLOAT
         | RGBA16_UNORM | RGB10A2 | RG11B10_FLOAT => color | MIP_AUTOGEN,
         D16 | D32 | D24S8 => TEXTURE2D | TEXTURECUBE | DEPTH | MULTISAMPLE_TARGET,
@@ -100,7 +112,13 @@ pub(in crate::dxgi::d3d11) unsafe extern "system" fn format_support(
         _ if buffer != 0 => 0,
         _ => return UNSUPPORTED,
     };
-    unsafe { out.write(flags | buffer) }
+    let volume = if volume_format(format) { TEXTURE3D } else { 0 };
+    let line = if flags & TEXTURE2D != 0 && compression(format).is_none() {
+        TEXTURE1D
+    } else {
+        0
+    };
+    unsafe { out.write(flags | buffer | volume | line) }
     0
 }
 
@@ -122,6 +140,37 @@ impl TextureDesc {
             BC5_TYPELESS => Some(BC5_SNORM),
             _ => None,
         }
+    }
+
+    // Validate before computing native-width offsets. With up to 8192
+    // texels per axis, 16 samples and 512 slices even a legal shape can
+    // overflow a 32-bit process. Include every decoded BC palette.
+    pub(super) fn fits(self, depth: u32, slices: u32) -> bool {
+        let block = compression(self.format);
+        let copies = if self.decoded() {
+            1 + u64::from(self.alternate().is_some())
+        } else {
+            0
+        };
+        let mut bytes = 0u64;
+        for i in 0..self.mips {
+            let t = self.level(i);
+            let w = u64::from(t.width);
+            let h = u64::from(t.height);
+            let plane =
+                (w * h * u64::from(t.samples) * u64::from(t.sample_bytes())).next_multiple_of(4);
+            let n = if let Some(b) = block {
+                let raw = w.div_ceil(4) * h.div_ceil(4) * b.bytes() as u64;
+                raw.next_multiple_of(16) + copies * plane.next_multiple_of(16)
+            } else {
+                (plane * u64::from((depth >> i).max(1))).next_multiple_of(16)
+            };
+            bytes += n * u64::from(slices);
+            if bytes > 512 << 20 {
+                return false;
+            }
+        }
+        true
     }
 
     fn chain_bytes(self) -> usize {
@@ -177,7 +226,8 @@ impl Desc {
     pub(super) fn raw_bytes(self) -> usize {
         match self {
             Self::Buffer(b) => b.bytes as usize,
-            Self::Texture(t) => t.offset_bytes(t.mips) * t.slices as usize,
+            Self::Volume(t) => t.offset_bytes(t.mips),
+            Self::Line(t) | Self::Texture(t) => t.offset_bytes(t.mips) * t.slices as usize,
         }
     }
 

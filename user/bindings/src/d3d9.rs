@@ -42,6 +42,22 @@ pub struct DisplayMode {
 
 #[repr(C)]
 #[derive(Clone, Copy)]
+pub struct DisplayModeEx {
+    pub size: u32,
+    pub mode: DisplayMode,
+    pub scan_line_ordering: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DisplayModeFilter {
+    pub size: u32,
+    pub format: u32,
+    pub scan_line_ordering: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
 pub struct PresentParameters {
     pub back_buffer_width: u32,
     pub back_buffer_height: u32,
@@ -172,7 +188,11 @@ pub struct Light {
 const _: () = {
     assert!(core::mem::size_of::<Light>() == 104);
     assert!(core::mem::offset_of!(Light, direction) == 64);
+    assert!(core::mem::align_of::<Light>() == 4);
+    assert!(core::mem::offset_of!(Light, falloff) == 80);
     assert!(core::mem::offset_of!(Light, attenuation) == 84);
+    assert!(core::mem::offset_of!(Light, theta) == 96);
+    assert!(core::mem::offset_of!(Light, phi) == 100);
 };
 
 #[repr(C)]
@@ -283,6 +303,13 @@ const _: () = {
     assert!(size_of::<Matrix>() == 64);
     assert!(size_of::<Viewport>() == 24);
     assert!(size_of::<DisplayMode>() == 16);
+    assert!(size_of::<DisplayModeEx>() == 24);
+    assert!(align_of::<DisplayModeEx>() == 4);
+    assert!(offset_of!(DisplayModeEx, mode) == 4);
+    assert!(offset_of!(DisplayModeEx, scan_line_ordering) == 20);
+    assert!(size_of::<DisplayModeFilter>() == 12);
+    assert!(offset_of!(DisplayModeFilter, format) == 4);
+    assert!(offset_of!(DisplayModeFilter, scan_line_ordering) == 8);
     assert!(offset_of!(PresentParameters, swap_effect) == 24);
     assert!(offset_of!(PresentParameters, device_window) == if WIDE { 32 } else { 28 });
     assert!(offset_of!(PresentParameters, windowed) == if WIDE { 40 } else { 32 });

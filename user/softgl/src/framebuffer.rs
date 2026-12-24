@@ -1,4 +1,4 @@
-//! Single-sample framebuffer objects. Names belong to a context, while
+//! Framebuffer objects. Names belong to a context, while
 //! image references survive deletion and reuse in inactive containers.
 use super::{
     Context, INVALID_ENUM, INVALID_OPERATION, INVALID_VALUE, OUT_OF_MEMORY, Surface,
@@ -26,6 +26,17 @@ const READ: u32 = 0x8ca8;
 const DRAW: u32 = 0x8ca9;
 const COLOR: u32 = 0x8ce0;
 pub const COLORS: usize = 8;
+pub(crate) const MAX_SAMPLES: i32 = 4;
+
+// A positive request specifies the minimum number of samples. Use the
+// same supported counts for texture and renderbuffer attachments.
+pub(crate) fn storage_samples(request: i32) -> usize {
+    match request {
+        0 => 0,
+        1 | 2 => 2,
+        _ => 4,
+    }
+}
 pub(super) fn color_point(value: u32) -> bool {
     value.wrapping_sub(COLOR) < COLORS as u32
 }
@@ -124,6 +135,10 @@ impl Default for Targets {
 }
 
 impl Targets {
+    pub(super) fn shareable_empty(&self) -> bool {
+        self.buffers.iter().all(|b| b.name == 0)
+    }
+
     fn frame(&mut self, name: u32) -> &mut Frame {
         if name == 0 {
             return &mut self.window;
@@ -244,12 +259,44 @@ impl Context {
             Ok(())
         })
     }
+    // Framebuffer names and attachments are local. Only the attached
+    // storage and the renderbuffer namespace move with the group.
+    pub(super) fn park_attachments(&mut self, add: bool) {
+        let t = &mut self.targets;
+        for a in t
+            .frames
+            .iter()
+            .flat_map(Frame::images)
+            .chain(t.renderbuffer.map(Attachment::Renderbuffer))
+        {
+            match a {
+                Attachment::Empty => (),
+                Attachment::Renderbuffer(i) => {
+                    let n = &mut t.buffers[i].parked;
+                    if add { *n += 1 } else { *n -= 1 }
+                }
+                Attachment::Texture { serial, .. } => self.textures.park_attachment(serial, add),
+            }
+        }
+    }
+
+    pub(super) fn transfer_renderbuffers(&mut self, to: &mut Self, retiring: bool) {
+        core::mem::swap(&mut self.targets.buffers, &mut to.targets.buffers);
+        if retiring {
+            for i in 0..to.targets.buffers.len() {
+                to.release_attachment(Attachment::Renderbuffer(i));
+            }
+        }
+    }
+
     fn release_attachment(&mut self, old: Attachment) {
         match old {
             Attachment::Empty => (),
             Attachment::Texture { serial, .. } => self.release_texture(serial),
             Attachment::Renderbuffer(i) => {
                 if self.targets.buffers[i].deleted
+                    && self.targets.buffers[i].parked == 0
+                    && self.targets.renderbuffer != Some(i)
                     && !self
                         .targets
                         .frames
@@ -261,12 +308,12 @@ impl Context {
             }
         }
     }
-    fn release_texture(&mut self, serial: u64) {
+    pub(super) fn release_texture(&mut self, serial: u64) {
         if !self.targets.frames.iter().any(|f| {
             f.images()
                 .any(|a| matches!(a,Attachment::Texture{serial:s,..} if s==serial))
         }) {
-            self.textures.release_deleted(serial);
+            self.textures.release_deleted(serial, &mut self.buffers);
         }
     }
     pub(super) fn detach_texture(&mut self, serial: u64) {
@@ -303,6 +350,17 @@ impl Context {
         Ok(())
     }
 
+    pub fn framebuffer_texture_1d(
+        &mut self,
+        target: u32,
+        point: u32,
+        kind: u32,
+        name: u32,
+        level: i32,
+    ) {
+        self.framebuffer_texture(target, point, kind, name, level, true);
+    }
+
     pub fn framebuffer_texture_2d(
         &mut self,
         target: u32,
@@ -311,17 +369,36 @@ impl Context {
         name: u32,
         level: i32,
     ) {
+        self.framebuffer_texture(target, point, kind, name, level, false);
+    }
+
+    fn framebuffer_texture(
+        &mut self,
+        target: u32,
+        point: u32,
+        kind: u32,
+        name: u32,
+        level: i32,
+        line: bool,
+    ) {
         self.fb_op(|c| {
             let image = if name == 0 {
                 Attachment::Empty
             } else {
-                if kind != 0xde1 {
+                use crate::texture::{TEXTURE_1D, TEXTURE_2D, TEXTURE_2D_MULTISAMPLE};
+                if !matches!(
+                    (line, kind),
+                    (true, TEXTURE_1D) | (false, TEXTURE_2D | TEXTURE_2D_MULTISAMPLE)
+                ) {
                     return Err(INVALID_ENUM);
                 }
-                if level < 0 || level > MAX_SIZE.ilog2() as i32 {
+                if level < 0
+                    || level > MAX_SIZE.ilog2() as i32
+                    || kind == TEXTURE_2D_MULTISAMPLE && level != 0
+                {
                     return Err(INVALID_VALUE);
                 }
-                let serial = c.textures.serial(name).ok_or(INVALID_OPERATION)?;
+                let serial = c.textures.serial(name, kind).ok_or(INVALID_OPERATION)?;
                 Attachment::Texture {
                     name,
                     serial,
@@ -380,8 +457,11 @@ impl Context {
                     }
                 }
                 (_, 0x8211) => {
-                    // The Windows reference reports FLOAT for either D32F/S8 aspect.
-                    if matches!(c.depth_format(a), 0x8cac | 0x8cad) {
+                    // A packed image has distinct depth and stencil types.
+                    // Querying both at once was rejected above.
+                    if point == STENCIL && c.bits(a, 0x8217) != 0 {
+                        0x1405
+                    } else if matches!(c.depth_format(a), 0x8cac | 0x8cad) {
                         0x1406
                     } else {
                         0x8c17

@@ -31,17 +31,22 @@ pub fn mul(a: Matrix, b: Matrix) -> Matrix {
         core::array::from_fn(|i| r[0] * b[0][i] + r[1] * b[1][i] + r[2] * b[2][i] + r[3] * b[3][i])
     })
 }
-pub fn unit([x, y, z]: [f32; 3]) -> [f32; 3] {
+pub fn length([x, y, z]: [f32; 3]) -> f32 {
     let d = x * x + y * y + z * z;
-    if d == 0. {
-        return [0.; 3];
-    }
     let len: f32;
     // SAFETY: SSE is available on both DeadOS PE targets. Register-only sqrt.
     unsafe {
         core::arch::asm!("sqrtss {0}, {1}",out(xmm_reg) len,in(xmm_reg) d,options(pure,nomem,nostack))
     }
-    [x / len, y / len, z / len]
+    len
+}
+pub fn unit(v: [f32; 3]) -> [f32; 3] {
+    let len = length(v);
+    if len == 0. {
+        [0.; 3]
+    } else {
+        v.map(|x| x / len)
+    }
 }
 pub(super) fn sin(mut x: f32) -> f32 {
     use core::f32::consts::{FRAC_PI_2, PI, TAU};

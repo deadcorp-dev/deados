@@ -4,8 +4,11 @@
 use super::*;
 
 fn length(squared: f32) -> f32 {
+    #[cfg(target_arch = "x86")]
+    use core::arch::x86::{_mm_cvtss_f32, _mm_set_ss, _mm_sqrt_ss};
+    #[cfg(target_arch = "x86_64")]
     use core::arch::x86_64::{_mm_cvtss_f32, _mm_set_ss, _mm_sqrt_ss};
-    // SAFETY: SSE is part of the x64 baseline.
+    // SAFETY: SSE is part of both Windows target baselines.
     unsafe { _mm_cvtss_f32(_mm_sqrt_ss(_mm_set_ss(squared))) }
 }
 

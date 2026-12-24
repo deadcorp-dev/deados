@@ -1,4 +1,4 @@
-//! Indexed uniform bindings and reflection for the current WGL context.
+//! Indexed buffer bindings and uniform reflection for the current WGL context.
 use super::*;
 
 pub(super) unsafe extern "system" fn glBindBufferBase(target: u32, index: u32, id: u32) {
@@ -13,6 +13,57 @@ pub(super) unsafe extern "system" fn glBindBufferRange(
     size: isize,
 ) {
     current(|c, _| c.bind_indexed_buffer(target, index, id, Some((offset, size))))
+}
+
+pub(super) unsafe extern "system" fn glBindBuffersBase(
+    target: u32,
+    first: u32,
+    count: i32,
+    buffers: *const u32,
+) {
+    current(|c, _| {
+        c.bind_indexed_buffers(target, first, count, |i| {
+            // SAFETY: the provider validated the span. A null array
+            // clears every binding in it without reading client memory.
+            let name = if buffers.is_null() {
+                0
+            } else {
+                unsafe { buffers.add(i).read_unaligned() }
+            };
+            (name, None)
+        })
+    })
+}
+
+pub(super) unsafe extern "system" fn glBindBuffersRange(
+    target: u32,
+    first: u32,
+    count: i32,
+    buffers: *const u32,
+    offsets: *const isize,
+    sizes: *const isize,
+) {
+    if count > 0 && !buffers.is_null() && (offsets.is_null() || sizes.is_null()) {
+        return invalid();
+    }
+    current(|c, _| {
+        c.bind_indexed_buffers(target, first, count, |i| {
+            if buffers.is_null() {
+                return (0, None);
+            }
+            // SAFETY: the caller supplies count names and native-width
+            // offsets and lengths. The provider checks the whole span first.
+            unsafe {
+                (
+                    buffers.add(i).read_unaligned(),
+                    Some((
+                        offsets.add(i).read_unaligned(),
+                        sizes.add(i).read_unaligned(),
+                    )),
+                )
+            }
+        })
+    })
 }
 
 pub(super) unsafe extern "system" fn glUniformBlockBinding(id: u32, index: u32, binding: u32) {
@@ -132,3 +183,282 @@ pub(super) unsafe extern "system" fn glGetActiveUniformsiv(
         })
     }
 }
+
+// Named and current-program setters use the same type, location and
+// count checks. A direct update must never change the current program.
+fn set(
+    program: Option<u32>,
+    loc: i32,
+    n: i32,
+    ty: u32,
+    transpose: bool,
+    read: impl FnMut(usize) -> f32,
+) {
+    run(|p| match program {
+        Some(id) => p.program_uniform(id, loc, n, ty, transpose, read),
+        None => p.uniform(loc, n, ty, transpose, read),
+    })
+}
+
+fn integers(program: Option<u32>, loc: i32, n: i32, ty: u32, read: impl FnMut(usize) -> u32) {
+    run(|p| p.uniform_integer(program, loc, n, ty, read))
+}
+
+fn floats(program: Option<u32>, loc: i32, n: i32, ty: u32, read: impl FnMut(usize) -> f32) {
+    set(program, loc, n, ty, false, read)
+}
+
+macro_rules! vector_setters {
+    ($set:ident, $raw:ty, $one:ident, $named:ident, $many:ident, $named_many:ident, $ty:expr, $element:ty, $($arg:ident),+) => {
+        pub(super) unsafe extern "system" fn $one(loc:i32, $($arg:$element),+) {
+            $set(None,loc,1,$ty,|i| [$($arg),+][i] as $raw)
+        }
+        pub(super) unsafe extern "system" fn $named(id:u32,loc:i32,$($arg:$element),+) {
+            $set(Some(id),loc,1,$ty,|i| [$($arg),+][i] as $raw)
+        }
+        pub(super) unsafe extern "system" fn $many(loc:i32,n:i32,data:*const $element) {
+            if data.is_null() && n > 0 && loc != -1 {
+                return invalid();
+            }
+            // SAFETY: the caller supplies n vectors of the declared width.
+            $set(None,loc,n,$ty,|i| unsafe { data.add(i).read_unaligned() as $raw })
+        }
+        pub(super) unsafe extern "system" fn $named_many(id:u32,loc:i32,n:i32,data:*const $element) {
+            if data.is_null() && n > 0 && loc != -1 {
+                return invalid();
+            }
+            // SAFETY: the caller supplies n vectors of the declared width.
+            $set(Some(id),loc,n,$ty,|i| unsafe { data.add(i).read_unaligned() as $raw })
+        }
+    };
+}
+
+vector_setters!(
+    integers,
+    u32,
+    glUniform1i,
+    glProgramUniform1i,
+    glUniform1iv,
+    glProgramUniform1iv,
+    0x1404,
+    i32,
+    x
+);
+vector_setters!(
+    integers,
+    u32,
+    glUniform2i,
+    glProgramUniform2i,
+    glUniform2iv,
+    glProgramUniform2iv,
+    0x8b53,
+    i32,
+    x,
+    y
+);
+vector_setters!(
+    integers,
+    u32,
+    glUniform3i,
+    glProgramUniform3i,
+    glUniform3iv,
+    glProgramUniform3iv,
+    0x8b54,
+    i32,
+    x,
+    y,
+    z
+);
+vector_setters!(
+    integers,
+    u32,
+    glUniform4i,
+    glProgramUniform4i,
+    glUniform4iv,
+    glProgramUniform4iv,
+    0x8b55,
+    i32,
+    x,
+    y,
+    z,
+    w
+);
+vector_setters!(
+    integers,
+    u32,
+    glUniform1ui,
+    glProgramUniform1ui,
+    glUniform1uiv,
+    glProgramUniform1uiv,
+    0x1405,
+    u32,
+    x
+);
+vector_setters!(
+    integers,
+    u32,
+    glUniform2ui,
+    glProgramUniform2ui,
+    glUniform2uiv,
+    glProgramUniform2uiv,
+    0x8dc6,
+    u32,
+    x,
+    y
+);
+vector_setters!(
+    integers,
+    u32,
+    glUniform3ui,
+    glProgramUniform3ui,
+    glUniform3uiv,
+    glProgramUniform3uiv,
+    0x8dc7,
+    u32,
+    x,
+    y,
+    z
+);
+vector_setters!(
+    integers,
+    u32,
+    glUniform4ui,
+    glProgramUniform4ui,
+    glUniform4uiv,
+    glProgramUniform4uiv,
+    0x8dc8,
+    u32,
+    x,
+    y,
+    z,
+    w
+);
+vector_setters!(
+    floats,
+    f32,
+    glUniform1f,
+    glProgramUniform1f,
+    glUniform1fv,
+    glProgramUniform1fv,
+    0x1406,
+    f32,
+    x
+);
+vector_setters!(
+    floats,
+    f32,
+    glUniform2f,
+    glProgramUniform2f,
+    glUniform2fv,
+    glProgramUniform2fv,
+    0x8b50,
+    f32,
+    x,
+    y
+);
+vector_setters!(
+    floats,
+    f32,
+    glUniform3f,
+    glProgramUniform3f,
+    glUniform3fv,
+    glProgramUniform3fv,
+    0x8b51,
+    f32,
+    x,
+    y,
+    z
+);
+vector_setters!(
+    floats,
+    f32,
+    glUniform4f,
+    glProgramUniform4f,
+    glUniform4fv,
+    glProgramUniform4fv,
+    0x8b52,
+    f32,
+    x,
+    y,
+    z,
+    w
+);
+
+unsafe fn matrices(
+    program: Option<u32>,
+    loc: i32,
+    n: i32,
+    ty: u32,
+    transpose: u8,
+    data: *const f32,
+) {
+    if data.is_null() && n > 0 && loc != -1 {
+        return invalid();
+    }
+    // SAFETY: the caller supplies n matrices. The uniform validator
+    // checks their dimensions and count before the first read.
+    set(program, loc, n, ty, transpose != 0, |i| unsafe {
+        data.add(i).read_unaligned()
+    })
+}
+
+macro_rules! matrix_setters {
+    ($current:ident,$named:ident,$ty:expr) => {
+        pub(super) unsafe extern "system" fn $current(
+            loc: i32,
+            n: i32,
+            transpose: u8,
+            data: *const f32,
+        ) {
+            unsafe { matrices(None, loc, n, $ty, transpose, data) }
+        }
+        pub(super) unsafe extern "system" fn $named(
+            id: u32,
+            loc: i32,
+            n: i32,
+            transpose: u8,
+            data: *const f32,
+        ) {
+            unsafe { matrices(Some(id), loc, n, $ty, transpose, data) }
+        }
+    };
+}
+
+matrix_setters!(glUniformMatrix2fv, glProgramUniformMatrix2fv, 0x8b5a);
+matrix_setters!(glUniformMatrix3fv, glProgramUniformMatrix3fv, 0x8b5b);
+matrix_setters!(glUniformMatrix4fv, glProgramUniformMatrix4fv, 0x8b5c);
+matrix_setters!(glUniformMatrix2x3fv, glProgramUniformMatrix2x3fv, 0x8b65);
+matrix_setters!(glUniformMatrix2x4fv, glProgramUniformMatrix2x4fv, 0x8b66);
+matrix_setters!(glUniformMatrix3x2fv, glProgramUniformMatrix3x2fv, 0x8b67);
+matrix_setters!(glUniformMatrix3x4fv, glProgramUniformMatrix3x4fv, 0x8b68);
+matrix_setters!(glUniformMatrix4x2fv, glProgramUniformMatrix4x2fv, 0x8b69);
+matrix_setters!(glUniformMatrix4x3fv, glProgramUniformMatrix4x3fv, 0x8b6a);
+
+macro_rules! getters {
+    ($get:ident, $bounded:ident, $read:ident, $ty:ty) => {
+        pub(super) unsafe extern "system" fn $get(id: u32, loc: i32, data: *mut $ty) {
+            unsafe { $bounded(id, loc, i32::MAX, data) }
+        }
+        pub(super) unsafe extern "system" fn $bounded(
+            id: u32,
+            loc: i32,
+            size: i32,
+            data: *mut $ty,
+        ) {
+            if data.is_null() {
+                return invalid();
+            }
+            // SAFETY: the provider checks the entire element's byte size
+            // before writing components into the caller's result array.
+            run(|p| {
+                p.$read(id, loc, Some(size), |i, value| unsafe {
+                    data.add(i).write_unaligned(value)
+                })
+            })
+        }
+    };
+}
+
+getters!(glGetUniformiv, glGetnUniformiv, read_uniform_int, i32);
+getters!(glGetUniformuiv, glGetnUniformuiv, read_uniform_uint, u32);
+getters!(glGetUniformfv, glGetnUniformfv, read_uniform, f32);

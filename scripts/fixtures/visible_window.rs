@@ -1828,8 +1828,8 @@ fn streamed_geometry_reaches_the_gen6_pixel_program() {
     // The second invocation has room for only two vertices. Neither
     // triangle can be appended and all padding must survive.
     for invocation in 0..2 {
-        gs.triangles(&input, &constants, |tri| {
-            assert_eq!(writer.triangle(&tri), invocation == 0);
+        gs.triangles(&input, invocation, &constants, |tri| {
+            assert_eq!(writer.primitive(&tri), invocation == 0);
             Some(())
         })
         .unwrap();

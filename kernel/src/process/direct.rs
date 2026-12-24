@@ -218,9 +218,10 @@ impl World {
             || !self.display.direct_ready()
             || self.graphics.usage().pins != 0
             || self.direct.staged.is_some()
-            || self.direct.front.is_some_and(|old| {
-                old.owner != owner || old.window != client.window || old.region != client.region
-            })
+            || self
+                .direct
+                .front
+                .is_some_and(|old| !old.same_target(client))
         {
             return Err(Error::Busy);
         }
@@ -303,37 +304,67 @@ impl World {
         }
     }
 
-    /// Copy a retained frame into an unobstructed client on the Intel
-    /// panel plane, outside any paint. Busy leaves the caller to read and
-    /// present it; Unsupported means this display never presents frames.
+    /// Copy a retained frame into an unobstructed client outside any
+    /// paint. Busy lets the caller fall back for this present only.
     pub(super) fn present_frame(&mut self, slot: usize, words: &[u32]) -> Result<u32> {
         let &[surface, window] = words else {
             return Err(Error::InvalidParameter);
         };
-        if self.display.gpu.is_some() || self.display.intel_frames.is_none() {
+        if self.display.gpu.is_none() && self.display.intel_frames.is_none() {
             return Err(Error::Unsupported);
         }
         let owner = self.pids[slot];
-        let size = self.display.frame_size(owner, surface)?;
         let client = self
             .gui
             .swap_client(owner, window, &self.cursor)
             .map_err(|_| Error::Busy)?;
         let r = client.region;
-        if size != (r.width, r.height)
-            || !self.compositor.channel.idle()
-            || !self.display.frames_ready()
+        if !self.compositor.channel.idle()
             || self.graphics.usage().pins != 0
+            || self.direct.staged.is_some()
             || self.direct.front.is_some_and(|old| old != client)
-            || self.cursor.inks((r.x, r.y, r.width, r.height), self.cursor.position())
         {
             return Err(Error::Busy);
         }
-        match self.display.present_frame(&mut self.memory, owner, surface, r) {
+        let virgl = self.display.gpu.is_some();
+        let result = if virgl {
+            if !self.display.direct_ready() {
+                return Err(Error::Busy);
+            }
+            let mask = self.cursor.mask(r.x, r.y, r.width, r.height);
+            self.display.gpu.as_mut().ok_or(Error::Lost)?.publish_frame(
+                &mut self.memory,
+                owner,
+                surface,
+                r,
+                mask,
+            )
+        } else {
+            if self.display.frame_size(owner, surface)? != (r.width, r.height)
+                || !self.display.frames_ready()
+                || self
+                    .cursor
+                    .inks((r.x, r.y, r.width, r.height), self.cursor.position())
+            {
+                return Err(Error::Busy);
+            }
+            self.display
+                .present_frame(&mut self.memory, owner, surface, r)
+        };
+        match result {
             Ok(()) => {
                 self.direct.front = Some(client);
                 self.direct.swaps += 1;
-                if self.direct.swaps == 1 {
+                if self.direct.swaps == 1 && virgl {
+                    let _ = writeln!(
+                        Serial::emergency(),
+                        "deados: VirGL frame client={}x{} at {},{} fenced",
+                        r.width,
+                        r.height,
+                        r.x,
+                        r.y
+                    );
+                } else if self.direct.swaps == 1 {
                     let _ = writeln!(
                         Serial::emergency(),
                         "deados: Intel frame client={}x{} at {},{} presented by the engine",
@@ -346,10 +377,9 @@ impl World {
                 Ok(0)
             }
             Err(Error::Lost) => {
-                // The panel may show a frame the desktop cannot restore.
-                if self.direct.front.take().is_some() {
-                    self.gui.invalidate_frame();
-                }
+                // A failed flush can have touched even the first frame.
+                self.direct.front = None;
+                self.gui.invalidate_frame();
                 Err(Error::Lost)
             }
             Err(error) => Err(error),
@@ -382,13 +412,9 @@ impl World {
     /// shares its region, but must remain separate from the published
     /// snapshot if a cursor or desktop update needs CPU access.
     pub(super) fn prepare_scanout_input(&mut self, event: Event) {
-        let Some(client) = self
-            .direct
-            .front
-            .or_else(|| self.direct.staged.map(|s| s.0))
-        else {
+        if self.direct.front.is_none() && self.direct.staged.is_none() {
             return;
-        };
+        }
         if self.display.gpu.is_none() {
             // Intel: input changes no pixels by itself. Cursor motion
             // restores in move_input_cursor and shape changes in
@@ -402,10 +428,10 @@ impl World {
         if !self.display.direct_ready()
             || !self.compositor.channel.idle()
             || !self.gui.retain_direct_input(
-                client,
+                self.direct.front,
+                self.direct.staged.map(|(client, _)| client),
                 &self.cursor,
                 event,
-                self.direct.staged.is_none(),
             )
         {
             self.direct.barriers += 1;
@@ -414,7 +440,10 @@ impl World {
     }
 
     pub(super) fn move_input_cursor(&mut self, dx: i32, dy: i32) {
-        let Some(client) = self.direct.front.filter(|_| self.direct.staged.is_none()) else {
+        // A staged paint only owns the captured draw inputs. Cursor
+        // packets use the published color until EndPaint submits the
+        // next frame with the latest cursor mask.
+        let Some(client) = self.direct.front else {
             let _ = self.cursor.move_relative(&mut self.display, dx, dy);
             return;
         };
@@ -423,7 +452,10 @@ impl World {
             // Intel: put the client back on the desktop before the CPU
             // draws ink over it. A hidden cursor never touches it.
             let rect = (r.x, r.y, r.width, r.height);
-            if self.cursor.inks(rect, self.cursor.relative_position(dx, dy)) {
+            if self
+                .cursor
+                .inks(rect, self.cursor.relative_position(dx, dy))
+            {
                 self.restore_scanout();
             }
             let _ = self.cursor.move_relative(&mut self.display, dx, dy);
@@ -535,8 +567,7 @@ impl World {
                 }
                 // Frame surfaces and textures never alias the shared color.
                 // A frame present checks its own client.
-                frame::LIMITS..=frame::PRESENT if self.direct.staged.is_none() =>
-                {
+                frame::LIMITS..=frame::COPY_COLOR if self.direct.staged.is_none() => {
                     self.direct.resources += 1;
                     return;
                 }

@@ -1,13 +1,14 @@
-//! Original IDirectDraw interface over the desktop framebuffer.
+//! DirectDraw versions 1, 2, 4 and 7 share a COM identity and one primary.
 use crate::{Handle, guid};
 use alloc::alloc::{Layout, alloc, dealloc};
 use core::sync::atomic::AtomicBool;
 use core::{
     ffi::c_void,
     ptr,
-    sync::atomic::{AtomicU32, AtomicUsize, Ordering},
+    sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering},
 };
 use deados_bindings::ddraw::{PixelFormat, SurfaceDesc};
+use seven::create_clipper;
 use surface::create;
 const UNSUPPORTED: i32 = 0x80004001u32 as i32;
 const INVALID: i32 = 0x80070057u32 as i32;
@@ -27,6 +28,8 @@ macro_rules! table {
     ($($f:ident),*) => { [$(Method($f as *const ())),*] };
 }
 mod palette;
+mod seven;
+mod two;
 use palette::create_palette;
 mod surface;
 // Keep the number of pointer-width arguments exact for x86 stdcall.
@@ -49,7 +52,28 @@ unsafe extern "system" fn no5(_: usize, _: usize, _: usize, _: usize, _: usize) 
 #[repr(C)]
 struct Device {
     table: *const Method,
-    refs: AtomicU32,
+    draw2: *const Method,
+    #[cfg(target_arch = "x86")]
+    d3d: *const Method,
+    #[cfg(target_arch = "x86")]
+    d3d2: *const Method,
+    #[cfg(target_arch = "x86")]
+    d3d2_group: AtomicUsize,
+    #[cfg(target_arch = "x86")]
+    handles: core::cell::UnsafeCell<seven::Handles>,
+    draw4: *const Method,
+    #[cfg(target_arch = "x86")]
+    d3d3: *const Method,
+    draw7: *const Method,
+    #[cfg(target_arch = "x86")]
+    d3d7: *const Method,
+    extended: bool,
+    cooperative: AtomicBool,
+    surface_lock: AtomicBool,
+    // Distinct published counts share one allocation. Private holds keep
+    // the parent's surface lock alive without affecting AddRef results.
+    refs: [AtomicU32; 3],
+    live: AtomicU32,
     window: AtomicUsize,
     exclusive: AtomicBool,
     mode: AtomicU32,
@@ -79,6 +103,31 @@ pub unsafe extern "system" fn DirectDrawCreate(
     out: *mut *mut c_void,
     outer: Handle,
 ) -> i32 {
+    unsafe { make(adapter, out, outer, false) }
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn DirectDrawCreateEx(
+    adapter: *const [u8; 16],
+    out: *mut *mut c_void,
+    iid: *const [u8; 16],
+    outer: Handle,
+) -> i32 {
+    if iid.is_null() || unsafe { iid.read_unaligned() } != seven::DRAW7 {
+        if !out.is_null() {
+            unsafe { out.write(ptr::null_mut()) };
+        }
+        return INVALID;
+    }
+    unsafe { make(adapter, out, outer, true) }
+}
+
+unsafe fn make(
+    adapter: *const [u8; 16],
+    out: *mut *mut c_void,
+    outer: Handle,
+    extended: bool,
+) -> i32 {
     if out.is_null() {
         return INVALID;
     }
@@ -87,10 +136,29 @@ pub unsafe extern "system" fn DirectDrawCreate(
         return UNSUPPORTED;
     }
     unsafe {
-        object(
+        let hr = object(
             Device {
                 table: DEVICE.as_ptr(),
-                refs: AtomicU32::new(1),
+                draw2: two::TABLE.as_ptr(),
+                #[cfg(target_arch = "x86")]
+                d3d: seven::ONE_TABLE.as_ptr(),
+                #[cfg(target_arch = "x86")]
+                d3d2: seven::TWO_TABLE.as_ptr(),
+                #[cfg(target_arch = "x86")]
+                d3d2_group: AtomicUsize::new(usize::MAX),
+                #[cfg(target_arch = "x86")]
+                handles: core::cell::UnsafeCell::new(seven::Handles::default()),
+                draw4: seven::FOUR_TABLE.as_ptr(),
+                #[cfg(target_arch = "x86")]
+                d3d3: seven::THREE_TABLE.as_ptr(),
+                draw7: seven::DRAW_TABLE.as_ptr(),
+                #[cfg(target_arch = "x86")]
+                d3d7: seven::D3D_TABLE.as_ptr(),
+                extended,
+                cooperative: AtomicBool::new(false),
+                surface_lock: AtomicBool::new(false),
+                refs: [AtomicU32::new(1), AtomicU32::new(0), AtomicU32::new(0)],
+                live: AtomicU32::new(1),
                 window: AtomicUsize::new(0),
                 exclusive: AtomicBool::new(false),
                 mode: AtomicU32::new(0),
@@ -98,7 +166,12 @@ pub unsafe extern "system" fn DirectDrawCreate(
                 resized: AtomicUsize::new(0),
             },
             out.cast(),
-        )
+        );
+        if hr == 0 && extended {
+            let device = out.read().cast::<Device>();
+            out.write((&raw mut (*device).draw7).cast());
+        }
+        hr
     }
 }
 unsafe extern "system" fn query(
@@ -106,31 +179,90 @@ unsafe extern "system" fn query(
     iid: *const [u8; 16],
     out: *mut *mut Device,
 ) -> i32 {
+    unsafe { query_from(p, iid, out, false) }
+}
+
+unsafe fn query_from(
+    p: *mut Device,
+    iid: *const [u8; 16],
+    out: *mut *mut Device,
+    _from_two: bool,
+) -> i32 {
     if iid.is_null() || out.is_null() {
         return INVALID;
     }
     unsafe {
         out.write(ptr::null_mut());
-        if !matches!(iid.read_unaligned(), IUNKNOWN | DRAW) {
-            return NO_INTERFACE;
-        }
-        add(p);
-        out.write(p)
+        let (interface, group) = match iid.read_unaligned() {
+            IUNKNOWN | DRAW => (p, 0),
+            two::IID => ((&raw mut (*p).draw2).cast(), 2),
+            seven::DRAW4 => ((&raw mut (*p).draw4).cast(), 1),
+            #[cfg(target_arch = "x86")]
+            seven::D3D if !(*p).extended => ((&raw mut (*p).d3d).cast(), 0),
+            #[cfg(target_arch = "x86")]
+            seven::D3D2 if !(*p).extended => {
+                // The first successful query ties IDirect3D2 to the
+                // querying DirectDraw or DirectDraw2 count.
+                let _ = (*p).d3d2_group.compare_exchange(
+                    usize::MAX,
+                    if _from_two { 2 } else { 0 },
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                );
+                (
+                    (&raw mut (*p).d3d2).cast(),
+                    (*p).d3d2_group.load(Ordering::Relaxed),
+                )
+            }
+            #[cfg(target_arch = "x86")]
+            seven::D3D3 if !(*p).extended => ((&raw mut (*p).d3d3).cast(), 1),
+            seven::DRAW7 => ((&raw mut (*p).draw7).cast(), 0),
+            #[cfg(target_arch = "x86")]
+            seven::D3D7 if (*p).extended => ((&raw mut (*p).d3d7).cast(), 0),
+            _ => return NO_INTERFACE,
+        };
+        add_group(p, group);
+        out.write(interface)
     };
     0
 }
 unsafe extern "system" fn add(p: *mut Device) -> u32 {
-    unsafe { (*p).refs.fetch_add(1, Ordering::Relaxed) + 1 }
+    unsafe { add_group(p, 0) }
 }
 unsafe extern "system" fn release(p: *mut Device) -> u32 {
-    let n = unsafe { (*p).refs.fetch_sub(1, Ordering::AcqRel) } - 1;
-    if n == 0 {
+    unsafe { drop_group(p, 0) }
+}
+unsafe fn add_ref(p: *mut Device, four: bool) -> u32 {
+    unsafe { add_group(p, four as usize) }
+}
+unsafe fn drop_ref(p: *mut Device, four: bool) -> u32 {
+    unsafe { drop_group(p, four as usize) }
+}
+unsafe fn add_group(p: *mut Device, group: usize) -> u32 {
+    unsafe {
+        hold(p);
+        (*p).refs[group].fetch_add(1, Ordering::Relaxed) + 1
+    }
+}
+unsafe fn drop_group(p: *mut Device, group: usize) -> u32 {
+    unsafe {
+        let n = (*p).refs[group].fetch_sub(1, Ordering::AcqRel) - 1;
+        unhold(p);
+        n
+    }
+}
+unsafe fn hold(p: *mut Device) {
+    unsafe {
+        (*p).live.fetch_add(1, Ordering::Relaxed);
+    }
+}
+unsafe fn unhold(p: *mut Device) {
+    if unsafe { (*p).live.fetch_sub(1, Ordering::AcqRel) } == 1 {
         unsafe {
             restore(p);
             destroy(p)
         }
     }
-    n
 }
 fn rgb(bits: u32) -> PixelFormat {
     let (red, green, blue) = if bits == 8 {
@@ -259,6 +391,7 @@ unsafe extern "system" fn cooperative(p: *mut Device, window: Handle, flags: u32
     }
     device.window.store(window, Ordering::Release);
     device.exclusive.store(exclusive, Ordering::Release);
+    device.cooperative.store(true, Ordering::Release);
     0
 }
 unsafe extern "system" fn set_mode(p: *mut Device, w: u32, h: u32, bits: u32) -> i32 {
@@ -314,7 +447,7 @@ static DEVICE: [Method; 23] = table!(
     add,
     release,
     no1,
-    no4,
+    create_clipper,
     create_palette,
     create,
     no3,

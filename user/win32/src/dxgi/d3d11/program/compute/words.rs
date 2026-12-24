@@ -52,7 +52,8 @@ enum Expr {
     Constant(u32),
     Thread,
     Address(Index),
-    Bounds { extent: [u32; 2], inside: bool },
+    Exchange(Writer),
+    Bounds { extent: [u32; 3], inside: bool },
     Data(Chain),
 }
 
@@ -62,7 +63,9 @@ impl Operand {
     fn read(self, c: usize, temps: &Registers, cb: &[&[u32]], grid: Grid) -> Option<Expr> {
         let index = ((self.swizzle >> (2 * c)) & 3) as usize;
         let value = match self.value {
-            Value::Thread | Value::Local | Value::Group if index == 2 => Expr::Constant(0),
+            Value::Thread | Value::Local | Value::Group if index == 2 && grid.size[2] == 1 => {
+                Expr::Constant(0)
+            }
             v @ (Value::Thread | Value::Local | Value::Group | Value::Lane) => {
                 Expr::Address(grid.coordinate(v, index)?)
             }
@@ -195,6 +198,10 @@ impl Expr {
         // coefficients before resolving byte or structured indexing.
         if let (Some(a), Some(b)) = (self.index(), rhs.index()) {
             let index = match (opcode, self, rhs) {
+                (87, Self::Address(index), Self::Constant(mask))
+                | (87, Self::Constant(mask), Self::Address(index)) => {
+                    return Some(Self::Exchange(Writer::exchange(index, mask, grid)?));
+                }
                 (30, _, _) => a.add(b)?,
                 (41, _, Self::Constant(k)) => a.scale(1 << (k & 31))?,
                 (82, _, Self::Constant(k)) => a.scale(k)?,
@@ -226,12 +233,12 @@ impl Expr {
 
 impl Compute {
     /// Recognize a leading bounds check whose only effect is to skip
-    /// invocations outside a rectangle starting at (0,0). The packed
-    /// rows retain the original dispatch, group and local coordinates.
-    fn active_grid(&self, cb: &[&[u32]], size: [u32; 2]) -> Option<([u32; 2], &[Step])> {
+    /// invocations outside a box starting at the origin. Packed lanes
+    /// retain the original dispatch, group and local coordinates.
+    fn active_grid(&self, cb: &[&[u32]], size: [u32; 3]) -> Option<([u32; 3], &[Step])> {
         let grid = Grid {
             size,
-            group: [self.width, self.height],
+            group: [self.width, self.height, self.depth],
         };
         let steps = &self.steps;
         let Some(branch) = steps.iter().position(|s| s.opcode == 31) else {
@@ -254,7 +261,7 @@ impl Compute {
                     b.read(c, &regs, cb, grid)?,
                 ) {
                     (79 | 80, Expr::Address(index), Expr::Constant(bound)) => {
-                        let axis = (0..2)
+                        let axis = (0..3)
                             .find(|&axis| grid.coordinate(Value::Thread, axis) == Some(index))?;
                         let mut extent = size;
                         extent[axis] = extent[axis].min(bound);
@@ -271,7 +278,7 @@ impl Compute {
                             extent: y,
                             inside: b,
                         },
-                    ) if a == b && (op == 1) == a => ([x[0].min(y[0]), x[1].min(y[1])], a),
+                    ) if a == b && (op == 1) == a => (core::array::from_fn(|i| x[i].min(y[i])), a),
                     _ => return None,
                 };
                 *out = Some(Expr::Bounds { extent, inside });
@@ -343,8 +350,10 @@ impl Compute {
                         }
                     }
                     167 if synced => {
-                        let address = a.read(0, &registers, cb, grid)?.index()?;
-                        let writer = Writer::new(address, grid)?;
+                        let writer = match a.read(0, &registers, cb, grid)? {
+                            Expr::Exchange(writer) => writer,
+                            other => Writer::new(other.index()?, grid)?,
+                        };
                         for (c, out) in registers[step.dest].iter_mut().enumerate() {
                             if step.mask & (1 << c) != 0 {
                                 let field = offset + ((step.swizzle >> (2 * c)) & 3) as usize;
@@ -444,9 +453,9 @@ impl Compute {
         Some((index, stride as usize, stores))
     }
 
-    pub fn map_words<const N: usize>(
+    pub fn map_words<const N: usize, const D: usize>(
         &self,
-        groups: [u32; 2],
+        groups: [u32; D],
         cb: &[&[u32]],
         inputs: [&[u32]; N],
         output: &mut [u32],
@@ -458,22 +467,29 @@ impl Compute {
             &mut [u32; 256],
         ) -> Option<()>,
     ) -> Option<()> {
-        let [nx, ny] = groups;
-        if self.textures.iter().any(Option::is_some)
-            || groups.iter().any(|g| !(1..=65535).contains(g))
+        let groups = match groups.as_slice() {
+            &[x, y] => [x, y, 1],
+            &[x, y, z] => [x, y, z],
+            _ => return None,
+        };
+        if groups.contains(&0)
+            || !self.valid_grid(groups)
+            || self.textures.iter().any(Option::is_some)
         {
             return None;
         }
-        let size = [nx.checked_mul(self.width)?, ny.checked_mul(self.height)?];
-        let lanes = size[0].checked_mul(size[1])? as usize;
-        if lanes == 0 || lanes > 1 << 20 || lanes * self.steps.len() > 1 << 25 {
+        // valid_grid bounded the product of all six dimensions.
+        let [nx, ny, nz] = groups;
+        let size = [nx * self.width, ny * self.height, nz * self.depth];
+        let lanes = size.iter().product::<u32>() as usize;
+        if lanes == 0 || lanes.checked_mul(self.steps.len())? > 1 << 25 {
             return None;
         }
         let (size, steps) = self.active_grid(cb, size)?;
-        let lanes = (size[0] * size[1]) as usize;
+        let lanes = size.iter().product::<u32>() as usize;
         let grid = Grid {
             size,
-            group: [self.width, self.height],
+            group: [self.width, self.height, self.depth],
         };
         let (index, stride, stores) = self.transform(steps, cb, grid)?;
         // Stage only dispatched records. Pitches and transposes affect the
@@ -559,8 +575,8 @@ impl Compute {
 #[test]
 fn independently_transformed_columns_reuse_only_identical_results() {
     let grid = Grid {
-        size: [4, 1],
-        group: [2, 1],
+        size: [4, 1, 1],
+        group: [2, 1, 1],
     };
     let source = Column {
         slot: Some(0),
@@ -607,8 +623,8 @@ fn independently_transformed_columns_reuse_only_identical_results() {
 #[test]
 fn signed_sources_and_column_reuse() {
     let grid = Grid {
-        size: [4, 1],
-        group: [2, 1],
+        size: [4, 1, 1],
+        group: [2, 1, 1],
     };
     let source = Column {
         slot: Some(0),

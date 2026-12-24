@@ -122,6 +122,53 @@ static void render(ID3D11Device *d, ID3D11DeviceContext *c, ID3D11Texture2D *dst
     if (color) color->Release();
 }
 
+// The same strip selects W planes relative to the 3D view's FirstWSlice.
+static void volumeStrip(ID3D11Device *d,ID3D11DeviceContext *c,ID3D11Buffer *cb) {
+    D3D11_TEXTURE3D_DESC t={128,96,10,2,DXGI_FORMAT_R8G8B8A8_UNORM,D3D11_USAGE_DEFAULT,
+                            D3D11_BIND_RENDER_TARGET};
+    ID3D11Texture3D *image=nullptr,*stage=nullptr;
+    ID3D11RenderTargetView *all=nullptr,*part=nullptr;
+    if (!check("volume_strip",d->CreateTexture3D(&t,nullptr,&image)==S_OK && image)) return;
+    D3D11_RENDER_TARGET_VIEW_DESC v={t.Format,D3D11_RTV_DIMENSION_TEXTURE3D};
+    v.Texture3D={1,0,5};
+    bool ok=check("volume_strip_all",d->CreateRenderTargetView(image,&v,&all)==S_OK && all);
+    v.Texture3D={1,1,3};
+    ok &= check("volume_strip_part",d->CreateRenderTargetView(image,&v,&part)==S_OK && part);
+    t.Usage=D3D11_USAGE_STAGING;
+    t.BindFlags=0;
+    t.CPUAccessFlags=D3D11_CPU_ACCESS_READ;
+    ok &= check("volume_strip_stage",d->CreateTexture3D(&t,nullptr,&stage)==S_OK && stage);
+    if (ok) {
+        Params p={1,2,{},{0,-.5f,0,0}};
+        c->UpdateSubresource(cb,0,nullptr,&p,0,0);
+        c->ClearRenderTargetView(all,samples::black);
+        c->OMSetRenderTargets(1,&part,nullptr);
+        c->Draw(3,0);
+        c->OMSetRenderTargets(0,nullptr,nullptr);
+        c->CopySubresourceRegion(stage,1,0,0,0,image,1,nullptr);
+        D3D11_MAPPED_SUBRESOURCE m={};
+        if (check("volume_strip_map",c->Map(stage,1,D3D11_MAP_READ,0,&m)==S_OK)) {
+            bool match=true;
+            for (UINT z=0;z<5;z++) for (UINT y=0;y<48;y++) {
+                auto row=(const UINT*)((const BYTE*)m.pData+z*m.DepthPitch+y*m.RowPitch);
+                for (UINT x=0;x<64;x++) {
+                    UINT value=0;
+                    // The shared viewport starts at (8, 8).
+                    if (x>=10 && x<18 && y>=10 && y<18)
+                        value=x+y<27 ? (z==2 ? 32 : 0) : (z==3 ? 64 : 0);
+                    match &= row[x]==value*0x01000001;
+                }
+            }
+            check("volume_strip_planes",match);
+            c->Unmap(stage,1);
+        }
+    }
+    if (stage) stage->Release();
+    if (all) all->Release();
+    if (part) part->Release();
+    check("volume_strip_release",image->Release()==0);
+}
+
 static void draws(ID3D11Device *d, ID3D11DeviceContext *c, ID3D11RenderTargetView *view,
                   ID3D11Texture2D *dst, ID3D11Texture2D *back, const float *orange) {
     using primitives::point;
@@ -146,6 +193,7 @@ static void draws(ID3D11Device *d, ID3D11DeviceContext *c, ID3D11RenderTargetVie
         c->GSSetShader(gs,nullptr,0);
         render(d,c,dst,back,cb,1);
         render(d,c,dst,back,cb,4);
+        volumeStrip(d,c,cb);
         viewports::draws(d,c,view,dst,back,cb);
         ID3D11Buffer *none=nullptr;
         c->GSSetConstantBuffers(0,1,&none);

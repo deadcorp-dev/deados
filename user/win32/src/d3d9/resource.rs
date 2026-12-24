@@ -8,11 +8,15 @@
 //! COM release run under the device lock, so exactly one path frees it.
 mod blocks;
 mod packed;
+#[cfg(target_arch = "x86")]
+mod v8;
 use super::device::{self, Device, lock};
 use super::*;
 use crate::{Point, Rect};
 use alloc::vec::Vec;
 use core::ffi::c_void;
+#[cfg(target_arch = "x86")]
+pub(super) use v8::copy_rects;
 
 pub(super) const MAX_EXTENT: u32 = 8192;
 const LOCK_READONLY: u32 = 0x10;
@@ -28,8 +32,14 @@ pub(super) struct Image {
     written: Option<[u32; 4]>,
     pub(super) locked: bool,
     pub(super) changed: bool,
-    /// The frame surface holding newer contents than `pixels`, or zero.
+    /// Each color level owns its device allocation even across CPU locks.
+    /// The bound depth image can still refer to the other plane.
+    pub(super) surface: Option<raster::frames::Surface>,
+    /// The frame surface holding current contents, or zero for CPU only.
     pub(super) device: u32,
+    /// A readback copied the device color without changing either plane.
+    /// Only meaningful while the device handle is live.
+    pub(super) mirrored: bool,
 }
 
 impl Image {
@@ -43,7 +53,9 @@ impl Image {
             written: None,
             locked: false,
             changed: false,
+            surface: None,
             device: 0,
+            mirrored: false,
         }
     }
     pub(super) fn new(width: u32, height: u32, format: u32) -> Result<Self, i32> {
@@ -69,15 +81,34 @@ impl Image {
             written: None,
             locked: false,
             changed: false,
+            surface: None,
             device: 0,
+            mirrored: false,
         })
     }
-    /// Bring back contents the frame device holds. Call before any CPU
-    /// access to the pixels.
-    pub(super) fn sync(&mut self) {
-        if self.device != 0 {
-            super::raster::frames::read(self);
+    /// Read-only transfers keep a valid device copy for Present or a
+    /// subsequent draw. A failed transfer never validates the CPU copy.
+    #[must_use]
+    pub(super) fn snapshot(&mut self) -> bool {
+        if self.device != 0 && !self.mirrored {
+            if !super::raster::frames::read(self) {
+                return false;
+            }
+            self.mirrored = true;
         }
+        true
+    }
+
+    /// Take CPU ownership before writes, locks or releasing the device
+    /// surface. No further read is needed after a read-only transfer.
+    #[must_use]
+    pub(super) fn sync(&mut self) -> bool {
+        if !self.snapshot() {
+            return false;
+        }
+        self.device = 0;
+        self.mirrored = false;
+        true
     }
     /// Bits forced on every store. X8 surfaces keep an opaque alpha byte so
     /// presentation and copies never depend on the undefined channel.
@@ -110,70 +141,46 @@ impl Image {
     }
 }
 
-#[derive(Clone, Copy)]
-pub(super) enum Owner {
-    Device(*mut Device),
-    Resource(*mut Resource),
-}
-
 #[repr(C)]
 pub(super) struct Level {
     table: *const Method,
-    pub(super) owner: Owner,
+    resource: *mut Resource,
     index: u32,
 }
 
 impl Level {
-    pub(super) fn new(owner: Owner) -> Self {
+    fn new(resource: *mut Resource, table: *const Method) -> Self {
         Self {
-            table: SURFACE_METHODS.as_ptr(),
-            owner,
+            table,
+            resource,
             index: 0,
         }
     }
     pub(super) unsafe fn device(this: *const Level) -> *mut Device {
-        match unsafe { (*this).owner } {
-            Owner::Device(d) => d,
-            Owner::Resource(r) => unsafe { (*r).device },
-        }
+        unsafe { (*(*this).resource).device }
     }
     pub(super) unsafe fn resource(this: *const Level) -> *mut Resource {
-        match unsafe { (*this).owner } {
-            Owner::Device(_) => core::ptr::null_mut(),
-            Owner::Resource(r) => r,
-        }
+        unsafe { (*this).resource }
     }
     pub(super) unsafe fn image(this: *const Level) -> *mut Image {
-        match unsafe { (*this).owner } {
-            Owner::Device(d) => unsafe { &raw mut (*d).image },
-            Owner::Resource(r) => unsafe {
-                // Only surface_at exposes these levels. Both vectors are
-                // fixed at creation and share the container lifetime.
-                match (*this).index {
-                    0 => &raw mut (*r).image,
-                    i => (*r).mips.as_mut_ptr().add(i as usize - 1),
-                }
-            },
+        unsafe {
+            let r = (*this).resource;
+            // Only surface_at exposes these levels. Both vectors are
+            // fixed at creation and share the container lifetime.
+            match (*this).index {
+                0 => &raw mut (*r).image,
+                i => (*r).mips.as_mut_ptr().add(i as usize - 1),
+            }
         }
     }
     pub(super) unsafe fn usage(this: *const Level) -> u32 {
-        match unsafe { (*this).owner } {
-            Owner::Device(_) => USAGE_RENDERTARGET,
-            Owner::Resource(r) => unsafe { (*r).usage },
-        }
+        unsafe { (*(*this).resource).usage }
     }
     pub(super) unsafe fn pool(this: *const Level) -> u32 {
-        match unsafe { (*this).owner } {
-            Owner::Device(_) => POOL_DEFAULT,
-            Owner::Resource(r) => unsafe { (*r).pool },
-        }
+        unsafe { (*(*this).resource).pool }
     }
     unsafe fn lockable(this: *const Level) -> bool {
-        match unsafe { (*this).owner } {
-            // D3DPRESENTFLAG_LOCKABLE_BACKBUFFER
-            Owner::Device(d) => unsafe { (*d).params.flags & 1 != 0 },
-            Owner::Resource(r) => unsafe { (*r).lockable },
-        }
+        unsafe { (*(*this).resource).lockable }
     }
 }
 
@@ -193,6 +200,7 @@ pub(crate) struct Resource {
     pub(super) locks: u32,
     dirty: Option<[u32; 4]>,
     lockable: bool,
+    swap_chain: bool,
     pub(super) level: Level,
     mips: Vec<Image>,
     surfaces: Vec<Level>,
@@ -215,7 +223,7 @@ impl Resource {
         if self.usage & USAGE_AUTOGEN == 0 || !self.image.changed {
             return true;
         }
-        if self.image.locked {
+        if self.image.locked || !self.image.snapshot() {
             return false;
         }
         self.frame = None;
@@ -247,12 +255,23 @@ impl Resource {
         self.mips.len() as u32
     }
 
+    /// Make the CPU sampler and texture encoder see current render targets.
+    pub(super) fn snapshot_levels(&mut self, levels: u32) -> bool {
+        core::iter::once(&mut self.image)
+            .chain(&mut self.mips)
+            .take(levels as usize)
+            .all(Image::snapshot)
+    }
+
     /// The device handle for the first `levels` levels of a 2D texture
     /// and whether every texel is opaque, uploading after any change.
-    pub(super) fn frame_texture(&mut self, levels: u32) -> Option<(u32, bool)> {
+    pub(super) fn frame_texture(&mut self, levels: u32, srgb: bool) -> Option<(u32, bool)> {
         use deados_softgl::frames::create_texture;
         if let Some((t, opaque)) = &self.frame
-            && t.levels == levels
+            // A non-mip draw reads only the base of a cached chain.
+            // Opacity across the full chain is conservative for its base.
+            && (t.levels == levels || levels == 1)
+            && t.format == deados_abi::graphics::frame::TextureFormat::rgba8(srgb)
         {
             return Some((t.handle, *opaque));
         }
@@ -267,6 +286,17 @@ impl Resource {
             return None;
         }
         let force = Image::fill(self.image.format);
+        if levels == 1 && !srgb && self.image.device != 0 {
+            let rect = [0, 0, self.image.width, self.image.height];
+            if let Some(view) = raster::frames::snapshot(self.image.device, rect).ok()? {
+                let handle = view.handle;
+                self.frame = Some((view, force != 0));
+                return Some((handle, force != 0));
+            }
+        }
+        if !self.snapshot_levels(levels) {
+            return None;
+        }
         let mut opaque = true;
         let mut texels: Vec<Vec<[u8; 4]>> = Vec::new();
         texels.try_reserve_exact(levels as usize).ok()?;
@@ -286,7 +316,7 @@ impl Resource {
             *dst = level;
         }
         let size = [self.image.width as usize, self.image.height as usize];
-        let texture = create_texture(size, &refs[..levels as usize])?;
+        let texture = create_texture(size, &refs[..levels as usize], srgb)?;
         let handle = texture.handle;
         self.frame = Some((texture, opaque));
         Some((handle, opaque))
@@ -326,9 +356,9 @@ fn charged(pool: u32) -> bool {
 #[derive(Clone, Copy, PartialEq)]
 enum Initial {
     Caller,
-    // An automatic depth buffer starts bound without an external COM
-    // reference, just like a resource released while still selected.
-    Bound,
+    // Implicit buffers have a device binding but no external COM reference.
+    // Charge their combined cost against the storage surviving reset.
+    Bound { retained: usize },
 }
 
 /// Creates a resource. The caller holds the device lock.
@@ -352,13 +382,9 @@ unsafe fn make(
         let (w, h) = size(i);
         cost += Image::texture_bytes(w, h, image.format, pool, lockable);
     }
-    // A replacement automatic depth surface is created only after
-    // checking there are no external default-pool references. Reset
-    // retires all old default resources before the next device call.
-    let retained = if initial == Initial::Bound {
-        d.managed_memory
-    } else {
-        d.memory
+    let retained = match initial {
+        Initial::Bound { retained } => retained,
+        Initial::Caller => d.memory,
     };
     if charged(pool) && retained + cost > device::BUDGET {
         return Err(VIDEO_MEMORY);
@@ -381,11 +407,20 @@ unsafe fn make(
         let (w, h) = size(i);
         mips.push(Image::texture(w, h, image.format, pool, lockable)?);
     }
+    let surface_table = SURFACE_METHODS.as_ptr();
+    #[cfg(target_arch = "x86")]
+    let surface_table = if d.api == Api::Eight {
+        v8::SURFACE_METHODS.as_ptr()
+    } else {
+        surface_table
+    };
     let table = match kind {
+        #[cfg(target_arch = "x86")]
+        RTYPE_TEXTURE if d.api == Api::Eight => v8::TEXTURE_METHODS.as_ptr(),
         RTYPE_TEXTURE => TEXTURE_METHODS.as_ptr(),
         RTYPE_VERTEXBUFFER => VERTEX_METHODS.as_ptr(),
         RTYPE_INDEXBUFFER => INDEX_METHODS.as_ptr(),
-        _ => SURFACE_METHODS.as_ptr(),
+        _ => surface_table,
     };
     let this = unsafe { alloc(Layout::new::<Resource>()) }.cast::<Resource>();
     if this.is_null() {
@@ -394,7 +429,7 @@ unsafe fn make(
     for index in 1..exposed {
         surfaces.push(Level {
             index,
-            ..Level::new(Owner::Resource(this))
+            ..Level::new(this, surface_table)
         });
     }
     // New textures are entirely dirty for UpdateTexture.
@@ -403,7 +438,7 @@ unsafe fn make(
         this.write(Resource {
             table,
             refs: AtomicU32::new(u32::from(initial == Initial::Caller)),
-            binds: u32::from(initial == Initial::Bound),
+            binds: u32::from(initial != Initial::Caller),
             device,
             kind,
             usage,
@@ -414,7 +449,8 @@ unsafe fn make(
             locks: 0,
             dirty,
             lockable,
-            level: Level::new(Owner::Resource(this)),
+            swap_chain: false,
+            level: Level::new(this, surface_table),
             mips,
             surfaces,
             auto_filter: 2,
@@ -538,6 +574,10 @@ unsafe extern "system" fn texture_query(
     out: *mut usize,
 ) -> i32 {
     unsafe {
+        #[cfg(target_arch = "x86")]
+        if (*(*this).device).api == Api::Eight {
+            return v8::query(this, id, out);
+        }
         interface(
             this.cast(),
             &[UNKNOWN, RESOURCE, BASE_TEXTURE, TEXTURE],
@@ -555,6 +595,10 @@ unsafe extern "system" fn buffer_query(
     out: *mut usize,
 ) -> i32 {
     unsafe {
+        #[cfg(target_arch = "x86")]
+        if (*(*this).device).api == Api::Eight {
+            return v8::query(this, id, out);
+        }
         interface(
             this.cast(),
             &[
@@ -724,16 +768,18 @@ unsafe fn lock_pixels(
         if image.locked || !Level::lockable(level) {
             return INVALID;
         }
-        image.sync();
+        if !image.sync() {
+            return DEVICE_LOST;
+        }
         let resource = Level::resource(level);
-        if !resource.is_null()
+        if (*resource).kind == RTYPE_TEXTURE
             && (*level).index == 0
             && flags & (LOCK_READONLY | LOCK_NO_DIRTY_UPDATE) == 0
         {
             dirty(resource, area);
         }
         image.changed |= flags & LOCK_READONLY == 0;
-        if !resource.is_null() && flags & LOCK_READONLY == 0 {
+        if flags & LOCK_READONLY == 0 {
             (*resource).frame = None;
         }
         image.locked = true;
@@ -833,32 +879,32 @@ unsafe extern "system" fn surface_query(this: *mut Level, id: *const Guid, out: 
     }
 }
 pub(super) unsafe extern "system" fn surface_add(this: *mut Level) -> u32 {
-    match unsafe { (*this).owner } {
-        Owner::Device(d) => unsafe { device::add(d) },
-        Owner::Resource(r) => unsafe { add(r) },
-    }
+    unsafe { add((*this).resource) }
 }
 pub(super) unsafe extern "system" fn surface_release(this: *mut Level) -> u32 {
-    match unsafe { (*this).owner } {
-        Owner::Device(d) => unsafe { device::release(d) },
-        Owner::Resource(r) => unsafe { release(r) },
-    }
+    unsafe { release((*this).resource) }
 }
 unsafe extern "system" fn surface_device(this: *mut Level, out: *mut *mut Device) -> i32 {
     unsafe { device::share(Level::device(this), out) }
 }
 unsafe extern "system" fn surface_set_priority(this: *mut Level, value: u32) -> u32 {
-    match unsafe { (*this).owner } {
-        Owner::Resource(r) if unsafe { (*r).kind } == RTYPE_SURFACE => unsafe {
+    unsafe {
+        let r = (*this).resource;
+        if (*r).kind == RTYPE_SURFACE && !(*r).swap_chain {
             set_priority(r, value)
-        },
-        _ => 0,
+        } else {
+            0
+        }
     }
 }
 unsafe extern "system" fn surface_get_priority(this: *mut Level) -> u32 {
-    match unsafe { (*this).owner } {
-        Owner::Resource(r) if unsafe { (*r).kind } == RTYPE_SURFACE => unsafe { (*r).priority },
-        _ => 0,
+    unsafe {
+        let r = (*this).resource;
+        if (*r).kind == RTYPE_SURFACE {
+            (*r).priority
+        } else {
+            0
+        }
     }
 }
 unsafe extern "system" fn surface_type(_: *mut Level) -> u32 {
@@ -866,11 +912,13 @@ unsafe extern "system" fn surface_type(_: *mut Level) -> u32 {
 }
 unsafe extern "system" fn container(this: *mut Level, id: *const Guid, out: *mut usize) -> i32 {
     unsafe {
-        match (*this).owner {
-            Owner::Device(d) => device::chain_query(d, id, out),
-            Owner::Resource(r) if (*r).kind == RTYPE_TEXTURE => texture_query(r, id, out),
-            // A standalone surface's container is its device.
-            Owner::Resource(r) => device::query((*r).device, id, out),
+        let r = (*this).resource;
+        if (*r).swap_chain && !(*(*r).device).api.is_eight() {
+            device::chain_query((*r).device, id, out)
+        } else if (*r).kind == RTYPE_TEXTURE {
+            texture_query(r, id, out)
+        } else {
+            device::query((*r).device, id, out)
         }
     }
 }
@@ -1053,6 +1101,11 @@ pub(super) unsafe extern "system" fn create_texture(
         return INVALID;
     }
     unsafe {
+        // The NT 10 runtime leaves the texture and vertex buffer outputs
+        // untouched on Ex managed-pool rejection. Index buffers clear it.
+        if pool == POOL_MANAGED && (*device).api == Api::Ex {
+            return INVALID;
+        }
         out.write(core::ptr::null_mut());
         let _guard = lock(device);
         let full = width.max(height).max(1).ilog2() + 1;
@@ -1121,6 +1174,12 @@ pub(super) unsafe extern "system" fn create_buffer<const INDEX: bool>(
         return INVALID;
     }
     unsafe {
+        if pool == POOL_MANAGED && (*device).api == Api::Ex {
+            if INDEX {
+                out.write(ptr::null_mut());
+            }
+            return INVALID;
+        }
         out.write(core::ptr::null_mut());
         let _guard = lock(device);
         // The SDK signatures differ only in the fourth parameter.
@@ -1232,22 +1291,71 @@ unsafe fn depth_surface(
     }
 }
 
-pub(super) unsafe fn auto_depth(
+/// Allocate both implicit surfaces before changing bindings. A live Ex
+/// back buffer can outlast the swap chain resize, including its pixel data.
+pub(super) unsafe fn implicit(
     device: *mut Device,
     p: &PresentParameters,
-) -> Result<*mut Level, i32> {
-    if p.enable_auto_depth_stencil == 0 {
-        return Ok(ptr::null_mut());
-    }
+    preserve: bool,
+) -> Result<(*mut Level, *mut Level), i32> {
     unsafe {
-        depth_surface(
+        let d = &*device;
+        let mut retained = d.managed_memory;
+        if preserve {
+            retained = d.memory;
+            // Only the swap chain, target and depth bindings are retired.
+            // Textures can also be bound as samplers, so keep their charge.
+            for level in [d.back, d.depth] {
+                if !level.is_null() {
+                    let r = &*Level::resource(level);
+                    if r.refs.load(Ordering::Acquire) == 0 {
+                        retained -= r.image.bytes();
+                    }
+                }
+            }
+        }
+        let (w, h) = (p.back_buffer_width, p.back_buffer_height);
+        let image = Image::new(w, h, p.back_buffer_format)?;
+        let bytes = image.bytes();
+        let back = make(
             device,
-            p.back_buffer_width,
-            p.back_buffer_height,
-            p.auto_depth_stencil_format,
-            Initial::Bound,
-        )
+            RTYPE_SURFACE,
+            USAGE_RENDERTARGET,
+            POOL_DEFAULT,
+            0,
+            image,
+            Vec::new(),
+            p.flags & 1 != 0,
+            1,
+            Initial::Bound { retained },
+        )?;
+        (*back).swap_chain = true;
+        let depth = if p.enable_auto_depth_stencil != 0 {
+            let initial = Initial::Bound {
+                retained: retained + bytes,
+            };
+            match depth_surface(device, w, h, p.auto_depth_stencil_format, initial) {
+                Ok(depth) => depth,
+                Err(e) => {
+                    unbind(back);
+                    return Err(e);
+                }
+            }
+        } else {
+            ptr::null_mut()
+        };
+        Ok((&raw mut (*back).level, depth))
     }
+}
+
+/// Before releasing the shared frame surface, copy any still-referenced
+/// plane back to its resource. Other implicit surfaces die at reset.
+pub(super) unsafe fn preserve_plane(level: *mut Level) -> bool {
+    level.is_null()
+        || unsafe {
+            (*Level::resource(level)).refs.load(Ordering::Acquire) == 0
+                || (*Level::image(level)).sync()
+        }
 }
 
 pub(super) unsafe extern "system" fn create_depth(
@@ -1381,7 +1489,6 @@ pub(super) unsafe extern "system" fn update_texture(
         }
     }
     let (s, t) = unsafe { (&mut *source, &mut *target) };
-    t.frame = None;
     if s.kind != RTYPE_TEXTURE
         || t.kind != RTYPE_TEXTURE
         || s.pool != POOL_SYSTEMMEM
@@ -1410,10 +1517,15 @@ pub(super) unsafe extern "system" fn update_texture(
     if top.width != t.image.width || top.height != t.image.height {
         return INVALID;
     }
-    let Some([l, top, r, b]) = s.dirty.take() else {
+    let Some([l, top, r, b]) = s.dirty else {
         return OK;
     };
     let visible = t.visible_last() as usize;
+    if !t.image.sync() || !t.mips[..visible].iter_mut().all(Image::sync) {
+        return DEVICE_LOST;
+    }
+    s.dirty = None;
+    t.frame = None;
     for (i, dst) in core::iter::once(&mut t.image)
         .chain(t.mips.iter_mut().take(visible))
         .enumerate()
@@ -1470,11 +1582,10 @@ pub(super) unsafe extern "system" fn update_surface(
         {
             return INVALID;
         }
-        t.sync();
-        let resource = Level::resource(target);
-        if !resource.is_null() {
-            (*resource).frame = None;
+        if !t.sync() {
+            return DEVICE_LOST;
         }
+        (*Level::resource(target)).frame = None;
         copy(s, area, t, x as u32, y as u32);
     }
     OK
@@ -1490,8 +1601,17 @@ pub(super) unsafe extern "system" fn render_target_data(
         if source.is_null() || target.is_null() || source == target {
             return INVALID;
         }
-        (*Level::image(source)).sync();
-        let (s, t) = (&*Level::image(source), &mut *Level::image(target));
+        if Level::device(source) != device || Level::device(target) != device {
+            return INVALID;
+        }
+        read_target(source, target)
+    }
+}
+
+/// Caller holds the common device lock and has checked both identities.
+unsafe fn read_target(source: *mut Level, target: *mut Level) -> i32 {
+    unsafe {
+        let (s, t) = (&mut *Level::image(source), &mut *Level::image(target));
         if Level::usage(source) & USAGE_RENDERTARGET == 0
             || Level::pool(target) != POOL_SYSTEMMEM
             || s.width != t.width
@@ -1502,10 +1622,10 @@ pub(super) unsafe extern "system" fn render_target_data(
         {
             return INVALID;
         }
-        let resource = Level::resource(target);
-        if !resource.is_null() {
-            (*resource).frame = None;
+        if !s.snapshot() {
+            return DEVICE_LOST;
         }
+        (*Level::resource(target)).frame = None;
         copy(s, s.whole(), t, 0, 0);
     }
     OK
@@ -1520,22 +1640,28 @@ pub(super) unsafe extern "system" fn color_fill(
     unsafe {
         let _guard = lock(device);
         if target.is_null()
+            || Level::device(target) != device
             || Level::pool(target) != POOL_DEFAULT
             || Level::usage(target) == USAGE_DEPTHSTENCIL
+            || ((*Level::resource(target)).kind == RTYPE_TEXTURE
+                && Level::usage(target) & USAGE_RENDERTARGET == 0)
         {
             return INVALID;
         }
-        let image = &mut *Level::image(target);
+        let image = &*Level::image(target);
         let Some(area) = image.area(rect) else {
             return INVALID;
         };
-        if image.locked || compression(image.format).is_some() || packed_color(image.format) {
+        if image.locked || !color_format(image.format) {
             return INVALID;
         }
-        image.sync();
-        let resource = Level::resource(target);
-        if !resource.is_null() {
-            (*resource).frame = None;
+        (*Level::resource(target)).frame = None;
+        if let Some(ok) = raster::frames::fill(&mut *device, target, area, color) {
+            return if ok { OK } else { DEVICE_LOST };
+        }
+        let image = &mut *Level::image(target);
+        if !image.sync() {
+            return DEVICE_LOST;
         }
         raster::fill(image, area, color);
     }
@@ -1554,10 +1680,15 @@ pub(super) unsafe extern "system" fn stretch_rect(
 ) -> i32 {
     unsafe {
         let _guard = lock(device);
-        if source.is_null() || target.is_null() || source == target {
+        if source.is_null()
+            || target.is_null()
+            || source == target
+            || Level::device(source) != device
+            || Level::device(target) != device
+        {
             return INVALID;
         }
-        let (s, t) = (&*Level::image(source), &mut *Level::image(target));
+        let (s, t) = (&*Level::image(source), &*Level::image(target));
         let (Some(from), Some(to)) = (s.area(source_rect), t.area(target_rect)) else {
             return INVALID;
         };
@@ -1571,13 +1702,25 @@ pub(super) unsafe extern "system" fn stretch_rect(
         {
             return INVALID;
         }
-        (*Level::image(source)).sync();
-        (*Level::image(target)).sync();
-        let resource = Level::resource(target);
-        if !resource.is_null() {
-            (*resource).frame = None;
+        if Level::usage(target) & USAGE_RENDERTARGET == 0
+            && (Level::usage(source) != 0
+                || (*Level::resource(source)).kind != RTYPE_SURFACE
+                || (*Level::resource(target)).kind != RTYPE_SURFACE
+                || from[2] - from[0] != to[2] - to[0]
+                || from[3] - from[1] != to[3] - to[1])
+        {
+            return INVALID;
         }
-        let (s, t) = (&*Level::image(source), &mut *Level::image(target));
+        (*Level::resource(target)).frame = None;
+        if let Some(ok) =
+            raster::frames::stretch(&mut *device, source, from, target, to, filter == 2)
+        {
+            return if ok { OK } else { DEVICE_LOST };
+        }
+        let (s, t) = (&mut *Level::image(source), &mut *Level::image(target));
+        if !s.snapshot() || !t.sync() {
+            return DEVICE_LOST;
+        }
         raster::stretch(s, from, t, to, filter == 2);
     }
     OK

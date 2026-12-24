@@ -3,6 +3,9 @@
 use super::vm::Builtin;
 use super::*;
 use alloc::format;
+mod integer;
+mod matrices;
+mod uniform;
 type Mask = [u8; 4];
 
 struct Symbol<'a> {
@@ -24,25 +27,51 @@ struct Parser<'a> {
     fragment: bool,
     version: u16,
     draw_instanced: bool,
+    draw_parameters: bool,
+    texture_multisample: bool,
+    explicit_locations: bool,
+    uniform_locations: bool,
+    binding_layout: bool,
     main: bool,
     code: Code,
     vars: Vec<Symbol<'a>>,
     funcs: Vec<Function<'a>>,
     result: Option<Value>,
 }
-fn ty(name: &str) -> Option<u32> {
+fn ty(name: &str, version: u16) -> Option<u32> {
     Some(match name {
         "float" => FLOAT,
         "bool" => BOOL,
         "int" => INT,
         "void" => 0,
         "vec2" => VEC2,
+        "ivec2" => IVEC2,
+        "ivec3" => IVEC3,
+        "uint" if version >= 130 => UINT,
+        "uvec2" if version >= 130 => UVEC2,
+        "uvec3" if version >= 130 => UVEC3,
         "vec3" => VEC3,
         "vec4" => VEC4,
+        "mat2x2" if version >= 120 => MAT2,
+        "mat2x3" if version >= 120 => MAT2X3,
+        "mat2x4" if version >= 120 => MAT2X4,
+        "mat3x2" if version >= 120 => MAT3X2,
+        "mat3x3" if version >= 120 => MAT3,
+        "mat3x4" if version >= 120 => MAT3X4,
+        "mat4x2" if version >= 120 => MAT4X2,
+        "mat4x3" if version >= 120 => MAT4X3,
+        "mat4x4" if version >= 120 => MAT4,
         "mat2" => MAT2,
         "mat3" => MAT3,
         "mat4" => MAT4,
+        "samplerBuffer" if version >= 140 => TEX_BUFFER,
+        "isamplerBuffer" if version >= 140 => ITEX_BUFFER,
+        "usamplerBuffer" if version >= 140 => UTEX_BUFFER,
+        "ivec4" => IVEC4,
+        "uvec4" if version >= 130 => UVEC4,
+        "sampler1D" => TEX_1D,
         "sampler2D" => TEX,
+        "sampler2DMS" => TEX_MS,
         "sampler2DShadow" => SHADOW,
         _ => return None,
     })
@@ -75,6 +104,11 @@ pub(super) fn compile(source: &str, fragment: bool) -> core::result::Result<Code
         words: source.words,
         version: source.version,
         draw_instanced: source.draw_instanced,
+        draw_parameters: source.draw_parameters,
+        texture_multisample: source.version >= 150 || source.texture_multisample,
+        explicit_locations: source.version >= 330 || source.explicit_locations,
+        uniform_locations: source.version >= 430 || source.uniform_locations,
+        binding_layout: source.version >= 420 || (source.version >= 130 && source.binding_layout),
         pos: 0,
         depth: 0,
         fragment,
@@ -134,6 +168,9 @@ impl<'a> Parser<'a> {
         Ok(n)
     }
     fn alloc(&mut self, ty: u32, array: usize) -> Result<Value> {
+        if ty == TEX_MS && !self.texture_multisample {
+            return Err("sampler2DMS requires GLSL 1.50 or ARB_texture_multisample");
+        }
         let initial = &mut self.code.initial;
         let v = Value {
             at: initial.len(),
@@ -186,6 +223,7 @@ impl<'a> Parser<'a> {
         {
             return Err("incompatible assignment");
         }
+        let a = self.convert(a, d.ty)?;
         for j in 0..d.size() {
             self.emit(Op::Mov(d.at + j, a.at + j))?;
         }
@@ -202,14 +240,39 @@ impl<'a> Parser<'a> {
         if t == 0 || self.vars.len() >= 2048 {
             return Err("invalid declaration or too many variables");
         }
+        if sign(t).is_some() {
+            if kind == Storage::Attribute && self.version < 130 {
+                return Err("integer vertex inputs require GLSL 1.30");
+            }
+            // GLSL 1.30 and 1.40 also require flat on integer vertex
+            // outputs. Later versions match qualifiers at link time.
+            if kind == Storage::Varying && (self.fragment || self.version < 150) {
+                return Err("integer varying requires flat");
+            }
+        }
+        if buffer_sampler(t) && kind != Storage::Uniform && kind != Storage::Local {
+            return Err("invalid buffer sampler storage");
+        }
         let val = self.alloc(t, array)?;
         let global = if kind != Storage::Local {
-            if self.code.globals.iter().any(|g| g.name == name) {
+            if self.code.globals.iter().any(|g| g.base_name() == name)
+                || self
+                    .code
+                    .blocks
+                    .iter()
+                    .any(|b| b.name == name || b.instance.as_deref() == Some(name))
+            {
                 return Err("duplicate global");
+            }
+            let mut reflected = String::from(name);
+            if kind == Storage::Attribute && array > 0 {
+                reflected.push_str("[0]");
             }
             self.code.globals.push(Global {
                 field: None,
-                name: name.into(),
+                sampler_binding: None,
+                location: None,
+                name: reflected,
                 kind,
                 val,
                 used: false,
@@ -220,7 +283,7 @@ impl<'a> Parser<'a> {
         };
         let readonly = constant
             || matches!(kind, Storage::Uniform | Storage::Attribute)
-            || self.fragment && kind == Storage::Varying;
+            || self.fragment && kind.varying();
         self.vars.push(Symbol {
             name,
             val,
@@ -235,12 +298,18 @@ impl<'a> Parser<'a> {
         } else {
             name
         };
-        let sym = self
-            .vars
-            .iter()
-            .rev()
-            .find(|s| s.name == name)
-            .ok_or("undeclared variable")?;
+        let Some(sym) = self.vars.iter().rev().find(|s| s.name == name) else {
+            if !write
+                && let Some(i) = self
+                    .code
+                    .blocks
+                    .iter()
+                    .position(|b| b.instance.as_deref() == Some(name))
+            {
+                return self.block_member(i);
+            }
+            return Err("undeclared variable");
+        };
         if write && sym.readonly {
             return Err("read-only variable");
         }
@@ -276,6 +345,16 @@ impl<'a> Parser<'a> {
                         .at,
                 );
             }
+            if self.draw_parameters {
+                self.code.draw_parameters = Some([
+                    self.declare("gl_BaseVertexARB", INT, 0, Storage::Builtin, true)?
+                        .at,
+                    self.declare("gl_BaseInstanceARB", INT, 0, Storage::Builtin, true)?
+                        .at,
+                    self.declare("gl_DrawIDARB", INT, 0, Storage::Builtin, true)?
+                        .at,
+                ]);
+            }
             if self.version >= 140 || self.draw_instanced {
                 let name = if self.version >= 140 {
                     "gl_InstanceID"
@@ -288,62 +367,61 @@ impl<'a> Parser<'a> {
         }
         let mut default_layout = (false, false);
         while !self.peek().is_empty() {
-            if self.version >= 140
-                && (self.peek() == "layout"
-                    || self.peek() == "uniform" && self.words.get(self.pos + 2) == Some(&"{"))
-            {
-                let layout = self.block_layout(default_layout, false)?;
-                self.need("uniform")?;
-                if self.eat(";") {
-                    default_layout = layout;
-                } else {
-                    self.uniform_block(layout)?;
-                }
-                continue;
-            }
             if self.eat(";") {
                 continue;
             }
-            if self.version >= 130 && self.fragment && self.eat("out") {
-                self.need("vec4")?;
-                let name = self.name()?;
-                self.need(";")?;
-                if name.starts_with("gl_") || self.vars.iter().any(|sym| sym.name == name) {
-                    return Err("invalid fragment output");
-                }
-                // The packet path reads register zero. Reuse that register
-                // for a single named output linked to location zero.
-                if self.vars[0].name == "gl_FragColor" {
-                    if self.code.globals[0].used {
-                        return Err("mixed fragment outputs");
-                    }
-                    self.vars[0].name = name;
-                    self.code.globals[0].name = name.into();
-                    self.code.globals[0].kind = Storage::Output;
-                } else {
-                    self.declare(name, VEC4, 0, Storage::Output, false)?;
-                }
+            if self.starts_uniform() {
+                self.uniform_declaration(&mut default_layout)?;
                 continue;
+            }
+            let location = if self.peek() == "layout" {
+                Some(self.interface_location()?)
+            } else {
+                None
+            };
+            if self.version >= 130 && self.fragment && self.eat("out") {
+                self.fragment_outputs(location)?;
+                continue;
+            }
+            let flat = self.version >= 130 && self.eat("flat");
+            if flat && !matches!((self.fragment, self.peek()), (true, "in") | (false, "out")) {
+                return Err("flat requires a vertex output or fragment input");
             }
             let kind = match self.peek() {
                 "in" if self.version >= 130 && !self.fragment => Storage::Attribute,
                 "in" if self.version >= 130 => Storage::Varying,
                 "out" if self.version >= 130 => Storage::Varying,
                 "varying" => Storage::Varying,
-                "uniform" => Storage::Uniform,
                 "attribute" if !self.fragment => Storage::Attribute,
                 _ => Storage::Local,
             };
+            if location.is_some() && kind != Storage::Attribute {
+                return Err("location requires a vertex input or fragment output");
+            }
             if kind != Storage::Local {
                 self.pos += 1
             }
             let constant = self.eat("const");
-            let t = ty(self.take()?).ok_or("unknown type")?;
+            if constant && kind != Storage::Local {
+                return Err("invalid const qualifier");
+            }
+            let t = ty(self.take()?, self.version).ok_or("unknown type")?;
+            let kind = if flat {
+                if sign(t).is_none() && !matches!(t, FLOAT | VEC2 | VEC3 | VEC4) {
+                    return Err("unsupported flat declaration");
+                }
+                Storage::Flat
+            } else {
+                kind
+            };
             let name = self.name()?;
             if self.eat("(") {
+                if kind != Storage::Local {
+                    return Err("invalid function qualifier");
+                }
                 self.function(name, t)?
             } else {
-                self.declaration(name, t, kind, constant)?;
+                self.declaration(name, t, kind, constant, location)?;
                 self.need(";")?
             }
         }
@@ -361,72 +439,74 @@ impl<'a> Parser<'a> {
         }
         Ok(())
     }
-    // The pair is (std140, row_major). Shared layouts also use std140
-    // packing here, but qualifiers must still agree between stages.
-    fn block_layout(&mut self, mut layout: (bool, bool), member: bool) -> Result<(bool, bool)> {
-        while self.eat("layout") {
-            self.need("(")?;
-            loop {
-                match self.take()? {
-                    "row_major" => layout.1 = true,
-                    "column_major" => layout.1 = false,
-                    "std140" if !member => layout.0 = true,
-                    "shared" if !member => layout.0 = false,
-                    _ => return Err("unsupported uniform layout"),
-                }
-                if !self.eat(",") {
-                    break;
-                }
-            }
-            self.need(")")?;
+    fn interface_location(&mut self) -> Result<usize> {
+        if !self.explicit_locations {
+            return Err("location requires GLSL 3.30 or ARB_explicit_attrib_location");
         }
-        Ok(layout)
+        self.need("layout")?;
+        self.need("(")?;
+        let mut location = None;
+        let mut indexed = false;
+        loop {
+            let key = self.take()?;
+            self.need("=")?;
+            let number = preprocess::integer(self.take()?)?;
+            if number > i32::MAX as u32 {
+                return Err("location exceeds signed integer range");
+            }
+            match key {
+                "location" if location.is_none() => location = Some(number as usize),
+                "index" if self.fragment && self.version >= 330 && !indexed => {
+                    if number != 0 {
+                        return Err("dual-source blending unsupported");
+                    }
+                    indexed = true;
+                }
+                _ => return Err("invalid or duplicate location qualifier"),
+            }
+            if !self.eat(",") {
+                break;
+            }
+        }
+        self.need(")")?;
+        location.ok_or("missing location")
     }
 
-    fn uniform_block(&mut self, layout: (bool, bool)) -> Result<()> {
-        let name = self.name()?;
-        if self.code.blocks.len() >= STAGE_BLOCKS
-            || name.starts_with("gl_")
-            || self.code.blocks.iter().any(|b| b.name == name)
-        {
-            return Err("invalid or duplicate uniform block");
-        }
-        self.need("{")?;
-        let first = self.code.globals.len();
-        let mut size = 0;
-        while !self.eat("}") {
-            let (_, row) = self.block_layout(layout, true)?;
-            let t = ty(self.take()?).ok_or("unsupported block member")?;
-            if matches!(t, TEX | SHADOW | 0) {
-                return Err("invalid block member");
+    fn fragment_outputs(&mut self, location: Option<usize>) -> Result<()> {
+        self.need("vec4")?;
+        loop {
+            let name = self.name()?;
+            let array = self.array()?;
+            if name.starts_with("gl_") || self.vars.iter().any(|sym| sym.name == name) {
+                return Err("invalid fragment output");
             }
-            loop {
-                let key = self.name()?;
-                if key.starts_with("gl_") {
-                    return Err("reserved uniform name");
+            if self.vars[0].name == "gl_FragColor" {
+                if self.code.globals[0].used {
+                    return Err("mixed fragment outputs");
                 }
-                let array = self.array()?;
-                let v = self.declare(key, t, array, Storage::Uniform, true)?;
-                self.code.globals.last_mut().unwrap().field =
-                    Some(Field::place(v, row, &mut size)?);
-                if !self.eat(",") {
-                    break;
-                }
+                // A single color can reuse register zero on the packet and
+                // device paths. An array needs a separate contiguous range
+                // so that it cannot overwrite FragCoord or FrontFacing.
+                let val = if array == 0 {
+                    self.vars[0].val
+                } else {
+                    self.alloc(VEC4, array)?
+                };
+                self.vars[0].name = name;
+                self.vars[0].val = val;
+                let output = &mut self.code.globals[0];
+                output.name = name.into();
+                output.val = val;
+                output.kind = Storage::Output;
+                output.location = location;
+            } else {
+                self.declare(name, VEC4, array, Storage::Output, false)?;
+                self.code.globals.last_mut().unwrap().location = location;
             }
-            self.need(";")?;
+            if !self.eat(",") {
+                return self.need(";");
+            }
         }
-        self.need(";")?;
-        let end = self.code.globals.len();
-        if first == end {
-            return Err("empty uniform block");
-        }
-        self.code.blocks.push(Declaration {
-            name: name.into(),
-            layout,
-            bytes: size.next_multiple_of(16),
-            globals: first..end,
-        });
-        Ok(())
     }
 
     fn declaration(
@@ -435,10 +515,22 @@ impl<'a> Parser<'a> {
         t: u32,
         kind: Storage,
         constant: bool,
+        location: Option<usize>,
     ) -> Result<()> {
         loop {
             let array = self.array()?;
+            if kind == Storage::Attribute {
+                if array != 0 && self.version < 150 {
+                    return Err("vertex input arrays require GLSL 1.50");
+                }
+                if name.starts_with("gl_") || t == BOOL || is_sampler(t) {
+                    return Err("invalid vertex input");
+                }
+            }
             let d = self.declare(name, t, array, kind, constant)?;
+            if matches!(kind, Storage::Attribute | Storage::Uniform) {
+                self.code.globals.last_mut().unwrap().location = location;
+            }
             if self.eat("=") {
                 if kind != Storage::Local {
                     return Err("invalid initializer");
@@ -461,7 +553,7 @@ impl<'a> Parser<'a> {
             loop {
                 let constant = self.eat("const");
                 self.eat("in");
-                let t = ty(self.take()?).ok_or("unknown parameter type")?;
+                let t = ty(self.take()?, self.version).ok_or("unknown parameter type")?;
                 let key = self.name()?;
                 let array = self.array()?;
                 params.push(self.declare(key, t, array, Storage::Local, constant)?);
@@ -564,10 +656,10 @@ impl<'a> Parser<'a> {
     }
     fn simple(&mut self) -> Result<()> {
         let constant = self.eat("const");
-        if let Some(t) = ty(self.peek()) {
+        if let Some(t) = ty(self.peek(), self.version) {
             self.pos += 1;
             let name = self.name()?;
-            return self.declaration(name, t, Storage::Local, constant);
+            return self.declaration(name, t, Storage::Local, constant, None);
         }
         let prefix = matches!(self.peek(), "++" | "--")
             .then(|| self.take())
@@ -588,19 +680,20 @@ impl<'a> Parser<'a> {
             if d.array > 0 && k < d.array {
                 d.at += k * cols(d.ty);
                 d.array = 0
-            } else if d.array == 0 && k < d.width() {
-                if cols(d.ty) > 1 {
-                    d.at += k;
-                    d.ty = vector(d.width())
-                } else {
-                    field = Some(([k as u8; 4], 1));
-                    break;
-                }
+            } else if d.array == 0 && cols(d.ty) > 1 && k < cols(d.ty) {
+                d.at += k;
+                d.ty = vector(d.width())
+            } else if d.array == 0 && cols(d.ty) == 1 && k < d.width() {
+                field = Some(([k as u8; 4], 1));
+                break;
             } else {
                 return Err("index out of range");
             }
         }
         if field.is_none() && self.eat(".") {
+            if d.size() != 1 {
+                return Err("expected vector");
+            }
             let f = self.name()?;
             field = Some((swizzle(f, d.width())?, f.len()));
         }
@@ -610,7 +703,11 @@ impl<'a> Parser<'a> {
             self.take()?
         };
         let mut a = match op {
-            "++" | "--" => self.literal(INT, 1.)?,
+            "++" | "--" => self.number(if sign(d.ty) == Some(Sign::Unsigned) {
+                "1u"
+            } else {
+                "1"
+            })?,
             "=" | "+=" | "-=" | "*=" | "/=" => self.expr(0)?,
             _ => return Err("expected assignment"),
         };
@@ -631,6 +728,7 @@ impl<'a> Parser<'a> {
                     return Err("repeated component");
                 }
             }
+            let a = self.convert(a, d.ty)?;
             self.emit(Op::Insert(d.at, a.at, mask, n))?;
         } else {
             self.copy(d, a)?
@@ -638,7 +736,12 @@ impl<'a> Parser<'a> {
         Ok(())
     }
     fn shuffle(&mut self, a: Value, mask: Mask, n: usize) -> Result<Value> {
-        let v = self.alloc(vector(n), 0)?;
+        let ty = if let Some(kind) = sign(a.ty) {
+            kind.vector(n)
+        } else {
+            vector(n)
+        };
+        let v = self.alloc(ty, 0)?;
         self.emit(Op::Shuffle(v.at, a.at, mask))?;
         Ok(v)
     }
@@ -654,10 +757,19 @@ impl<'a> Parser<'a> {
                 self.need(")")?;
                 v
             }
-            "-" | "!" | "+" => {
-                let v = self.expr(7)?;
+            "-" | "!" | "+" | "~" => {
+                let v = self.expr(11)?;
                 if word == "+" {
                     v
+                } else if let Some(kind) = sign(v.ty) {
+                    let op = match word {
+                        "-" => Word::Neg,
+                        "~" if self.version >= 130 => Word::Invert,
+                        _ => return Err("invalid integer unary operator"),
+                    };
+                    self.word(op, kind, v.ty, &[v])?
+                } else if word == "~" {
+                    return Err("integer operand required");
                 } else {
                     let out = self.alloc(v.ty, 0)?;
                     for i in 0..cols(v.ty) {
@@ -677,24 +789,16 @@ impl<'a> Parser<'a> {
             }
             "true" | "false" => self.literal(BOOL, if word == "true" { 1. } else { 0. })?,
             _ if word.starts_with('.') || word.as_bytes()[0].is_ascii_digit() => {
-                let n = word
-                    .trim_end_matches(['f', 'F'])
-                    .parse::<f32>()
-                    .map_err(|_| "invalid number")?;
-                self.literal(
-                    if word.contains(['.', 'e', 'E']) {
-                        FLOAT
-                    } else {
-                        INT
-                    },
-                    n,
-                )?
+                self.number(word)?
             }
-            _ if self.peek() == "(" || ty(word).is_some() => self.call(word)?,
+            _ if self.peek() == "(" || ty(word, self.version).is_some() => self.call(word)?,
             _ => self.lookup(word, false)?,
         };
         loop {
             if self.eat(".") {
+                if a.size() != 1 {
+                    return Err("expected vector");
+                }
                 let f = self.name()?;
                 a = self.shuffle(a, swizzle(f, a.width())?, f.len())?;
                 continue;
@@ -702,36 +806,53 @@ impl<'a> Parser<'a> {
             if self.eat("[") {
                 let i = self.expr(0)?;
                 self.need("]")?;
+                let i = self.convert(i, FLOAT)?;
                 if a.array > 0 || cols(a.ty) > 1 {
                     let (t, count) = if a.array > 0 {
                         (a.ty, a.array)
                     } else {
-                        (vector(a.width()), a.width())
+                        (vector(a.width()), cols(a.ty))
                     };
                     let out = self.alloc(t, 0)?;
                     self.emit(Op::Index(out.at, a.at, i.at, count, cols(t)))?;
                     a = out
                 } else {
-                    let out = self.alloc(FLOAT, 0)?;
+                    let out = self.alloc(
+                        if let Some(kind) = sign(a.ty) {
+                            kind.vector(1)
+                        } else {
+                            FLOAT
+                        },
+                        0,
+                    )?;
                     self.emit(Op::Lane(out.at, a.at, i.at, a.width()))?;
                     a = out
                 }
                 continue;
             }
-            let op = self.peek();
+            let mut op = self.peek();
+            // The common lexer leaves shifts as two tokens.
+            let shift = matches!(op, "<" | ">") && self.words.get(self.pos + 1) == Some(&op);
+            if shift {
+                op = if op == "<" { "<<" } else { ">>" }
+            }
             let prec = match op {
                 "||" => 1,
                 "&&" => 2,
-                "==" | "!=" => 3,
-                "<" | ">" | "<=" | ">=" => 4,
-                "+" | "-" => 5,
-                "*" | "/" => 6,
+                "|" => 3,
+                "^" => 4,
+                "&" => 5,
+                "==" | "!=" => 6,
+                "<" | ">" | "<=" | ">=" => 7,
+                "<<" | ">>" => 8,
+                "+" | "-" => 9,
+                "*" | "/" | "%" => 10,
                 _ => break,
             };
             if prec < min {
                 break;
             }
-            self.pos += 1;
+            self.pos += 1 + usize::from(shift);
             let b = self.expr(prec + 1)?;
             a = self.binary(op, a, b)?;
         }
@@ -753,6 +874,14 @@ impl<'a> Parser<'a> {
     }
     fn binary(&mut self, op: &str, a: Value, b: Value) -> Result<Value> {
         use self::Builtin::*;
+        if self.version < 130 && matches!(op, "%" | "&" | "|" | "^" | "<<" | ">>") {
+            return Err("integer operator requires GLSL 1.30");
+        }
+        if let (Some(kind), Some(rhs)) = (sign(a.ty), sign(b.ty)) {
+            return self.integer_binary(op, a, b, kind, rhs);
+        }
+        let a = self.convert(a, FLOAT)?;
+        let b = self.convert(b, FLOAT)?;
         let f = match op {
             "+" => Add,
             "-" => Sub,
@@ -768,40 +897,23 @@ impl<'a> Parser<'a> {
             ">=" => Ge,
             _ => return Err("unknown operator"),
         };
-        let n = a.width().max(b.width());
-        if a.array + b.array != 0 || a.width() != b.width() && a.width().min(b.width()) > 1 {
+        if a.array + b.array != 0 {
             return Err("operand dimensions");
         }
-        let (m, k) = (cols(a.ty), cols(b.ty));
-        if f == Mul && m.max(k) > 1 && a.width().min(b.width()) > 1 {
-            let out = self.alloc(if m.min(k) > 1 { a.ty } else { vector(n) }, 0)?;
-            if m == 1 {
-                self.emit(Op::Mat(out.at, b.at, a.at, n, true))?;
-            } else {
-                for i in 0..k {
-                    self.emit(Op::Mat(out.at + i, a.at, b.at + i, n, false))?;
-                }
-            }
-            return Ok(out);
+        if cols(a.ty) > 1 || cols(b.ty) > 1 {
+            return self.matrix_binary(f, a, b);
+        }
+        let n = a.width().max(b.width());
+        if a.width() != b.width() && a.width().min(b.width()) > 1 {
+            return Err("operand dimensions");
         }
         let t = if !matches!(f, Add | Sub | Mul | Div) {
             BOOL
-        } else if m > 1 {
-            a.ty
-        } else if k > 1 {
-            b.ty
-        } else if a.ty == INT && b.ty == INT {
-            INT
         } else {
             vector(n)
         };
         let out = self.alloc(t, 0)?;
-        for j in 0..cols(t) {
-            self.emit(Op::Math(f, out.at + j, [a.at + j % m, b.at + j % k, 0], n))?;
-        }
-        if t == INT && f == Div {
-            self.emit(Op::Math(Int, out.at, [out.at, 0, 0], 1))?;
-        }
+        self.emit(Op::Math(f, out.at, [a.at, b.at, 0], n))?;
         Ok(out)
     }
     fn call(&mut self, name: &str) -> Result<Value> {
@@ -820,7 +932,7 @@ impl<'a> Parser<'a> {
                 self.need(",")?;
             }
         }
-        if let Some(t) = ty(name) {
+        if let Some(t) = ty(name, self.version) {
             return self.construct(t, array, &args);
         }
         if let Some(index) = self.funcs.iter().position(|f| {
@@ -848,7 +960,7 @@ impl<'a> Parser<'a> {
     }
     fn construct(&mut self, t: u32, array: usize, args: &[Value]) -> Result<Value> {
         let a = *args.first().ok_or("empty constructor")?;
-        if matches!(t, 0 | TEX | SHADOW) {
+        if t == 0 || is_sampler(t) {
             return Err("invalid constructor");
         }
         if array > 0 {
@@ -882,29 +994,27 @@ impl<'a> Parser<'a> {
                 let zero = self.literal(FLOAT, 0.)?;
                 return self.binary("!=", src, zero);
             }
-            if t == INT {
-                let out = self.alloc(INT, 0)?;
-                self.emit(Op::Math(Builtin::Int, out.at, [src.at, 0, 0], 1))?;
-                return Ok(out);
-            }
+            let src = self.convert(src, t)?;
             return Ok(Value { ty: t, ..src });
         }
         let d = self.alloc(t, 0)?;
         if args.len() == 1 && a.width() == 1 {
+            let a = self.convert(a, t)?;
             if cols(t) == 1 {
                 self.emit(Op::Mov(d.at, a.at))?;
             } else {
-                for j in 0..n {
+                for j in 0..n.min(cols(t)) {
                     self.emit(Op::Insert(d.at + j, a.at, [j as u8; 4], 1))?;
                 }
             }
             return Ok(d);
         }
         if args.len() == 1 && cols(a.ty) > 1 && cols(t) > 1 {
-            for j in 0..n {
-                if j >= a.width() {
-                    self.code.initial[d.at + j][j] = 1.
-                } else {
+            for j in 0..cols(t) {
+                if j < n && (j >= a.width() || j >= cols(a.ty)) {
+                    self.code.initial[d.at + j][j] = 1.;
+                }
+                if j < cols(a.ty) {
                     self.emit(Op::Insert(
                         d.at + j,
                         a.at + j,
@@ -920,6 +1030,7 @@ impl<'a> Parser<'a> {
             if at >= n * cols(t) || arg.size() != 1 {
                 return Err("invalid vector or matrix arguments");
             }
+            let arg = self.convert(arg, t)?;
             let mut j = 0;
             while j < arg.width() && at < n * cols(t) {
                 let k = at % n;
@@ -946,27 +1057,10 @@ impl<'a> Parser<'a> {
     }
     fn builtin(&mut self, name: &str, args: &[Value]) -> Result<Value> {
         use self::Builtin::*;
-        if name == "transpose" && self.version >= 120 {
-            let [m] = args else {
-                return Err("wrong number of arguments");
-            };
-            if !(MAT2..=MAT4).contains(&m.ty) {
-                return Err("transpose requires a square matrix");
-            }
-            let n = cols(m.ty);
-            let d = self.alloc(m.ty, 0)?;
-            for i in 0..n {
-                let column = Value {
-                    at: m.at + i,
-                    ty: vector(n),
-                    array: 0,
-                };
-                for j in 0..n {
-                    let lane = self.shuffle(column, [j as u8; 4], 1)?;
-                    self.emit(Op::Insert(d.at + j, lane.at, [i as u8, 0, 0, 0], 1))?;
-                }
-            }
-            return Ok(d);
+        if matches!(name, "transpose" | "matrixCompMult" | "outerProduct")
+            || args.iter().any(|a| cols(a.ty) > 1)
+        {
+            return self.matrix_builtin(name, args);
         }
         let f = match name {
             "dot" => Dot,
@@ -995,6 +1089,44 @@ impl<'a> Parser<'a> {
             "any" => Any,
             "lessThan" => Less,
             "greaterThan" => Greater,
+            "texelFetch" | "textureSize" if self.version >= 130 => {
+                if args.iter().any(|a| a.array != 0) {
+                    return Err("texture operands must not be arrays");
+                }
+                match (name, args) {
+                    // Buffer coordinates and sizes are integer words. Keep
+                    // the texel in its declared type until a GLSL conversion.
+                    ("texelFetch", [s, x]) if buffer_sampler(s.ty) && x.ty == INT => {
+                        let (ty, component) = match s.ty {
+                            ITEX_BUFFER => (IVEC4, INT),
+                            UTEX_BUFFER => (UVEC4, UINT),
+                            _ => (VEC4, FLOAT),
+                        };
+                        let dst = self.alloc(ty, 0)?;
+                        self.emit(Op::FetchBuffer(dst.at, s.at, x.at, component))?;
+                        return Ok(dst);
+                    }
+                    ("textureSize", [s]) if buffer_sampler(s.ty) => {
+                        let dst = self.alloc(INT, 0)?;
+                        self.emit(Op::SizeBuffer(dst.at, s.at))?;
+                        return Ok(dst);
+                    }
+                    ("texelFetch", [s, x, i]) if s.ty == TEX_1D && x.ty == INT && i.ty == INT => {
+                        Fetch1D
+                    }
+                    ("textureSize", [s, i]) if s.ty == TEX_1D && i.ty == INT => Size1D,
+                    ("texelFetch", [s, xy, i])
+                        if matches!(s.ty, TEX | TEX_MS) && xy.ty == IVEC2 && i.ty == INT =>
+                    {
+                        Fetch { ms: s.ty == TEX_MS }
+                    }
+                    ("textureSize", [s]) if s.ty == TEX_MS => Size { ms: true },
+                    ("textureSize", [s, i]) if matches!(s.ty, TEX | SHADOW) && i.ty == INT => {
+                        Size { ms: false }
+                    }
+                    _ => return Err("invalid texture size or fetch operands"),
+                }
+            }
             "texture" | "textureProj"
                 if self.version >= 130 && args.first().is_some_and(|s| s.ty == SHADOW) =>
             {
@@ -1003,6 +1135,10 @@ impl<'a> Parser<'a> {
                     scalar: true,
                 }
             }
+            "texture" if self.version >= 130 && args.first().is_some_and(|s| s.ty == TEX_1D) => {
+                Tex1D
+            }
+            "texture1D" => Tex1D,
             "texture" if self.version >= 130 => Tex,
             "texture2D" => Tex,
             "shadow2D" | "shadow2DProj" => Shadow {
@@ -1014,7 +1150,8 @@ impl<'a> Parser<'a> {
             _ => return Err("unknown function or signature"),
         };
         let count = match f {
-            Clamp | Mix => 3,
+            Clamp | Mix | Fetch1D | Fetch { .. } => 3,
+            Size1D | Size { ms: false } => 2,
             Dot
             | Cross
             | Reflect
@@ -1026,6 +1163,7 @@ impl<'a> Parser<'a> {
             | Less
             | Greater
             | Tex
+            | Tex1D
             | Shadow { .. } => 2,
             _ => 1,
         };
@@ -1033,6 +1171,7 @@ impl<'a> Parser<'a> {
             return Err("wrong number of arguments");
         }
         let sampler = match f {
+            Tex1D => Some((TEX_1D, FLOAT)),
             Tex => Some((TEX, VEC2)),
             Shadow { projected, .. } => Some((SHADOW, if projected { VEC4 } else { VEC3 })),
             _ => None,
@@ -1051,22 +1190,36 @@ impl<'a> Parser<'a> {
         if matches!(f, Dx | Dy) && !self.fragment {
             return Err("fragment derivatives require a fragment stage");
         }
+        if let Some(kind) = sign(args[0].ty) {
+            return self.integer_builtin(f, args, kind);
+        }
         let n = args[0].width();
         let t = match f {
             Shadow { scalar: true, .. } => FLOAT,
-            Tex | Shadow { .. } => VEC4,
+            Tex | Tex1D | Shadow { .. } | Fetch1D | Fetch { .. } => VEC4,
+            Size1D => INT,
+            Size { .. } => IVEC2,
             Dot | Length => FLOAT,
             Any | All => BOOL,
             Step => args[1].ty,
             _ => args[0].ty,
         };
+        // Texture and floating-point builtins consume numeric lanes.
+        let mut inputs = [0; 3];
+        for (reg, &arg) in inputs.iter_mut().zip(args) {
+            *reg = self.convert(arg, FLOAT)?.at;
+        }
         let dst = self.alloc(t, 0)?;
-        self.emit(Op::Math(
-            f,
-            dst.at,
-            core::array::from_fn(|i| args.get(i).map_or(0, |v| v.at)),
-            n,
-        ))?;
+        self.emit(Op::Math(f, dst.at, inputs, n))?;
+        if sign(t).is_some() {
+            return self.convert(
+                Value {
+                    ty: vector(dst.width()),
+                    ..dst
+                },
+                t,
+            );
+        }
         Ok(dst)
     }
 }

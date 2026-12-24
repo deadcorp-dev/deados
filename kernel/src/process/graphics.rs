@@ -20,81 +20,272 @@ pub(super) type Resources = gpu::Resources<Pages>;
 /// One retained-frame device (deados_abi::graphics::frame). Client bytes
 /// pass through the device's private staging or a plane's linear copy.
 trait FrameDevice {
-    fn create_surface(&mut self, memory: &mut PhysicalMemory<'_>, owner: u32, w: u32, h: u32) -> Result<u32>;
-    fn release_surface(&mut self, memory: &mut PhysicalMemory<'_>, owner: u32, id: u32) -> Result<()>;
-    fn create_texture(&mut self, memory: &mut PhysicalMemory<'_>, owner: u32, size: [u32; 3]) -> Result<u32>;
-    /// Width, height and staged rows per chunk of one level.
-    fn texture_level(&mut self, memory: &mut PhysicalMemory<'_>, owner: u32, id: u32, level: u32) -> Result<(u32, u32, u32)>;
+    fn copy_color(
+        &mut self,
+        _memory: &mut PhysicalMemory<'_>,
+        _owner: u32,
+        _source: u32,
+        _rect: [u32; 4],
+        _destination: Option<[u32; 3]>,
+    ) -> Result<u32> {
+        Err(Error::Unsupported)
+    }
+    fn create_surface(
+        &mut self,
+        memory: &mut PhysicalMemory<'_>,
+        owner: u32,
+        w: u32,
+        h: u32,
+        depth: op::frame::DepthFormat,
+    ) -> Result<u32>;
+    fn release_surface(
+        &mut self,
+        memory: &mut PhysicalMemory<'_>,
+        owner: u32,
+        id: u32,
+    ) -> Result<()>;
+    fn create_texture(
+        &mut self,
+        memory: &mut PhysicalMemory<'_>,
+        owner: u32,
+        size: [u32; 3],
+        format: op::frame::TextureFormat,
+    ) -> Result<u32>;
+    /// Words per row, height and staged rows per chunk of one level.
+    fn texture_level(
+        &mut self,
+        memory: &mut PhysicalMemory<'_>,
+        owner: u32,
+        id: u32,
+        level: u32,
+    ) -> Result<(u32, u32, u32)>;
     fn staging(&mut self, memory: &mut PhysicalMemory<'_>) -> Result<&mut [u8]>;
-    fn upload_rows(&mut self, memory: &mut PhysicalMemory<'_>, owner: u32, id: u32, level: u32, rows: [u32; 2]) -> Result<()>;
-    fn release_texture(&mut self, memory: &mut PhysicalMemory<'_>, owner: u32, id: u32) -> Result<()>;
-    fn submit(&mut self, memory: &mut PhysicalMemory<'_>, owner: u32, surface: u32, count: usize) -> Result<()>;
-    fn plane(&mut self, memory: &mut PhysicalMemory<'_>, owner: u32, surface: u32, plane: u32) -> Result<&mut [u8]>;
-    fn transfer(&mut self, memory: &mut PhysicalMemory<'_>, owner: u32, surface: u32, plane: u32, to_device: bool) -> Result<()>;
+    fn upload_rows(
+        &mut self,
+        memory: &mut PhysicalMemory<'_>,
+        owner: u32,
+        id: u32,
+        level: u32,
+        rows: [u32; 2],
+    ) -> Result<()>;
+    fn release_texture(
+        &mut self,
+        memory: &mut PhysicalMemory<'_>,
+        owner: u32,
+        id: u32,
+    ) -> Result<()>;
+    fn submit(
+        &mut self,
+        memory: &mut PhysicalMemory<'_>,
+        owner: u32,
+        surface: u32,
+        count: usize,
+    ) -> Result<()>;
+    fn plane(
+        &mut self,
+        memory: &mut PhysicalMemory<'_>,
+        owner: u32,
+        surface: u32,
+        plane: u32,
+    ) -> Result<&mut [u8]>;
+    fn transfer(
+        &mut self,
+        memory: &mut PhysicalMemory<'_>,
+        owner: u32,
+        surface: u32,
+        plane: u32,
+        to_device: bool,
+    ) -> Result<()>;
 }
 
 impl FrameDevice for crate::drivers::virtgpu::Gpu {
-    fn create_surface(&mut self, memory: &mut PhysicalMemory<'_>, owner: u32, w: u32, h: u32) -> Result<u32> {
-        self.frame_create_surface(memory, owner, w, h)
+    fn create_surface(
+        &mut self,
+        memory: &mut PhysicalMemory<'_>,
+        owner: u32,
+        w: u32,
+        h: u32,
+        depth: op::frame::DepthFormat,
+    ) -> Result<u32> {
+        self.frame_create_surface(memory, owner, w, h, depth)
     }
-    fn release_surface(&mut self, memory: &mut PhysicalMemory<'_>, owner: u32, id: u32) -> Result<()> {
+    fn release_surface(
+        &mut self,
+        memory: &mut PhysicalMemory<'_>,
+        owner: u32,
+        id: u32,
+    ) -> Result<()> {
         self.frame_release_surface(memory, owner, id)
     }
-    fn create_texture(&mut self, memory: &mut PhysicalMemory<'_>, owner: u32, size: [u32; 3]) -> Result<u32> {
-        self.frame_create_texture(memory, owner, size)
+    fn copy_color(
+        &mut self,
+        memory: &mut PhysicalMemory<'_>,
+        owner: u32,
+        source: u32,
+        rect: [u32; 4],
+        destination: Option<[u32; 3]>,
+    ) -> Result<u32> {
+        self.frame_copy_color(memory, owner, source, rect, destination)
     }
-    fn texture_level(&mut self, memory: &mut PhysicalMemory<'_>, owner: u32, id: u32, level: u32) -> Result<(u32, u32, u32)> {
+    fn create_texture(
+        &mut self,
+        memory: &mut PhysicalMemory<'_>,
+        owner: u32,
+        size: [u32; 3],
+        format: op::frame::TextureFormat,
+    ) -> Result<u32> {
+        self.frame_create_texture(memory, owner, size, format)
+    }
+    fn texture_level(
+        &mut self,
+        memory: &mut PhysicalMemory<'_>,
+        owner: u32,
+        id: u32,
+        level: u32,
+    ) -> Result<(u32, u32, u32)> {
         self.frame_texture_level(memory, owner, id, level)
     }
     fn staging(&mut self, memory: &mut PhysicalMemory<'_>) -> Result<&mut [u8]> {
         self.frame_staging(memory)
     }
-    fn upload_rows(&mut self, memory: &mut PhysicalMemory<'_>, owner: u32, id: u32, level: u32, rows: [u32; 2]) -> Result<()> {
+    fn upload_rows(
+        &mut self,
+        memory: &mut PhysicalMemory<'_>,
+        owner: u32,
+        id: u32,
+        level: u32,
+        rows: [u32; 2],
+    ) -> Result<()> {
         self.frame_upload_rows(memory, owner, id, level, rows)
     }
-    fn release_texture(&mut self, memory: &mut PhysicalMemory<'_>, owner: u32, id: u32) -> Result<()> {
+    fn release_texture(
+        &mut self,
+        memory: &mut PhysicalMemory<'_>,
+        owner: u32,
+        id: u32,
+    ) -> Result<()> {
         self.frame_release_texture(memory, owner, id)
     }
-    fn submit(&mut self, memory: &mut PhysicalMemory<'_>, owner: u32, surface: u32, count: usize) -> Result<()> {
+    fn submit(
+        &mut self,
+        memory: &mut PhysicalMemory<'_>,
+        owner: u32,
+        surface: u32,
+        count: usize,
+    ) -> Result<()> {
         self.frame_submit(memory, owner, surface, count)
     }
-    fn plane(&mut self, memory: &mut PhysicalMemory<'_>, owner: u32, surface: u32, plane: u32) -> Result<&mut [u8]> {
+    fn plane(
+        &mut self,
+        memory: &mut PhysicalMemory<'_>,
+        owner: u32,
+        surface: u32,
+        plane: u32,
+    ) -> Result<&mut [u8]> {
         self.frame_plane(memory, owner, surface, plane)
     }
-    fn transfer(&mut self, memory: &mut PhysicalMemory<'_>, owner: u32, surface: u32, plane: u32, to_device: bool) -> Result<()> {
+    fn transfer(
+        &mut self,
+        memory: &mut PhysicalMemory<'_>,
+        owner: u32,
+        surface: u32,
+        plane: u32,
+        to_device: bool,
+    ) -> Result<()> {
         self.frame_transfer(memory, owner, surface, plane, to_device)
     }
 }
 
 impl FrameDevice for crate::drivers::intel_bcs::Frames {
-    fn create_surface(&mut self, memory: &mut PhysicalMemory<'_>, owner: u32, w: u32, h: u32) -> Result<u32> {
+    fn create_surface(
+        &mut self,
+        memory: &mut PhysicalMemory<'_>,
+        owner: u32,
+        w: u32,
+        h: u32,
+        depth: op::frame::DepthFormat,
+    ) -> Result<u32> {
+        if depth != op::frame::DepthFormat::Float32 {
+            return Err(Error::Unsupported);
+        }
         Self::create_surface(self, memory, owner, w, h)
     }
-    fn release_surface(&mut self, memory: &mut PhysicalMemory<'_>, owner: u32, id: u32) -> Result<()> {
+    fn release_surface(
+        &mut self,
+        memory: &mut PhysicalMemory<'_>,
+        owner: u32,
+        id: u32,
+    ) -> Result<()> {
         Self::release_surface(self, memory, owner, id)
     }
-    fn create_texture(&mut self, memory: &mut PhysicalMemory<'_>, owner: u32, size: [u32; 3]) -> Result<u32> {
+    fn create_texture(
+        &mut self,
+        memory: &mut PhysicalMemory<'_>,
+        owner: u32,
+        size: [u32; 3],
+        format: op::frame::TextureFormat,
+    ) -> Result<u32> {
+        if format != op::frame::TextureFormat::Rgba8 {
+            return Err(Error::Unsupported);
+        }
         Self::create_texture(self, memory, owner, size)
     }
-    fn texture_level(&mut self, _: &mut PhysicalMemory<'_>, owner: u32, id: u32, level: u32) -> Result<(u32, u32, u32)> {
+    fn texture_level(
+        &mut self,
+        _: &mut PhysicalMemory<'_>,
+        owner: u32,
+        id: u32,
+        level: u32,
+    ) -> Result<(u32, u32, u32)> {
         Self::texture_level(self, owner, id, level)
     }
     fn staging(&mut self, _: &mut PhysicalMemory<'_>) -> Result<&mut [u8]> {
         Ok(Self::staging(self))
     }
-    fn upload_rows(&mut self, _: &mut PhysicalMemory<'_>, owner: u32, id: u32, level: u32, rows: [u32; 2]) -> Result<()> {
+    fn upload_rows(
+        &mut self,
+        _: &mut PhysicalMemory<'_>,
+        owner: u32,
+        id: u32,
+        level: u32,
+        rows: [u32; 2],
+    ) -> Result<()> {
         Self::upload_rows(self, owner, id, level, rows)
     }
-    fn release_texture(&mut self, memory: &mut PhysicalMemory<'_>, owner: u32, id: u32) -> Result<()> {
+    fn release_texture(
+        &mut self,
+        memory: &mut PhysicalMemory<'_>,
+        owner: u32,
+        id: u32,
+    ) -> Result<()> {
         Self::release_texture(self, memory, owner, id)
     }
-    fn submit(&mut self, _: &mut PhysicalMemory<'_>, owner: u32, surface: u32, count: usize) -> Result<()> {
+    fn submit(
+        &mut self,
+        _: &mut PhysicalMemory<'_>,
+        owner: u32,
+        surface: u32,
+        count: usize,
+    ) -> Result<()> {
         Self::submit(self, owner, surface, count)
     }
-    fn plane(&mut self, memory: &mut PhysicalMemory<'_>, owner: u32, surface: u32, plane: u32) -> Result<&mut [u8]> {
+    fn plane(
+        &mut self,
+        memory: &mut PhysicalMemory<'_>,
+        owner: u32,
+        surface: u32,
+        plane: u32,
+    ) -> Result<&mut [u8]> {
         Self::plane(self, memory, owner, surface, plane)
     }
-    fn transfer(&mut self, _: &mut PhysicalMemory<'_>, owner: u32, surface: u32, plane: u32, to_device: bool) -> Result<()> {
+    fn transfer(
+        &mut self,
+        _: &mut PhysicalMemory<'_>,
+        owner: u32,
+        surface: u32,
+        plane: u32,
+        to_device: bool,
+    ) -> Result<()> {
         Self::transfer(self, owner, surface, plane, to_device)
     }
 }
@@ -283,7 +474,8 @@ impl World {
                 self.draw_triangles(slot, words, code)
             }
             op::RENDER_TILE => self.render_tile(slot, words),
-            op::frame::LIMITS..=op::frame::PRESENT => self.frame_call(slot, code, words),
+            op::COMPUTE_WORDS => self.compute_words(slot, words),
+            op::frame::LIMITS..=op::frame::COPY_COLOR => self.frame_call(slot, code, words),
             op::CREATE_TEXTURE_WINDOW | op::RELEASE_TEXTURE_WINDOW | op::RENDER_TEXTURE_WINDOW => {
                 self.texture_window(slot, code, words)
             }
@@ -428,7 +620,7 @@ impl World {
             [prefix @ .., lo, hi, n]
                 if prefix.is_empty() || prefix.len() == if retained { 3 } else { 5 } =>
             {
-                if !(1..=op::TRIANGLE_GROUPS).contains(&(*n as usize)) {
+                if *n == 0 {
                     return Err(Error::InvalidParameter);
                 }
                 (prefix, pair(*lo, *hi), *n as usize)
@@ -574,13 +766,34 @@ impl World {
             return self.present_frame(slot, words);
         }
         if code == f::LIMITS {
-            let ready = self
+            let virgl = self
                 .display
                 .gpu
                 .as_ref()
-                .is_some_and(|gpu| gpu.supports_triangles())
-                || self.display.intel_frames.is_some();
-            return Ok(if ready { f::MAX_SIDE } else { 0 });
+                .is_some_and(|gpu| gpu.supports_triangles());
+            return match words {
+                [] if virgl || self.display.intel_frames.is_some() => Ok(f::MAX_SIDE),
+                [] => Ok(0),
+                [f::COLOR_BORDER]
+                | [f::FILTER_PRECISION]
+                | [f::COLOR_COPY]
+                | [f::DIRECTIONAL_LIGHTS]
+                | [f::FLOAT_LIGHTING] => Ok(u32::from(virgl)),
+                [f::COLOR_PRODUCT]
+                | [f::TEXTURE_PAIR]
+                | [f::TINTED_PAIR]
+                | [f::SAMPLER_PAIR]
+                | [f::MIP_PAIR]
+                | [f::FILTERED_PAIR] => Ok(u32::from(virgl || self.display.intel_frames.is_some())),
+                [f::ADDRESS_MODES] if virgl => {
+                    Ok(f::MIRROR_ONCE | f::LEGACY_CLAMP | f::PAIR_ADDRESS)
+                }
+                [f::ADDRESS_MODES] if self.display.intel_frames.is_some() => {
+                    Ok(f::MIRROR_ONCE | f::PAIR_ADDRESS)
+                }
+                [f::ADDRESS_MODES] => Ok(0),
+                _ => Err(Error::InvalidParameter),
+            };
         }
         // The BSP owns the display until this synchronous dispatch returns.
         if let Some(mut gpu) = self.display.gpu.take() {
@@ -604,32 +817,69 @@ impl World {
         use op::frame as f;
         let owner = self.pids[slot];
         match (code, words) {
-            (f::CREATE_SURFACE, &[w, h]) => gpu.create_surface(&mut self.memory, owner, w, h),
-            (f::RELEASE_SURFACE, &[id]) => gpu
-                .release_surface(&mut self.memory, owner, id)
-                .map(|()| 0),
-            (f::CREATE_TEXTURE, &[w, h, levels]) => {
-                gpu.create_texture(&mut self.memory, owner, [w, h, levels])
+            (f::COPY_COLOR, &[src, x, y, w, h]) => {
+                gpu.copy_color(&mut self.memory, owner, src, [x, y, w, h], None)
             }
-            (f::UPLOAD_TEXTURE, &[id, level, lo, hi]) => {
-                let (w, h, rows) = gpu.texture_level(&mut self.memory, owner, id, level)?;
+            (f::COPY_COLOR, &[src, x, y, w, h, dst, dx, dy]) => gpu.copy_color(
+                &mut self.memory,
+                owner,
+                src,
+                [x, y, w, h],
+                Some([dst, dx, dy]),
+            ),
+            (f::CREATE_SURFACE, &[w, h]) => {
+                gpu.create_surface(&mut self.memory, owner, w, h, f::DepthFormat::Float32)
+            }
+            (f::CREATE_SURFACE, &[w, h, f::DEPTH16]) => {
+                gpu.create_surface(&mut self.memory, owner, w, h, f::DepthFormat::Unorm16)
+            }
+            (f::CREATE_SURFACE, &[w, h, f::DEPTH24_STENCIL8]) => gpu.create_surface(
+                &mut self.memory,
+                owner,
+                w,
+                h,
+                f::DepthFormat::Unorm24Stencil8,
+            ),
+            (f::RELEASE_SURFACE, &[id]) => {
+                gpu.release_surface(&mut self.memory, owner, id).map(|()| 0)
+            }
+            (f::CREATE_TEXTURE, &[w, h, levels, ref selector @ ..]) => {
+                let format = match selector {
+                    [] => f::TextureFormat::Rgba8,
+                    [f::SRGB] => f::TextureFormat::Srgba8,
+                    [f::RG16_UNORM] => f::TextureFormat::Rg16Unorm,
+                    [f::RG32_FLOAT] => f::TextureFormat::Rg32Float,
+                    [f::RGBA16_UNORM] => f::TextureFormat::Rgba16Unorm,
+                    [f::RGBA16_FLOAT] => f::TextureFormat::Rgba16Float,
+                    [f::RGB10A2_UNORM] => f::TextureFormat::Rgb10a2Unorm,
+                    [f::RG11B10_FLOAT] => f::TextureFormat::Rg11b10Float,
+                    _ => return Err(Error::InvalidParameter),
+                };
+                gpu.create_texture(&mut self.memory, owner, [w, h, levels], format)
+            }
+            (f::UPLOAD_TEXTURE, &[id, level, lo, hi, ref size @ ..]) => {
+                let (stride, h, rows) = gpu.texture_level(&mut self.memory, owner, id, level)?;
+                if !size.is_empty() && size != [stride * h] {
+                    return Err(Error::InvalidParameter);
+                }
                 let address = pair(lo, hi);
                 let mut y = 0;
                 while y < h {
                     let n = rows.min(h - y);
-                    let bytes = (w * n * 4) as usize;
+                    let bytes = (stride * n * 4) as usize;
                     let staging = gpu.staging(&mut self.memory)?;
-                    let offset = u64::from(y) * u64::from(w) * 4;
-                    self.capture_user(slot, address + offset, &mut staging[..bytes])
+                    let offset = u64::from(y) * u64::from(stride) * 4;
+                    let source = address.checked_add(offset).ok_or(Error::Access)?;
+                    self.capture_user(slot, source, &mut staging[..bytes])
                         .map_err(|_| Error::Access)?;
                     gpu.upload_rows(&mut self.memory, owner, id, level, [y, n])?;
                     y += n;
                 }
                 Ok(0)
             }
-            (f::RELEASE_TEXTURE, &[id]) => gpu
-                .release_texture(&mut self.memory, owner, id)
-                .map(|()| 0),
+            (f::RELEASE_TEXTURE, &[id]) => {
+                gpu.release_texture(&mut self.memory, owner, id).map(|()| 0)
+            }
             (f::SUBMIT, &[surface, lo, hi, count]) => {
                 let count = count as usize;
                 if !(1..=f::MAX_WORDS).contains(&count) {
@@ -705,6 +955,35 @@ impl World {
             }
             _ => Err(Error::InvalidParameter),
         }
+    }
+
+    #[inline(never)]
+    fn compute_words(&mut self, slot: usize, words: &[u32]) -> Result<u32> {
+        use deados_kernel::graphics::virtio::virgl::frame::compute::Tile;
+        if words.is_empty() {
+            return match self.display.gpu.as_mut() {
+                Some(gpu) if gpu.supports_triangles() => {
+                    gpu.compute_ready(&mut self.memory).map(u32::from)
+                }
+                _ => Ok(0),
+            };
+        }
+        let &[lo, hi, out_lo, out_hi, paired @ 0..=1] = words else {
+            return Err(Error::InvalidParameter);
+        };
+        let input = self
+            .read::<deados_abi::LabWordPair>(slot, pair(lo, hi))
+            .map_err(|_| Error::Access)?;
+        let tile = Tile::new(&input, paired != 0).ok_or(Error::InvalidParameter)?;
+        let address = pair(out_lo, out_hi);
+        let mut result = [0; 256];
+        self.prepare_user_write(slot, address, 1024)
+            .map_err(|_| Error::Access)?;
+        let gpu = self.display.gpu.as_mut().ok_or(Error::Unsupported)?;
+        let sequence = gpu.compute_words(&mut self.memory, &tile, &mut result)?;
+        self.write(slot, address, &result)
+            .map_err(|_| Error::Access)?;
+        Ok(sequence)
     }
 
     fn render_tile(&mut self, slot: usize, words: &[u32]) -> Result<u32> {

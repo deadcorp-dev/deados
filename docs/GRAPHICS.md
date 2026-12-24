@@ -8,20 +8,168 @@ for automatic hardware selection and software fallback.
 The [compatibility inventory](audits/graphics-compatibility.md) lists missing
 commands, unsupported methods, behavior limits and gaps in test coverage.
 
+Direct3D 11 and 12 share [VirGL2 compute dispatch](audits/d3d11.md#virgl2-compute-dispatch)
+for eligible integer and [floating-point operations](audits/d3d11.md#virgl2-floating-point-compute)
+on raw and structured buffers on both architectures. This includes
+[Direct3D 12 grids with multiple Z planes](audits/d3d12.md#three-dimensional-compute-on-virgl2).
+[OpenGL compute](audits/ioquake3.md#opengl-compute-dispatch) uses the
+same transport for selected scalar storage buffer expressions in direct
+and indirect grids. The CPU handles addressing and unsupported shader work.
+
 The standard runtime now shares [VirGL triangle submission](audits/d3d11.md#shared-virgl-triangle-submission)
 between WGL and Direct3D 10 through 11. [Adjacent Direct3D draws](audits/d3d11.md#adjacent-virgl-draws)
 can share one submission and readback. [Retained VirGL targets](audits/d3d11.md#retained-virgl-targets)
 preserve color and depth across explicit flushes and full packets.
+The retained frame path shares [texture addressing](audits/d3d11.md#retained-texture-addressing)
+between OpenGL and Direct3D 8, 9 and 9Ex.
+VirGL supports [custom sampler borders](audits/d3d11.md#sampler-border-colors)
+for GL_CLAMP_TO_BORDER and Direct3D 8 through 12.
+[Mirror-once addressing](audits/d3d11.md#mirror-once-addressing)
+uses the same device path across these APIs. VirGL also supports
+legacy GL_CLAMP when both spatial filters are linear.
+The [fragment color product](audits/d3d11.md#fragment-color-products)
+lets OpenGL and Direct3D 10 through 12 multiply two interpolated
+colors on the device. [Two-texture draws](audits/d3d11.md#two-texture-draws)
+can add or multiply independent 2D lookups. VirGL allows
+[separate samplers](audits/d3d11.md#independent-samplers) for the two
+base-level reads across OpenGL, Direct3D 3 and Direct3D 7 through 12.
+The two units can use [different border colors](audits/d3d11.md#independent-addressing-on-two-textures).
+OpenGL and Direct3D 8 through 12 can also mirror once per axis on
+either unit, preserving the original footprint for mip selection.
+[OpenGL](audits/ioquake3.md#nearest-mip-selection-on-two-units),
+[Direct3D 9Ex](audits/d3d11.md#direct3d-9ex-shared-mip-chain)
+and [Direct3D 10 through 12](audits/d3d12.md#nearest-mip-selection-with-two-textures)
+also support independent nearest-mip selection, [linear mip filtering
+and LOD limits](audits/d3d12.md#independent-mip-filtering-and-limits) on VirGL.
+The experimental [Gen6 encoder](audits/d3d11.md#independent-samplers-on-gen6)
+also accepts two samplers with separate filters, bias, LOD limits and
+mirror-once axes. It requires transparent black borders. Physical
+validation of these paired reads is pending.
+[Direct3D 3 and 7](audits/d3d11.md#direct3d-3-and-7-light-maps) and
+[Direct3D 8 and 9](audits/d3d11.md#direct3d-8-and-9-light-maps)
+use these operations for two-stage light maps. D3D9 pixel shaders can
+also use this path.
+[OpenGL 1.3 multitexturing](audits/ioquake3.md#fixed-function-multitexturing)
+uses the same device path for compatible two-stage products and RGBA sums.
+[Color modulation of two samples](audits/d3d11.md#color-modulation-of-two-samples)
+keeps the third factor in the fragment program for fixed-function OpenGL,
+Direct3D 3, 7, 8 and 9, GLSL and Direct3D 10 through 12.
+Both fixed-function APIs can also
+[add RGB and multiply alpha](audits/d3d11.md#rgb-addition-with-multiplied-alpha).
+The OpenGL software path supports eight conventional texture units.
+[Immediate vertices, rectangles and interleaved arrays](audits/ioquake3.md#immediate-vertices-and-interleaved-arrays)
+can use the same device as other fixed-function geometry.
+[VirGL directional lighting](audits/d3d11.md#virgl-directional-vertex-lighting)
+transforms normals and computes vertex colors on the device for eligible
+Direct3D 2, 3, 7, 8, 9 and 9Ex draws. [OpenGL immediate and array draws](audits/ioquake3.md#directional-lighting-for-immediate-and-array-draws)
+use the same program with floating-point vertex colors.
+OpenGL and Direct3D 9 through 12 can use
+[sRGB sampling](audits/d3d11.md#virgl-srgb-sampling)
+on VirGL devices with the required sampler format.
+[Retained frame presentation](audits/d3d11.md#retained-frame-presentation-on-virgl)
+lets WGL and Direct3D 1, 2, 3, 7, 8, 9 and 9Ex publish eligible clients up to 512 by
+512 on VirGL, preserving a separate copy for desktop restoration.
 [Direct DXGI presentation](audits/d3d11.md#direct-dxgi-presentation) can
 publish an eligible window from the retained color plane. The final
 draw and blit can [share one fence](audits/d3d11.md#combined-dxgi-draw-and-blit).
+[OpenGL window snapshots](audits/ioquake3.md#virgl-color-snapshots),
+[framebuffer texture copies](audits/ioquake3.md#framebuffer-texture-copies),
+[Direct3D 9 and 9Ex render targets](audits/d3d11.md#direct3d-9-render-target-copies),
+[Direct3D 10, 10.1 and 11 copy chains](audits/d3d11.md#retained-color-copies)
+and [Direct3D 12 color copies](audits/d3d12.md#retained-color-copies)
+share a VirGL region copy for eligible surfaces.
 DxDiag counts direct presents separately from readbacks. Keep the replay
 and window restoration checks when adding an Intel batch path alongside
 Gen6 tiles.
 
+## Version coverage plan
+
+Track device creation, drawing, presentation and acceleration separately.
+An application that opens a context can still depend on missing formats,
+shader instructions or synchronization. Keep a Windows comparison and a
+guest run for each newly supported path.
+
+| API family | Work toward coverage |
+| --- | --- |
+| Legacy Direct3D through 7 | [x86 Direct3D](audits/d3d11.md#original-direct3d-execute-buffers) processes normals, prelit vertices and transformed triangle lists with [matrix handles](audits/d3d11.md#execute-buffer-matrices). [x86 Direct3D 2](audits/d3d11.md#windowed-direct3d-2) draws typed vertices with texture and material handles. [x86 Direct3D 3](audits/d3d11.md#windowed-direct3d-3) supports viewport objects, immediate draws and textures on DirectDraw 4 surfaces. [x86 Direct3D 7](audits/d3d11.md#windowed-direct3d-7) draws from [vertex buffers and strided arrays](audits/d3d11.md#direct3d-7-vertex-buffers) into DirectDraw 7 surfaces with [depth and stencil](audits/d3d11.md#directdraw-depth-surfaces). Versions 1 through 3 share [viewport lights](audits/d3d11.md#legacy-light-objects). Add lost-surface recovery and execute-buffer texture loads. |
+| Direct3D 8, 9 and 9Ex | [x86 Direct3D 8](audits/d3d11.md#windowed-direct3d-8) shares fixed-function drawing and device submission with [9 and 9Ex](audits/d3d11.md#windowed-direct3d-9ex). [Spotlight tests](audits/d3d11.md#direct3d-spotlights) cover cone falloff, distance attenuation and [switching active lights](audits/d3d11.md#direct3d-light-indices) across Direct3D 7 through 9Ex. Expand shader models, swap effects, resources and presentation. |
+| Direct3D 10, 10.1 and 11.x | [Single-source blending](audits/d3d11.md#ordered-blending), [1D](audits/d3d11.md#one-dimensional-sampling-on-virgl) and [2D sampling](audits/d3d11.md#ordered-texture-sampling) and [texture modulation](audits/d3d11.md#target-alpha-and-texture-modulation) share ordered color and depth processing with Direct3D 12 on VirGL. The 10 and 11 providers also sample [decoded BC1 through BC3](audits/d3d11.md#packed-color-targets-and-compressed-sampling) and [BC4 and BC5](audits/d3d11.md#virgl-bc4-and-bc5-sampling) on VirGL. [R16 and R32](audits/d3d11.md#virgl-r16-and-r32-sampling) and [packed and RGBA16](audits/d3d11.md#virgl-packed-and-rgba16-sampling) inputs preserve precision before filtering. Complete the shared feature level 10 path, then test higher feature levels, shader models, tessellation, compute, deferred contexts and newer interfaces independently. |
+| Direct3D 12 | Both architectures support [queues](audits/d3d12.md#software-command-queues), [transfers and clears](audits/d3d12.md#texture-transfers-and-clears), [R8, R8G8 and A8 targets](audits/d3d12.md#packed-color-targets), [windowed flip chains](audits/d3d12.md#windowed-flip-chains) and [triangle draws](audits/d3d12.md#graphics-pipelines-and-draws) with DXBC shaders, [root constants and constant buffer views](audits/d3d12.md#constant-buffer-views), [typed buffer reads](audits/d3d12.md#typed-buffer-views), [raw and structured reads](audits/d3d12.md#raw-and-structured-buffer-views), [1D textures](audits/d3d12.md#one-dimensional-textures), [2D texture sampling](audits/d3d12.md#texture-sampling-and-descriptor-tables), [mip chains and BC1 through BC3](audits/d3d12.md#mip-chains-and-block-compression), [BC4 and BC5](audits/d3d12.md#bc4-and-bc5-textures), [R16 and R32 inputs](audits/d3d12.md#r16-and-r32-textures), [packed and RGBA16 textures](audits/d3d12.md#packed-and-rgba16-textures), [alpha and texture modulation](audits/d3d12.md#alpha-and-texture-modulation), [multiple render targets](audits/d3d12.md#multiple-render-targets), [depth testing and blending](audits/d3d12.md#depth-and-blending) and [stencil](audits/d3d12.md#packed-depth-and-stencil). [Compute dispatch](audits/d3d12.md#compute-pipelines-and-buffer-dispatch) supports raw and structured buffers on direct and compute queues. [Indirect draws and dispatch](audits/d3d12.md#indirect-draws-and-dispatch) decode counted buffers on the CPU and share the device paths for eligible actions. Extend shader coverage, texture access, UAV formats and device execution. |
+| OpenGL 1.x and 2.x | [1D textures](audits/ioquake3.md#one-dimensional-textures) support fixed-function and GLSL sampling, mipmaps, framebuffer copies and VirGL draws. [Lighting and materials](audits/ioquake3.md#fixed-function-lighting-and-materials) support eight lights and separate front and back materials. [VirGL display lists](audits/ioquake3.md#directional-lights-on-resident-geometry) evaluate up to eight directional lights on the device. [Matrix operations](audits/ioquake3.md#fixed-function-matrix-operations) cover conventional and transposed inputs on the modelview, projection and texture stacks. Extend [context sharing](audits/ioquake3.md#context-creation-and-sharing), [pixel transfers](audits/ioquake3.md#pixel-buffer-transfers) and [GLSL matrix support](audits/ioquake3.md#rectangular-matrices). Close gaps in fixed-function state, display lists, texture targets and GLSL. |
+| OpenGL 3.0 through 3.3 | [R8 and RG8](audits/ioquake3.md#red-and-rg-textures) support rendering and sampling. [RGTC1 and RGTC2](audits/ioquake3.md#rgtc-textures) support signed and unsigned sampling on the CPU and VirGL. [Offscreen draws](audits/ioquake3.md#offscreen-color-draws) can use VirGL for single-sample color attachments. [Integer vertex inputs](audits/ioquake3.md#integer-vertex-inputs) keep all 32 bits through vertex arithmetic and transform feedback. [Integer uniforms](audits/ioquake3.md#integer-uniforms) work in both graphics stages. [Flat shader inputs](audits/ioquake3.md#flat-shader-inputs) retain the provoking vertex's value through clipping. VirGL can draw using the per-triangle results. Finish framebuffer, vertex input, shader and query coverage. Extend [synchronization](audits/ioquake3.md#fences-and-device-submission), [multisample textures](audits/ioquake3.md#multisample-textures-and-shader-reads) and [sampler objects](audits/ioquake3.md#sampler-objects). Add profile selection and geometry shaders. |
+| OpenGL 4.0 through 4.6 | [Indexed blending](audits/ioquake3.md#indexed-blending) supports separate state per draw buffer. Check 4.1 named updates, 4.2 [resource bindings](audits/ioquake3.md#shader-resource-bindings) and 4.3 [uniform locations](audits/ioquake3.md#explicit-uniform-locations) with the bindings probe. Track each core revision separately, including tessellation, image access, compute and SPIR-V. Extend [named buffer access](audits/ioquake3.md#immutable-buffer-storage), [named textures](audits/ioquake3.md#immutable-textures-and-display-lists) and [separate vertex bindings](audits/ioquake3.md#separate-vertex-bindings) to more object types and shader inputs. Extend [indirect drawing](audits/ioquake3.md#base-offsets-and-indirect-drawing) to GPU-generated commands. |
+
+For each family, replay the same draws with software and each supported
+device. Check pixels, depth, command completion, presentation and teardown.
+Exercise transitions between accelerated and software draws on one target,
+including failed submissions. Record which operations completed on the
+device and identify the host renderer when testing virtual hardware.
+
+On Windows, the OpenGL, D3D1/2/3/7/8/9, D3D11, D3D12 and GPU suite verifiers accept
+`--qemu <path-to-qemu-system-x86_64.exe>` to run a local emulator while
+WSL builds the ISO. Omit the option for Linux QEMU under WSL. For example,
+`python -B scripts/verify_gpu_suite.py --reuse-build --virgl --qemu $qemu`
+uses the local SDL OpenGL display and verifies both views of each profile.
+Use `python -B scripts/verify_gl.py sync sampler textures pixels indirect storage vertex bindings --reuse-build --virgl --qemu $qemu`
+to check WGL fence and flush boundaries, offscreen blending, R8, RG8,
+RGTC and sRGB sampling, floating-point readback, texture reuse,
+mip bias and limits, indirect drawing, persistent mappings,
+vertex and shader bindings and presentation.
+Use `python -B scripts/verify_gl.py multitexture --reuse-build --virgl --qemu $qemu`
+to check two sets of texture coordinates, mip filtering, mirror clamp,
+legacy clamp and border colors.
+Use `python -B scripts/verify_gl.py lighting lists bitmap rectangle copy --reuse-build --virgl --qemu $qemu`
+to compare lighting, material state, two-sided draws,
+[display list offsets](audits/ioquake3.md#display-list-offsets-and-replay),
+reuse of geometry after light changes,
+[bitmap unpack and presentation](audits/ioquake3.md#raster-positions-and-bitmaps),
+[pixel draws and copies](audits/ioquake3.md#pixel-draws-zoom-and-framebuffer-copies)
+and [framebuffer texture copies](audits/ioquake3.md#framebuffer-texture-copies).
+Use `python -B scripts/verify_gl.py texbuffer --reuse-build --virgl --qemu $qemu`
+to check [buffer textures](audits/ioquake3.md#buffer-textures), including
+storage replacement, [32-bit integer fetches](audits/ioquake3.md#integer-buffer-texels)
+in both graphics stages and retained draws after buffer deletion.
+The default probe architecture is x64.
+Use `--arch x86` for the 32-bit WGL provider.
+Use `python -B scripts/verify_d3d9.py --one --reuse-build --qemu $qemu`
+for DirectDraw on both architectures and the original Direct3D execute
+buffers on x86. Use `--two` for DirectDraw 2 and Direct3D 2, `--three`
+for DirectDraw 4 and Direct3D 3, or `--seven` for version 7. Add `--virgl`
+to check x86 device submission and primary presentation.
+Omit the interface option for Direct3D 9 or use `--ex` for 9Ex.
+Both check offscreen draws, filtered copies, depth across target
+switches and changes to a sampled render target. The Ex variant also
+checks resize and switching between linear and sRGB sampling on one
+bound texture.
+Use `python -B scripts/verify_d3d9.py --twelve --reuse-build --qemu $qemu`
+to compare both D3D12 providers with Windows WARP and inspect the VGA
+desktop. The probe checks packed and compressed footprints, per-level
+copies and barriers, restricted views and resampling after a write.
+Add `--virgl` to require device clears, colored and textured draws,
+[mip filtering](audits/d3d12.md#virgl-mip-filtering),
+[sampler LOD limits](audits/d3d11.md#sampler-lod-limits),
+[independent minification and magnification](audits/d3d11.md#device-minification-and-magnification),
+texture modulation, depth testing, blending, readback and presentation.
+It checks sRGB sampling and [fragment color products](audits/d3d11.md#fragment-color-products)
+on the device. It also checks sums with two live views, a null
+descriptor in either slot and [two mip ranges of one texture](audits/d3d12.md#two-mip-ranges-of-one-resource)
+before and after a partial update.
+Use `python -B scripts/verify_d3d11.py --arch x86 --modern-only --reuse-build --qemu $qemu`
+to test [32-bit D3D10, 10.1 and 11](audits/d3d11.md#x86-and-x64-devices).
+The D3D11 verifier defaults to x64 and includes D3D9 in the full suite.
+Use `--blend` in place of `--modern-only` to check blending, depth,
+target alpha, packed targets, BC1 through BC5, sRGB, R16, R32, RGBA16,
+RGB10A2 and R11G11B10 sampling, texture modulation, updates, mip
+selection and perspective sampling. Adding
+`--virgl --readback-only` to a local QEMU run checks application results,
+device submissions, texture uploads and the guest fence. The SDL texture
+has no QEMU screenshot surface. Use the WSL VirGL run with Xvfb for
+an independent screen comparison, or omit `--virgl` to check the standard
+VGA display.
+
 ## What to build next
 
-1. **Direct3D resources and presentation.** The [x64 resource probe](audits/d3d11.md)
+1. **Direct3D resources and presentation.** The [SDK resource probe](audits/d3d11.md#x86-and-x64-devices)
    covers immediate-context ownership, buffers and textures, readback,
    render-target views and clears, presentation and resize. The
    [combined creation probe](audits/d3d11.md#device-and-swap-chain-creation)
@@ -29,13 +177,21 @@ Gen6 tiles.
    [adapter checks](audits/d3d11.md#d3d11-software-adapter-selection) cover
    the default feature list and explicit software adapter selection.
    Extend the probes to additional views, subresources and formats.
-   The standard x64 runtime includes the CPU test device. Keep its
+   Both standard runtimes include the CPU test device. Keep its
    documented subset explicit until it supports a complete feature level.
    The [D3D9 checks](audits/d3d11.md#direct3d-9-depth-and-indexed-draws)
    exercise indexed fixed-function draws, depth and two-sided stencil.
    The [declaration and pixel shader checks](audits/d3d11.md#direct3d-9-declarations-and-pixel-shaders)
    cover multiple vertex streams and paired SDK-compiled vs_2_0 and
-   ps_2_0 programs. [Indexed instancing](audits/d3d11.md#direct3d-9-indexed-instancing)
+   ps_2_0 programs. The [shader arithmetic checks](audits/d3d11.md#direct3d-9-shader-arithmetic)
+   exercise comparisons, normalization and per-draw texture factors.
+   [Shader Model 3](audits/d3d11.md#direct3d-9-shader-model-3) pairs
+   named vertex outputs with pixel inputs and exercises two textures
+   on VirGL. [Branches and loops](audits/d3d11.md#direct3d-9-shader-control-flow)
+   cover register-based conditions, counted loops and vertex constants
+   indexed by the loop counter. Extend predicates, address register
+   handling and vertex sampling.
+   [Indexed instancing](audits/d3d11.md#direct3d-9-indexed-instancing)
    advances position and color at different rates. Extend the shader
    instruction set, vertex formats, texture samplers and nonindexed
    stream frequencies. [D3D9 queries](audits/d3d11.md#direct3d-9-queries-and-command-timestamps)
@@ -181,14 +337,25 @@ Gen6 tiles.
    direction-based sampling, mip selection and filtering across seams.
    The [cube map array checks](audits/d3d11.md#cube-map-arrays) cover
    feature level 10.1 views, cube selection and filtering within one cube.
-   Add Texture3D storage, transfers and volume sampling next.
+   The [1D texture checks](audits/d3d11.md#one-dimensional-textures) cover
+   single rows, array slices, shader loads, mip selection and filtered reads.
+   [Direct3D 10 through 11](audits/d3d11.md#one-dimensional-sampling-on-virgl)
+   and [Direct3D 12](audits/d3d12.md#one-dimensional-textures) can sample
+   single rows on VirGL. Direct3D 12 still needs array support.
+   The [volume texture checks](audits/d3d11.md#volume-textures) cover
+   pitched uploads, boxed copies, 3D shader loads, filtering along W,
+   rendering to selected depth planes and generating a chain of mips.
+   Extend format coverage and filtering to non-power-of-two mip chains.
    The [OpenGL instancing checks](audits/ioquake3.md#instancing-checks)
    cover selected GLSL 1.30 and 1.40 inputs and outputs. The [array checks](audits/ioquake3.md#primitive-restart-and-multiple-draws)
    cover restart, range draws and multi-draw. The [uniform buffer checks](audits/ioquake3.md#uniform-buffer-checks)
    cover GLSL 1.40 shared and std140 blocks, indexed bindings and
    shader input updates. The [transform feedback checks](audits/ioquake3.md#transform-feedback-checks)
    cover vertex capture, primitive queries and drawing from captured
-   buffers. Track the remaining shader language, block member types
+   buffers. [Feedback objects](audits/ioquake3.md#transform-feedback-objects-and-replay)
+   retain counts across pauses. [Indexed query checks](audits/ioquake3.md#indexed-queries-and-compatibility-capture)
+   cover per-stream counts, overflow and replay on VirGL.
+   Track the remaining shader language, block member types
    and other core commands and limits against the specifications. The [render target
    checks](audits/ioquake3.md#framebuffer-checks) cover simultaneous
    outputs, named GLSL output bindings, indexed masks and blending,
@@ -200,8 +367,18 @@ Gen6 tiles.
    cover both early rejection hazards and discarded fragments.
    [Depth and stencil renderbuffers](audits/ioquake3.md#depth-and-stencil-renderbuffers)
    cover both face states, masked clears, blits and packed readback.
-   Extend the renderer to multisampling and packed depth-stencil textures.
-3. **Compute.** The [cs_4_1 probe](audits/d3d11.md#geometry-and-compute)
+   [Packed depth-stencil textures](audits/ioquake3.md#packed-depth-stencil-textures)
+   support 24-bit normalized or 32-bit floating depth with 8-bit stencil.
+   [Multisampled renderbuffers](audits/ioquake3.md#multisampled-renderbuffers)
+   cover per-sample depth, coverage and color resolves.
+   [Multisample textures](audits/ioquake3.md#multisample-textures-and-shader-reads)
+   expose individual color and depth samples through shader fetches.
+   Extend this path to array layers, integer formats and sample shading.
+3. **Compute.** The [OpenGL dispatch probe](audits/ioquake3.md#opengl-compute-dispatch)
+   checks 3D work groups, shader-generated dispatch arguments and
+   storage output reused as vertex colors. Run it with
+   `python scripts/verify_gl.py compute --virgl` and repeat with
+   `--arch x86`. The [cs_4_1 probe](audits/d3d11.md#geometry-and-compute)
    transforms structured buffer ranges across multiple groups and checks
    every word after staging. The [group exchange](audits/d3d11.md#raw-buffer-exchange)
    uses raw views, two-dimensional dispatch and shared memory barriers.
@@ -301,6 +478,9 @@ Gen6 tiles.
    let GLSL and Direct3D 10/11 shaders combine two device samples.
    [D3D9 pixel shaders](audits/d3d11.md#direct3d-9-two-sampler-shaders)
    can use the same path with fixed or programmable vertex processing.
+   [Direct3D 9 and 9Ex](audits/d3d11.md#direct3d-9-shader-modulation)
+   can multiply one or two samples by a shader constant or an
+   interpolated color on the device.
    [Fragment arithmetic](audits/d3d11.md#fragment-arithmetic) uses
    the binary32 engine for eligible single-output color expressions.
    [Channel selection](audits/d3d11.md#elitebook-texture-filters-and-channel-selection)
@@ -329,7 +509,7 @@ Gen6 tiles.
 Keep unsupported operations explicit. The examples above are smoke tests.
 Before raising a version or feature level, audit the complete required API,
 formats, shader behavior and limits against the applicable specification.
-Keep DX12 device creation and title compatibility separate from these goals.
+Track D3D12 device creation separately from title compatibility.
 
 * [OpenGL 3.0 specification](https://registry.khronos.org/OpenGL/specs/gl/glspec30.pdf)
   and [OpenGL 3.1 specification](https://registry.khronos.org/OpenGL/specs/gl/glspec31.pdf)

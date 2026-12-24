@@ -14,16 +14,28 @@ subsequent changes to device creation, `IDXGIDevice` and rendering.
 The [geometry shader resource checks](d3d11.md#geometry-shader-resource-reads)
 cover GSSetShaderResources, GSGetShaderResources, GSSetSamplers and
 GSGetSamplers on D3D10, D3D10.1 and D3D11. The method lists and counts
-below retain the original snapshot.
+below retain the original snapshot. See the later [D3D12 flip-chain
+checks](d3d12.md#windowed-flip-chains) for DXGI factory interfaces
+through version 4, adapter lookup and windowed presentation. The
+[graphics pipeline checks](d3d12.md#graphics-pipelines-and-draws)
+cover D3D12 root constants, DXBC shaders and triangle drawing. The
+[descriptor checks](d3d12.md#texture-sampling-and-descriptor-tables)
+exercise static and heap samplers and shader-visible 2D views.
+The [output tests](d3d12.md#depth-and-blending) compare D32 depth
+and color after overlapping draws, masking and blending.
 
 ## Where applications first fail
 
 1. A program importing an absent DLL or entry point can fail before it creates a window.
-   The current GL provider lacks 235 of 336 desktop 1.0 and 1.1 command names.
-   GLU, D3D8, D3D12 and the common shader compilers have no bundled runtime.
-2. On x86 the D3D10, 10.1 and 11 exports exist but do not produce devices.
-   On x64 the normal hardware and default feature negotiation paths still fail.
-   D3D9Ex creation also fails. WGL has one window format and no modern context factory.
+   At the snapshot the GL provider lacked 235 of 336 desktop 1.0 and 1.1 command names.
+   GLU and the common shader compilers have no bundled runtime.
+   [D3D12](d3d12.md) now supports a subset of commands, resources and graphics pipelines.
+   [D3D1](d3d11.md#original-direct3d-execute-buffers), [D3D2](d3d11.md#windowed-direct3d-2), [D3D3](d3d11.md#windowed-direct3d-3), [D3D7](d3d11.md#windowed-direct3d-7) and [D3D8](d3d11.md#windowed-direct3d-8)
+   are available only to 32-bit applications.
+2. [D3D10, 10.1 and 11](d3d11.md#x86-and-x64-devices) support the CPU
+   device on both architectures. Eligible [textured and blended draws](d3d11.md#ordered-texture-sampling)
+   use VirGL internally. Hardware driver selection remains unsupported.
+   D3D9Ex supports windowed devices only. WGL has one window format and [limited context creation](ioquake3.md#context-creation-and-sharing).
 3. Applications that create a device can still encounter unsupported state, shaders,
    resource formats, queries or presentation. A test scene exercises one combination.
    A returned level, version or pointer cannot establish conformance.
@@ -147,9 +159,13 @@ The retained-mode and D3D8 rows are historical supplements.
 
 ### DirectDraw
 
+The original lists below predate [DirectDraw and Direct3D 7](d3d11.md#windowed-direct3d-7).
+The current providers include DirectDraw 2, 4 and 7 and
+IDirectDrawClipper, plus Direct3D 1, 2, 3 and 7 devices on x86.
+
 | Area | Remaining work | Evidence |
 | --- | --- | --- |
-| **Legacy 2D front end** | Only DirectDrawCreate, original IDirectDraw, Surface and Palette. Three virtual sizes in indexed 8-bit or RGB565. One attached back buffer, system memory and limited copies. No DirectDrawCreateEx, DD2/4/7, clipper, physical exclusive mode, normal-mode primary, stretching, overlays or vblank sync. | [ddraw.rs](../../user/win32/src/ddraw.rs) |
+| **Legacy 2D front end** | The original interfaces support virtual indexed and RGB565 modes. DirectDraw 2, 4 and 7 support windowed 32-bit surfaces and an HWND clipper. General clipping, physical exclusive mode, stretching, overlays and vblank sync remain missing. | [ddraw.rs](../../user/win32/src/ddraw.rs) |
 
 <details>
 <summary>Missing interfaces (10)</summary>
@@ -183,7 +199,7 @@ The retained-mode and D3D8 rows are historical supplements.
 
 | Area | Remaining work | Evidence |
 | --- | --- | --- |
-| **Immediate mode** | No legacy IDirect3D, 2, 3 or 7 device path through DirectDraw, execute buffers, viewport and material objects, legacy lighting, texture objects or vertex-buffer drawing via those interfaces. | [ddraw.rs](../../user/win32/src/ddraw.rs) |
+| **Immediate mode** | The x86 Direct3D 7 HAL supports one windowed color target, [D16 and D24S8 attachments](d3d11.md#directdraw-depth-surfaces) and [two texture stages shared with Direct3D 3](d3d11.md#direct3d-3-and-7-light-maps). [Vertex buffers and strided draws](d3d11.md#direct3d-7-vertex-buffers) use the shared renderer. [Direct3D 3](d3d11.md#windowed-direct3d-3) adds viewport and texture objects, Begin and BeginIndexed. [Direct3D 2](d3d11.md#windowed-direct3d-2) supports material backgrounds, texture handles and typed vertices. [Original execute buffers](d3d11.md#original-direct3d-execute-buffers) support lit, prelit and transformed triangle lists with [matrix handles](d3d11.md#execute-buffer-matrices). [Viewport lights](d3d11.md#legacy-light-objects) provide diffuse lighting across versions 1 through 3. [VirGL](d3d11.md#virgl-directional-vertex-lighting) can process directional lights on Direct3D 2, 3 and 7 through 9Ex. | [Windowed Direct3D 7](d3d11.md#windowed-direct3d-7) |
 
 <details>
 <summary>Missing interfaces (20)</summary>
@@ -225,10 +241,11 @@ The retained-mode and D3D8 rows are historical supplements.
 
 | Area | Remaining work | Evidence |
 | --- | --- | --- |
-| **Factory and device** | No bundled d3d8.dll, Direct3DCreate8, device, swap chain, resource, fixed-function or shader interfaces for D3D8 callers. | [exports.json](../../user/runtime/exports.json) |
+| **Factory and device** | The x86 provider handles windowed HAL and one back buffer. No exclusive mode, multisampling or additional chains. | [Factory](../../user/win32/src/d3d9/eight.rs) |
+| **Drawing and resources** | The fixed-function subset supports flexible vertex formats, [two texture stages](d3d11.md#direct3d-8-and-9-light-maps) and indexed draws. No shader handles, state blocks, volume textures, cube maps or partial render-target readback. | [Device](../../user/win32/src/d3d9/device/v8.rs) and [guest checks](d3d11.md#windowed-direct3d-8) |
 
 <details>
-<summary>Missing interfaces (12)</summary>
+<summary>Missing interfaces at the original snapshot (12)</summary>
 
 `IDirect3D8`, `IDirect3DBaseTexture8`, `IDirect3DCubeTexture8`, `IDirect3DDevice8`,
 `IDirect3DIndexBuffer8`, `IDirect3DResource8`, `IDirect3DSurface8`, `IDirect3DSwapChain8`,
@@ -240,16 +257,16 @@ The retained-mode and D3D8 rows are historical supplements.
 
 | Area | Remaining work | Evidence |
 | --- | --- | --- |
-| **Device and Ex** | One adapter, HAL-shaped CPU implementation. Direct3DCreate9Ex clears the output and returns D3DERR_NOTAVAILABLE on a valid call. No 9Ex, 9On12, software-device registration, profiling entry points, video or authenticated channel objects. | [mod.rs](../../user/win32/src/d3d9/mod.rs) |
+| **Device and Ex** | One windowed HAL adapter. Since the snapshot, x86 and x64 support parts of IDirect3D9Ex, IDirect3DDevice9Ex and IDirect3DSwapChain9Ex. Missing features include GPU scheduling, residency queries, convolution, ComposeRects, present statistics, 9On12, software-device registration, video and authenticated channels. | [9Ex checks](d3d11.md#windowed-direct3d-9ex) |
 | **Window and presentation** | One 32-bit windowed back buffer. No fullscreen, extra chains, scan-line status, front-buffer capture or MSAA. Only DEFAULT, ONE and IMMEDIATE intervals. Timer pacing cannot establish physical vblank sync. Cursor position is a no-op, gamma reads are identity and enabled dialog mode fails. | [device.rs](../../user/win32/src/d3d9/device.rs) |
 | **Textures and allocation** | 2D textures up to 8192 per axis, 256 MiB budget for charged allocations. No cubes or volumes. A8R8G8B8 and X8R8G8B8 color targets. Four packed 16-bit formats and DXT1–5 are texture inputs only. No compressed or packed autogeneration. No general shared or private resource data. | [resource.rs](../../user/win32/src/d3d9/resource.rs) |
-| **Sampling and stage combination** | One fixed-function combiner stage. Only 14 texture operations including disable. Limited diffuse/current, texture and factor arguments. U/V wrap, mirror, clamp and border, point or linear filtering. No anisotropy, mirror-once, palette operations or general multitexturing. | [raster.rs](../../user/win32/src/d3d9/raster.rs) |
-| **Fixed function and lighting** | Eight point or directional lights. No spotlights, specular highlights, table or range fog, shader fog, user clipping planes, matrix palette skinning, indexed vertex blending, n-patch rendering or patch draws. Linear vertex fog only. Solid fill required. | [raster.rs](../../user/win32/src/d3d9/raster.rs) |
+| **Sampling and stage combination** | Two [fixed-function stages](d3d11.md#direct3d-8-and-9-light-maps). Only 14 texture operations including disable. Limited diffuse/current, texture and factor arguments. U/V wrap, mirror, [mirror-once](d3d11.md#mirror-once-addressing), clamp and border, point or linear filtering. No anisotropy, palette operations, temporary stage register or third stage. | [raster.rs](../../user/win32/src/d3d9/raster.rs) |
+| **Fixed function and lighting** | Up to [eight active lights with independent indices](d3d11.md#direct3d-light-indices), including point lights, directional lights and [spotlights shared with 7 and 8](d3d11.md#direct3d-spotlights). No specular highlights, table or range fog, shader fog, user clipping planes, matrix palette skinning, indexed vertex blending, n-patch rendering or patch draws. Linear vertex fog only. Solid fill required. | [raster.rs](../../user/win32/src/d3d9/raster.rs) |
 | **Vertex input and instancing** | 16 streams. Stream-frequency instancing needs indexed programmable draws. User-pointer draws use stream zero at frequency one. Limited declarations, position, normal, color and UV forms. No ProcessVertices. Fixed-function texture transform supports the two-coordinate path only. | [declaration.rs](../../user/win32/src/d3d9/declaration.rs) |
-| **Vertex and pixel shader models** | Exact vs_2_0 and ps_2_0 version tokens with a small instruction subset. No general 1.x, 2.x or 3.0 programs, integer or Boolean constant APIs, branches, dependent texture reads or vertex textures. 12 temporaries, 256 vertex and 32 pixel float constants. At most two direct pixel TEXLD reads and one color output. | [program.rs](../../user/win32/src/d3d9/shader/program.rs) |
+| **Vertex and pixel shader models** | Subsets of [Shader Model 2](d3d11.md#direct3d-9-shader-arithmetic) and [Shader Model 3](d3d11.md#direct3d-9-shader-model-3). Both have 256 vertex float constants. Model 2 has 12 temporaries and 32 pixel float constants. Model 3 has 32 temporaries, 224 pixel float constants and semantic linkage. At most two direct pixel TEXLD reads and one color output. The [Model 3 control flow subset](d3d11.md#direct3d-9-shader-control-flow) supports Boolean and integer constant banks, comparisons, counted loops, breaks and loop-relative vertex constants. No 1.x shaders, predication, subroutines, dependent reads or vertex textures. | [program.rs](../../user/win32/src/d3d9/shader/program.rs) |
 | **Depth and raster state** | Single D16, D24X8 or D24S8 surface. No depth locking, W buffering, depth bias or multiple simultaneous color targets. State setters store more values than drawing implements. Check pixels as well as HRESULT and state readback. | [depth.rs](../../user/win32/src/d3d9/depth.rs) |
 | **Lifetime, utilities and queries** | No state blocks, clip status, GetDC or ReleaseDC on surfaces. PreLoad has no operation, eviction reports success without work. Only event, occlusion, timestamp, frequency and disjoint queries. No full asynchronous scheduling or full query set. | [device.rs](../../user/win32/src/d3d9/device.rs) |
-| **Nested occlusion** | A combined Windows HAL probe stopped at nine_285. Reconcile nested occlusion results across drivers before treating that assertion as a DeadOS regression. | [d3d11.md](d3d11.md#shared-virgl-triangle-submission) |
+| **Nested occlusion** | The Intel and NVIDIA HALs returned different counts for the outer query. The provider tracks separate intervals. The Intel software vertex processing path also differs on a viewport depth test. | [Query comparisons](d3d11.md#windowed-direct3d-9ex) |
 
 <details>
 <summary>Missing interfaces (12)</summary>
@@ -269,7 +286,7 @@ The retained-mode and D3D8 rows are historical supplements.
 </details>
 
 <details>
-<summary>IDirect3DDevice9 · rejected or faulting methods (29)</summary>
+<summary>IDirect3DDevice9 · rejected or faulting methods at the original snapshot (29)</summary>
 
 `SetCursorProperties`, `CreateAdditionalSwapChain`, `GetRasterStatus`, `CreateVolumeTexture`,
 `CreateCubeTexture`, `GetFrontBufferData`, `SetClipPlane`, `GetClipPlane`, `CreateStateBlock`,
@@ -356,7 +373,7 @@ The retained-mode and D3D8 rows are historical supplements.
 </details>
 
 <details>
-<summary>Opcodes without a decoder path (71)</summary>
+<summary>Opcodes without a decoder path at the original snapshot (71)</summary>
 
 `D3DSIO_NOP`, `D3DSIO_RCP`, `D3DSIO_RSQ`, `D3DSIO_SLT`, `D3DSIO_SGE`, `D3DSIO_EXP`,
 `D3DSIO_LOG`, `D3DSIO_LIT`, `D3DSIO_DST`, `D3DSIO_LRP`, `D3DSIO_FRC`, `D3DSIO_M4x4`,
@@ -378,13 +395,13 @@ The retained-mode and D3D8 rows are historical supplements.
 
 | Area | Remaining work | Evidence |
 | --- | --- | --- |
-| **Device creation and architecture** | x86 rejects device creation. x64 requires a null adapter and software module, WARP driver selection and SINGLETHREADED. This creates a DeadOS CPU test device. No real Microsoft WARP, selected adapter, normal hardware, reference, debug or multithreaded device paths. Only BGRA is an optional creation flag. | [d3d11.rs](../../user/win32/src/dxgi/d3d11.rs) |
-| **Resource limits** | Buffers up to 64 MiB. Constant buffers are 16-byte multiples up to 64 KiB with exclusive binding. Textures up to 8192 per axis and 512 slices, at most 512 MiB by the resource check. The snapshot lacked cubes. [Single cube maps](d3d11.md#cube-map-textures) and [feature level 10.1 cube arrays](d3d11.md#cube-map-arrays) now support direction-based sampling and filtering across faces. No Texture1D, Texture3D, multi-slice dynamic textures or dynamic mip chains. [MSAA](d3d11.md#multisampling-and-line-antialiasing) and [individual sample loads](d3d11.md#multisampled-shader-reads-and-alpha-to-coverage) extend to [color and depth arrays](d3d11.md#depth-texture-arrays). Single-sample depth views can select a mip. Multisampled swap chains remain open. | [resource.rs](../../user/win32/src/dxgi/d3d11/resource.rs) |
+| **Device creation and architecture** | x86 and x64 support the CPU test device through WARP selection. D3D11 also accepts an explicit software adapter and concurrent resource creation. Hardware, reference, debug, deferred contexts and complete feature levels remain open. | [SDK probes](d3d11.md#x86-and-x64-devices) |
+| **Resource limits** | Buffers up to 64 MiB. Constant buffers are 16-byte multiples up to 64 KiB with exclusive binding. Textures up to 8192 per axis and 512 slices, at most 512 MiB by the resource check. The snapshot lacked cubes. [Single cube maps](d3d11.md#cube-map-textures) and [feature level 10.1 cube arrays](d3d11.md#cube-map-arrays) now support direction-based sampling and filtering across faces. [Texture3D](d3d11.md#volume-textures) adds single-sample color volumes for shader reads, CPU transfers, rendering to depth planes and power-of-two mip generation. [Texture1D](d3d11.md#one-dimensional-textures) covers uncompressed inputs, array views, color and depth outputs, transfers and power-of-two mip generation. No multi-slice dynamic textures or dynamic mip chains. [MSAA](d3d11.md#multisampling-and-line-antialiasing) and [individual sample loads](d3d11.md#multisampled-shader-reads-and-alpha-to-coverage) extend to [color and depth arrays](d3d11.md#depth-texture-arrays). Single-sample depth views can select a mip. Multisampled swap chains remain open. | [resource.rs](../../user/win32/src/dxgi/d3d11/resource.rs) |
 | **Format families** | CheckFormatSupport accepted 17 formats at the snapshot. Later work added [D16_UNORM](d3d11.md#d16-depth-buffers) with R16_TYPELESS storage and R16_UNORM reads, plus R32_TYPELESS, R32_FLOAT, R24G8_TYPELESS and R24_UNORM_X8_TYPELESS for [depth textures](d3d11.md#depth-textures-and-comparison-sampling). [R8_UNORM](d3d11.md#r8-unorm-color-targets), [R8G8_UNORM](d3d11.md#r8g8-unorm-color-targets), [R16_UNORM](d3d11.md#r16-unorm-color-targets), [R16_FLOAT](d3d11.md#r16-float-color-targets), [R16G16_FLOAT](d3d11.md#r16g16-float-color-targets), [R16G16_UNORM](d3d11.md#r16g16-unorm-color-targets), [R16G16B16A16_FLOAT](d3d11.md#r16g16b16a16-float-color-targets), [R16G16B16A16_UNORM](d3d11.md#r16g16b16a16-unorm-color-targets), [R32_FLOAT](d3d11.md#r32-float-color-targets) and [R10G10B10A2_UNORM](d3d11.md#packed-rgb10a2-color-targets) support blending, automatic mip generation and multisample resolve with typed views on typed or typeless storage. [A8_UNORM](d3d11.md#a8-unorm-color-targets) and [R11G11B10_FLOAT](d3d11.md#packed-r11g11b10-float-color-targets) support the same operations on typed storage. [BC4_UNORM](d3d11.md#bc4-unorm-textures), [BC5_UNORM](d3d11.md#bc5-unorm-textures) and [their signed variants](d3d11.md#signed-bc4-and-bc5-textures) support single-sample shader inputs and transfers on typed and typeless storage. No general float, integer, other packed color, BC6H, BC7, planar or video textures. The query now reports vertex and index buffer support and [typed shader loads](d3d11.md#typed-graphics-buffer-loads) independently of texture support. | [blocks.rs](../../user/win32/src/dxgi/d3d11/resource/blocks.rs) |
 | **Views and transfers** | Typeless storage needs a compatible typed view. [Depth shader views](d3d11.md#depth-textures-and-comparison-sampling) support 24-bit and 32-bit depth. No general format reinterpretation, read-only depth views or stencil shader views. Compressed top levels need four-texel alignment, cannot render or autogenerate. Mip generation requires eligible power-of-two color targets. Synchronous transfers, limited staging and discard maps, one mapped subresource per resource. | [resource.rs](../../user/win32/src/dxgi/d3d11/resource.rs) |
 | **Input assembler** | At the snapshot only triangle lists rendered. [Later work](d3d11.md#points-lines-strips-and-wireframes) added points, lines and strips. [SV_PrimitiveID](d3d11.md#primitive-ids) counts assembled primitives per instance and supports geometry shader replacement and stream output. [Adjacency](d3d11.md#geometry-shader-adjacency) works for line and triangle lists and strips. Patch draws remain open. Up to 16 (SM4.0) or 32 (SM4.1) [float or normalized](d3d11.md#compact-vertex-inputs) or [integer](d3d11.md#integer-vertex-inputs) attributes across 32 slots, R16_UINT or R32_UINT indices and 1,048,576 aggregate vertices or indices. | [pipeline.rs](../../user/win32/src/dxgi/d3d11/pipeline.rs) |
 | **Rasterizer** | At the snapshot there was one viewport, clockwise fronts and no rasterizer objects. [Subsequent checks](d3d11.md#d3d10-and-d3d11-rasterizer-state) cover solid fill, culling, bias, viewport and scissor arrays, followed by [aliased wireframes](d3d11.md#points-lines-strips-and-wireframes). [Later tests](d3d11.md#multisampling-and-line-antialiasing) cover antialiased lines, quality queries, sample masks and color resolves. [SV_ViewportArrayIndex](d3d11.md#viewport-array-index) selects the viewport and scissor per geometry shader triangle. [Sample-frequency shading](d3d11.md#sample-frequency-shading) supports SV_SampleIndex and sample-qualified float inputs at 10_1. [SV_Coverage output](d3d11.md#pixel-shader-coverage-output) masks individual samples. [Centroid interpolation](d3d11.md#centroid-interpolation) supports perspective-correct and screen-linear float inputs. [Packed varyings](d3d11.md#packed-floating-point-varyings) let scalars and vectors share a register with one interpolation mode. [Flat shading](d3d11.md#flat-shader-inputs) preserves the leading vertex's integer and floating-point fields through clipping and rasterization. [Pixel shader SV_Position](d3d11.md#pixel-shader-position) supports center, centroid and sample locations. [SV_IsFrontFace](d3d11.md#pixel-shader-facing) supplies the triangle facing for solid and wireframe draws. Shader Model 5.0 coverage input remains open. | [raster.rs](../../user/win32/src/dxgi/d3d11/pipeline/raster.rs) |
-| **Output merger** | [Eight matching color slots](d3d11.md#eight-simultaneous-render-targets) and one depth target. Null slots are allowed. [SV_RenderTargetArrayIndex](d3d11.md#render-target-array-index) selects a view-relative slice for each emitted primitive. [Alpha-to-coverage](d3d11.md#multisampled-shader-reads-and-alpha-to-coverage) was added after the snapshot. [SV_Depth](d3d11.md#pixel-shader-depth-output) replaces rasterized depth per pixel or sample. Conservative depth outputs, dual-source blending and output-merger UAVs remain open. Additive blends only, with restricted factors. Independent blends require 10.1 or 11. | [state.rs](../../user/win32/src/dxgi/d3d11/pipeline/state.rs) |
+| **Output merger** | [Eight matching color slots](d3d11.md#eight-simultaneous-render-targets) and one depth target. Null slots are allowed. [SV_RenderTargetArrayIndex](d3d11.md#render-target-array-index) selects a view-relative slice for each emitted primitive. [Alpha-to-coverage](d3d11.md#multisampled-shader-reads-and-alpha-to-coverage) was added after the snapshot. [SV_Depth](d3d11.md#pixel-shader-depth-output) replaces rasterized depth per pixel or sample. Conservative depth outputs, dual-source blending and output-merger UAVs remain open. [Single-source blending](d3d11.md#ordered-blending) supports all five operations and separate RGB and alpha factors. Independent blends require 10.1 or 11. | [state.rs](../../user/win32/src/dxgi/d3d11/pipeline/state.rs) |
 | **Sampling** | Point or linear minification, magnification and mip filters. [Comparison filters](d3d11.md#depth-textures-and-comparison-sampling) cover depth views. [Geometry shaders](d3d11.md#geometry-shader-resource-reads) support loads, dimension queries, explicit LOD and level-zero comparisons. No anisotropic, minimum or maximum filtering. No general texture gathers or per-resource minimum LOD. No unrestricted sampling across dimensions and formats. | [filter.rs](../../user/win32/src/dxgi/d3d11/pipeline/filter.rs) |
 | **Graphics bytecode** | SM 4.0 and 4.1 DXBC subset. The 10_0 profile rejects 4.1. SHDR graphics, ISGN and OSGN signatures, limited auxiliary chunks. [Vertex inputs and outputs and geometry inputs](d3d11.md#graphics-input-and-output-registers) use up to 16 registers in SM4.0 and 32 in SM4.1. Both models support 32 geometry outputs and pixel inputs. Eight color outputs. [Graphics constant buffers](d3d11.md#graphics-constant-buffers) support b0 through b13 with 4,096 vectors per buffer and [dynamic vector indexing](d3d11.md#dynamic-constant-buffer-indexing). [Larger graphics programs](d3d11.md#larger-graphics-programs) allow 32 temporaries, 4,096 executable instructions and 16 levels of nesting. Limited system values. [Immediate constant buffers](d3d11.md#immediate-constant-buffers) hold up to 4,096 vectors per shader. Relative indices are limited to constant buffer elements and checked geometry vertex reads. [Pixel shader discard](d3d11.md#pixel-shader-discard) supports scalar zero and nonzero tests and common HLSL clip patterns. [Structured branches](d3d11.md#structured-shader-branches) support nested IF, ELSE and ENDIF in vertex, geometry and pixel programs. All three stages accept [early RET and conditional RETC](d3d11.md#early-shader-returns). [Bounded loops](d3d11.md#bounded-graphics-shader-loops) support nested LOOP, BREAK and CONTINUE with a 4,096-step limit. [Switches](d3d11.md#graphics-shader-switches) support nested blocks, grouped cases and optional defaults. [DP2, DP3 and DP4](d3d11.md#graphics-shader-dot-products) support input modifiers, masked writes and saturation in all three stages. [SQRT, RSQ, MIN and MAX](d3d11.md#shader-square-roots-and-normalization) support vector lengths, normalization and clamping. [Rounding and fractional parts](d3d11.md#shader-rounding-and-fractional-parts) support ROUND_NE, ROUND_NI, ROUND_PI, ROUND_Z and FRC. [Floating-point comparisons](d3d11.md#floating-point-shader-comparisons) support EQ, NE, LT, GE and conditional selection with MOVC in all three stages. [Integer comparisons](d3d11.md#integer-shader-comparisons) support IEQ, INE, ILT, IGE, ULT and UGE, including bounded loop tests. [Bitwise instructions](d3d11.md#bitwise-shader-instructions) support AND, OR, XOR, NOT and scalar-count ISHL, ISHR and USHR in all three stages. [Integer arithmetic](d3d11.md#integer-shader-arithmetic) includes signed and unsigned products, multiply-add, min and max, integer negation and unsigned division with remainder. [EXP, LOG and SINCOS](d3d11.md#shader-exponentials-logarithms-and-trigonometry) support base-two powers and logarithms, sine and cosine in graphics and compute. [Geometry shader arithmetic](d3d11.md#geometry-shader-arithmetic) includes DIV, ITOF, UTOF and masked writes before emission. No unrestricted loops, subroutines, arbitrary DXBC containers, SM5 graphics, DXIL or checksum validation. | [program.rs](../../user/win32/src/dxgi/d3d11/program.rs) |
 | **Geometry and stream output** | [Point, line and triangle inputs](d3d11.md#geometry-shader-primitives), including [adjacent lines and triangles](d3d11.md#geometry-shader-adjacency), can emit point lists, line strips or triangle strips with 1–12 declared output vertices. Stream zero only, up to 64 components, four slots and 2048-byte stride. No signature-only blobs, multiple output streams, arbitrary packing across output buffers or general geometry programs. | [stream.rs](../../user/win32/src/dxgi/d3d11/pipeline/stream.rs) |
@@ -716,11 +733,11 @@ The retained-mode and D3D8 rows are historical supplements.
 
 | Area | Remaining work | Evidence |
 | --- | --- | --- |
-| **Core and newer device generations** | No D3D12CreateDevice, device revisions, feature queries, heaps, residency, resources, descriptors, root signatures, pipeline state, command allocators, queues or lists, bundles, barriers, fences, timing, multi-node or DXGI queue presentation. | [exports.json](../../user/runtime/exports.json) |
+| **Core and newer device generations** | The x86 and x64 software devices handle queues, fences, committed buffers, selected 2D textures, RTVs, D32 DSVs, root constants, 2D SRVs, samplers, textured DXBC draws, depth, blending and windowed DXGI presentation. The providers support [constant buffer views](d3d12.md#constant-buffer-views), [buffer compute](d3d12.md#compute-pipelines-and-buffer-dispatch) and [indirect draws and dispatch](d3d12.md#indirect-draws-and-dispatch) with optional inline constants. Device revisions, full feature queries, explicit heaps, residency, typed UAVs, DXIL, bundles, timing and multi-node support remain open. | [D3D12 checks](d3d12.md) |
 | **Optional workloads** | No DXR, mesh or amplification shaders, variable-rate shading, sampler feedback, work graphs, enhanced barriers, direct heap indexing, video engines, meta commands, protected sessions, debug layers, DRED or Agility SDK loader path. These capabilities have distinct version and hardware requirements. | [exports.json](../../user/runtime/exports.json) |
 
 <details>
-<summary>Missing interfaces (142)</summary>
+<summary>Missing interfaces at the original snapshot (142)</summary>
 
 `ID3D12CommandAllocator`, `ID3D12CommandList`, `ID3D12CommandQueue`, `ID3D12CommandSignature`,
 `ID3D12CompatibilityDevice`, `ID3D12DSRDeviceFactory`, `ID3D12Debug`, `ID3D12Debug1`,
@@ -832,12 +849,30 @@ in the current Khronos core header as a practical checklist. The 4.6 core set
 applies XML profile removals and matches the current core header. Do not sum
 these overlapping rows. The cumulative list preserves old names.
 
-The GL provider exports 101 GL commands and seven WGL functions. A current
-context resolves 135 additional versioned GL names and nine extension aliases.
-The desktop registry also contains 1,937 extension-only command names, of
-which 1,928 have no lookup. The GL extension string is empty. None of the
-119 WGL extension commands resolve. The registry includes optional, obsolete
-and vendor-specific functionality.
+At the snapshot the provider exported 101 GL commands and seven WGL functions. A current
+context resolved 135 additional versioned GL names and nine extension aliases.
+Since that snapshot the four OpenGL 4.0 [indexed blend setters](ioquake3.md#indexed-blending)
+and their ARB aliases have gained lookup and execution support.
+The desktop registry also contained 1,937 extension-only command names, of
+which 1,928 had no lookup at the snapshot. Its GL extension string was empty
+and none of the 119 WGL extension commands resolved. Current builds advertise
+[`GL_ARB_multitexture`](ioquake3.md#fixed-function-multitexturing) and resolve
+its 34 entry points along with the corresponding OpenGL 1.3 commands.
+After the [immediate geometry](ioquake3.md#immediate-vertices-and-interleaved-arrays),
+[matrix](ioquake3.md#fixed-function-matrix-operations),
+[lighting](ioquake3.md#fixed-function-lighting-and-materials),
+[display list](ioquake3.md#display-list-offsets-and-replay),
+[bitmap](ioquake3.md#raster-positions-and-bitmaps) and
+[pixel rectangle](ioquake3.md#pixel-draws-zoom-and-framebuffer-copies) updates,
+both PE providers export 253 of the 336 SDK GL names and nine WGL names.
+The 16 OpenGL 1.4 glWindowPos functions and their ARB aliases resolve
+through WGL.
+The fixed-function path supports eight lights, including
+[directional lighting on resident VirGL geometry](ioquake3.md#directional-lights-on-resident-geometry).
+The four OpenGL 1.3 transpose commands and their ARB aliases resolve
+through WGL. The tables and missing-name inventories retain their snapshot counts.
+See also [WGL context creation](ioquake3.md#context-creation-and-sharing).
+The registry includes optional, obsolete and vendor-specific functionality.
 
 <details>
 <summary>Missing names from the core header through 3.1 (114)</summary>
@@ -877,12 +912,12 @@ and vendor-specific functionality.
 
 | Area | Remaining work | Evidence |
 | --- | --- | --- |
-| **Window formats** | One generic double-buffered window format with 24 RGB bits and 32 depth bits. No window alpha, stencil, accumulation, stereo, bitmap, GDI drawing, palette, composition planes, multisampling, sRGB default buffer or ARB pixel format selection. | [wgl.rs](../../user/win32/src/graphics_api/wgl.rs) |
-| **Contexts and presentation** | Legacy context creation only. No context profiles or attributes, shared lists, CopyContext, independent read/draw DC, pbuffers, render-to-texture, swap interval control, swap groups, layers beyond the main plane, font outlines or font bitmaps. | [wgl.rs](../../user/win32/src/graphics_api/wgl.rs) |
-| **Extension discovery and interop** | No WGL extension string API, ICD installation path, DX interop, GPU affinity, robustness, debug contexts or advertised WGL extensions. wglGetProcAddress needs a current context and matches a fixed function list. Resolving a subset cannot establish extension compliance. | [programmable.rs](../../user/win32/src/graphics_api/programmable.rs) |
+| **Window formats** | One generic double-buffered window format with 24 RGB bits and 32 depth bits. No window alpha, stencil, accumulation, stereo, bitmap, GDI drawing, palette, composition planes, multisampling, sRGB default buffer or alternate hardware formats. [ARB pixel format selection](ioquake3.md#context-creation-and-sharing) exposes the same format. | [wgl.rs](../../user/win32/src/graphics_api/wgl.rs) |
+| **Contexts and presentation** | [Attribute creation and sharing](ioquake3.md#context-creation-and-sharing) cover legacy versions through 2.1. No modern profiles, CopyContext, independent read/draw DC, pbuffers, render-to-texture, swap interval control, swap groups, layers beyond the main plane, font outlines or font bitmaps. | [wgl.rs](../../user/win32/src/graphics_api/wgl.rs) |
+| **Extension discovery and interop** | ARB and EXT extension strings expose a limited set of WGL extensions. No ICD installation path, DX interop, GPU affinity, robustness or debug contexts. wglGetProcAddress needs a current context and matches a fixed function list. Resolving a subset cannot establish extension compliance. | [programmable.rs](../../user/win32/src/graphics_api/programmable.rs) |
 
 <details>
-<summary>Missing WGL 1.0 registry names including GDI operations, excluding A/W macros (12)</summary>
+<summary>Missing WGL 1.0 registry names at the snapshot including GDI operations, excluding A/W macros (12)</summary>
 
 `GetEnhMetaFilePixelFormat`, `wglCopyContext`, `wglCreateLayerContext`, `wglDescribeLayerPlane`,
 `wglGetLayerPaletteEntries`, `wglRealizeLayerPalette`, `wglSetLayerPaletteEntries`,
@@ -895,25 +930,33 @@ and vendor-specific functionality.
 
 | Area | Remaining work | Evidence |
 | --- | --- | --- |
-| **Version and discovery** | Reports experimental 2.1 and GLSL 1.20. GL_EXTENSIONS is empty. No glGetStringi. Many 1.0 and 1.1 imports, state queries and overloads are absent, even though selected later functions resolve. No complete compatibility or modern core profile. | [gl.rs](../../user/win32/src/graphics_api/gl.rs) |
-| **Fixed function** | One directional light, one clip plane, vertex fog approximation, texture unit zero for fixed sampling and limited linear texgen. No full lighting and material model, multitexture environment, full coordinate generation, attribute stacks, selection and feedback modes, evaluators or general list compilation. | [state.rs](../../user/softgl/src/state.rs) |
-| **Immediate and client arrays** | Missing many typed and vector forms, edge and index arrays, interleaved arrays, rectangle and raster-position families, client stacks and general list operations. Only compile-only geometry lists. Texture uploads and mip generation during list compilation are unsupported. | [fixed.rs](../../user/win32/src/graphics_api/fixed.rs) |
-| **Raster and pixel operations** | No general bitmap or DrawPixels/CopyPixels path, pixel maps, accumulation, logic operations, point size or point parameter APIs, full line and polygon stippling or full pixel transfer. PixelStorei accepts pack/unpack alignment only. Coverage and line behavior need more reference testing. | [state.rs](../../user/softgl/src/state.rs) |
-| **Textures and samplers** | 2D images only, up to 4096 per side, 16 programmable bindings. No 1D, 3D, cube, rectangle, array, multisample or buffer textures. No separate sampler objects, texture views, immutable storage, sparse textures, texture borders, general integer or floating color formats, anisotropy or complete readback. | [texture.rs](../../user/softgl/src/texture.rs) |
-| **Compressed and depth images** | BC1–3 / S3TC linear and sRGB input variants only, block-aligned writes, no automatic compression, compressed render targets or generated compressed mips. Depth textures limited to 16, 24 or 32F variants. Packed depth-stencil works for named renderbuffers and selected readbacks, missing on textures. | [texture.rs](../../user/softgl/src/texture.rs) |
-| **Framebuffers and blending** | Eight named color attachments, restricted RGB/RGBA and depth/stencil formats. Missing layered and multisample attachments, resolves, integer color clears, unrestricted read/draw selection and per-target blend factors and equations. Indexed masks and blend enable work. ClearBufferiv handles stencil only. No defined texture feedback path. | [framebuffer.rs](../../user/softgl/src/framebuffer.rs) |
-| **Buffer targets and mapping** | CPU stores with one mapping per buffer and bounded copies. Missing pixel pack/unpack buffers, texture buffers, indirect, atomic and shader storage targets, persistent/coherent mappings, immutable GPU storage, memory barriers and general shared or external memory. | [arrays.rs](../../user/softgl/src/arrays.rs) |
-| **Vertex and draw commands** | 16 generic attribute locations. No general integer or double vertex attribute path, base-vertex or base-instance calls, indirect draws, indirect counts, separate attribute binding API or direct state access. Instanced draws, divisors, restart and multi-draw are selective. | [programmable.rs](../../user/win32/src/graphics_api/programmable.rs) |
-| **Queries and sync** | Three synchronous targets only, samples passed, primitives generated and feedback primitives written. No conditional rendering, time elapsed, timestamp or pipeline statistics suite. No GLsync objects, server or client fence waits, full debug output, robustness or reset status. | [query.rs](../../user/softgl/src/query.rs) |
+| **Version and discovery** | Reports experimental 2.1 and GLSL 1.20. GL_EXTENSIONS lists GL_ARB_multitexture and GL_ARB_transpose_matrix. No glGetStringi. Many 1.0 and 1.1 imports, state queries and overloads are absent, even though selected later functions resolve. No complete compatibility or modern core profile. | [gl.rs](../../user/win32/src/graphics_api/gl.rs) |
+| **Fixed function** | One directional light, one clip plane, vertex fog approximation, [eight conventional 2D texture units](ioquake3.md#fixed-function-multitexturing) and limited linear texgen. No full lighting and material model, full coordinate generation, attribute stacks, selection and feedback modes, evaluators or general list compilation. | [state.rs](../../user/softgl/src/state.rs) |
+| **Immediate and client arrays** | [Typed vertices, colors, normals, rectangles and interleaved arrays](ioquake3.md#immediate-vertices-and-interleaved-arrays) now work. Missing edge and color-index arrays, raster positions, client stacks and general list operations. Only compile-only geometry lists. Texture uploads and mip generation during list compilation are unsupported. | [fixed.rs](../../user/win32/src/graphics_api/fixed.rs) |
+| **Raster and pixel operations** | No general bitmap or DrawPixels/CopyPixels path, pixel maps, accumulation, logic operations, point size or point parameter APIs, full line and polygon stippling or full pixel transfer. [Pixel store and bounded reads](ioquake3.md#pixel-buffer-transfers) cover selected 2D layouts and formats. Coverage and line behavior need more reference testing. | [state.rs](../../user/softgl/src/state.rs) |
+| **Textures and samplers** | [1D textures](ioquake3.md#one-dimensional-textures), ordinary and [multisample 2D images](ioquake3.md#multisample-textures-and-shader-reads), up to 4096 per side, 16 programmable units with [separate sampler objects](ioquake3.md#sampler-objects). [Buffer textures](ioquake3.md#buffer-textures) support whole stores and byte ranges, including [exact integer fetches](ioquake3.md#integer-buffer-texels) in both graphics stages. No 3D, cube, rectangle or array textures. No texture views, sparse textures, stored border texels, general integer or floating color formats, anisotropy or complete readback. | [texture.rs](../../user/softgl/src/texture.rs) |
+| **Compressed and depth images** | BC1–3 / S3TC linear and sRGB input variants only, block-aligned writes, no automatic compression, compressed render targets or generated compressed mips. Depth textures limited to 16, 24 or 32F variants. Named renderbuffers and [2D textures](ioquake3.md#packed-depth-stencil-textures) support packed depth-stencil with selected readbacks. | [texture.rs](../../user/softgl/src/texture.rs) |
+| **Framebuffers and blending** | Eight named color attachments, restricted RGB/RGBA and depth/stencil formats. [Multisampled renderbuffers](ioquake3.md#multisampled-renderbuffers) support two or four samples and equal-size resolves. Missing layered attachments, multisample arrays, integer color clears, unrestricted read/draw selection and dual-source blending. [Indexed blending](ioquake3.md#indexed-blending) adds per-slot factors and equations to the existing masks and enables. ClearBufferiv handles stencil only. No defined texture feedback path. | [framebuffer.rs](../../user/softgl/src/framebuffer.rs) |
+| **Buffer targets and mapping** | CPU stores include [pixel pack and unpack](ioquake3.md#pixel-buffer-transfers), draw indirect and parameter buffers with one mapping per store and bounded copies. [Immutable stores and persistent mappings](ioquake3.md#immutable-buffer-storage) support named access and CPU barriers. [Indexed buffer bindings](ioquake3.md#indexed-buffer-bindings) include shader storage and atomic counter targets. The dispatch indirect buffer and compute shaders can share these stores. Texture buffers use CPU storage. Missing graphics-stage storage block access, shader atomic operations, GPU-resident buffers and external memory. | [arrays.rs](../../user/softgl/src/arrays.rs) |
+| **Vertex and draw commands** | 16 generic attribute locations. [Base offsets, indirect draws and counts](ioquake3.md#base-offsets-and-indirect-drawing) use CPU command decoding. [Integer vertex inputs](ioquake3.md#integer-vertex-inputs) support signed and unsigned 32-bit shader values. [Separate bindings and named arrays](ioquake3.md#separate-vertex-bindings) cover selected vertex formats. No double-precision shader arithmetic. | [programmable.rs](../../user/win32/src/graphics_api/programmable.rs) |
+| **Queries and sync** | Three synchronous targets only, samples passed, primitives generated and feedback primitives written. No conditional rendering, time elapsed, timestamp or pipeline statistics suite. [Fence sync objects](ioquake3.md#fences-and-device-submission) support synchronous completion, client and server waits and property queries within a [share group](ioquake3.md#context-creation-and-sharing). No full debug output, robustness or reset status. | [query.rs](../../user/softgl/src/query.rs) |
 | **Transform feedback** | Capture from supported vertex outputs only. 64 interleaved components or four separate outputs of up to four components each. No feedback objects, pause, resume, multi-stream capture, indexed queries or draw-from-feedback calls. | [feedback.rs](../../user/softgl/src/shader/feedback.rs) |
-| **GLSL versions and stages** | Accepts only 110, 120, 130 and 140 version directives. One compiled shader per supported stage. No geometry, tessellation or compute stages, program pipelines, separable programs, program binaries or SPIR-V ingestion. Only GL_ARB_draw_instanced has specific extension directive support. | [preprocess.rs](../../user/softgl/src/shader/preprocess.rs) |
-| **GLSL types and operations** | Float, int, bool, float vectors, square matrices and two 2D sampler types. No uint, integer and Boolean vector families, doubles, rectangular matrices, general structures, advanced sampler types, images, atomics or full built-in overloads. Integer math uses floating registers. Partial type checking and preprocessing. | [compile.rs](../../user/softgl/src/shader/compile.rs) |
-| **GLSL execution and outputs** | 12 four-component varying slots. Bounded execution up to 65,536 instructions per invocation. Incomplete loops, flow, interpolation, derivatives, built-ins and mip selection. No application-declared fragment output arrays. A failed vertex can stop a draw and a failed fragment can be dropped. | [shader.rs](../../user/softgl/src/shader.rs) |
-| **Uniform blocks** | Shared uses std140 offsets. Up to 12 blocks of 16 KiB per stage and 24 indexed slots with 16-byte alignment. No packed layout, block instances, structures or full member type set. Many uniform setters and readbacks are missing. | [blocks.rs](../../user/softgl/src/shader/blocks.rs) |
-| **Later GL families** | No complete 3.2–4.6 surface. Missing tessellation, image load/store, compute, shader storage blocks, texture storage and views, sync, multi-bind, viewport arrays, full direct state access, clip control, sparse or bindless paths and modern debug/robustness APIs. See individual registry names for core versus optional status. | [programmable.rs](../../user/win32/src/graphics_api/programmable.rs) |
+| **GLSL versions and stages** | Accepts 110 through 150, 330, 400, 410, 420 and 430 version directives with partial language coverage. One compiled shader per supported stage. No geometry or tessellation stages, program pipelines, separable programs, program binaries or SPIR-V ingestion. Selected extensions cover instancing, multisample textures, draw parameters, [input and output locations](ioquake3.md#explicit-shader-locations), resource bindings and [uniform locations](ioquake3.md#explicit-uniform-locations). | [preprocess.rs](../../user/softgl/src/shader/preprocess.rs) |
+| **GLSL types and operations** | Float, int, bool, ivec2, float vectors, [square and rectangular matrices](ioquake3.md#rectangular-matrices) and 1D, 2D and [buffer samplers](ioquake3.md#buffer-textures). Both graphics stages support [32-bit integer expressions](ioquake3.md#integer-uniforms) with signed and unsigned vectors through four components. [Flat fragment inputs](ioquake3.md#flat-shader-inputs) support integer and floating-point scalars and vectors using the default provoking vertex. No full Boolean vector family, doubles, general structures, advanced sampler types, images, atomics or full built-in overloads. Partial type checking and preprocessing. | [compile.rs](../../user/softgl/src/shader/compile.rs) |
+| **GLSL execution and outputs** | 12 four-component varying slots. Bounded execution up to 65,536 instructions per invocation. Incomplete loops, flow, interpolation, derivatives, built-ins and mip selection. Fragment output arrays are limited to vec4 elements. A failed vertex can stop a draw and a failed fragment can be dropped. | [shader.rs](../../user/softgl/src/shader.rs) |
+| **Uniform blocks** | Shared uses std140 offsets. Up to 12 blocks of 16 KiB per stage and 24 indexed slots with 16-byte alignment. [Block instances, arrays and initial bindings](ioquake3.md#shader-resource-bindings) work for supported member types. No packed layout, structures or full member type set. Default-block setters, named updates and readback cover float matrices and scalar or vector floats, signed integers and unsigned integers. | [blocks.rs](../../user/softgl/src/shader/blocks.rs) |
+| **Compute** | [Direct and indirect dispatch](ioquake3.md#opengl-compute-dispatch) support 3D grids and one scalar store per invocation. Limited GLSL 4.30 uint and float expressions, one early return and std430 runtime arrays. Missing shared memory, shader barriers, multiple stores, images, atomics and general control flow. | [compute.rs](../../user/softgl/src/shader/compute.rs) |
+| **Later GL families** | No complete 3.2–4.6 surface. Missing tessellation, image load/store, general compute and storage block support, texture storage and views, full multi-bind, viewport arrays, full direct state access, clip control, sparse or bindless paths and full debug and robustness support. See individual registry names for core versus optional status. | [programmable.rs](../../user/win32/src/graphics_api/programmable.rs) |
 | **Driver-specific reference differences** | Prior probes found differences for GL_CURRENT_VERTEX_ATTRIB indices 0–3 and a mismatched RGBA upload to D16. The audit explains the specification basis for DeadOS behavior. Keep the driver observations separate from confirmed defects. | [ioquake3.md](ioquake3.md#compatibility-difference) |
 
 #### Missing commands by first desktop version
+
+The lists retain the original snapshot. Later additions include [fences](ioquake3.md#fences-and-device-submission), [multisample textures](ioquake3.md#multisample-textures-and-shader-reads), indexed 64-bit state queries, [sampler objects](ioquake3.md#sampler-objects), [base offsets and indirect drawing](ioquake3.md#base-offsets-and-indirect-drawing), [pixel transfers](ioquake3.md#pixel-buffer-transfers), [all six 2.1 matrix setters](ioquake3.md#rectangular-matrices), [buffer storage and direct state access](ioquake3.md#immutable-buffer-storage) and [named uniform updates and integer readback](ioquake3.md#shader-resource-bindings).
+
+[Buffer textures](ioquake3.md#buffer-textures) now cover the remaining
+3.1 lookup `glTexBuffer`, its ARB alias, `glTexBufferRange` from 4.3,
+and `glTextureBuffer` and `glTextureBufferRange` from 4.5.
+Earlier missing commands and behavioral gaps still limit 3.1 applications.
 
 All 19 additions in 1.5 have handlers. Coverage of their arguments and behavior still needs verification.
 
@@ -1324,8 +1367,10 @@ Registry and declaration sources for the name comparisons include
   [GLSL 1.40](https://registry.khronos.org/OpenGL/specs/gl/GLSLangSpec.1.40.pdf).
 - [DXBC token definitions](https://github.com/microsoft/DirectX-Headers/blob/main/include/directx/D3D12TokenizedProgramFormat.hpp),
   copyright Microsoft Corporation, MIT.
-- Supplementary MinGW-w64 interface names from
+- Supplementary MinGW-w64 interface declarations from
   [d3d8.h](https://github.com/mingw-w64/mingw-w64/blob/master/mingw-w64-headers/include/d3d8.h),
+  [d3d8types.h](https://github.com/mingw-w64/mingw-w64/blob/master/mingw-w64-headers/include/d3d8types.h),
+  [d3d8caps.h](https://github.com/mingw-w64/mingw-w64/blob/master/mingw-w64-headers/include/d3d8caps.h),
   [d3drm.h](https://github.com/mingw-w64/mingw-w64/blob/master/mingw-w64-headers/include/d3drm.h)
   and [d3drmobj.h](https://github.com/mingw-w64/mingw-w64/blob/master/mingw-w64-headers/include/d3drmobj.h),
   LGPL-2.1-or-later, Jason Edmeades, Peter Berg Larsen, Vijay Kiran Kamuju and Christian Costa.

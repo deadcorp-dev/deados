@@ -164,15 +164,22 @@ def api_report(events, *, reference=False, standard=False, paired=False, virgl=F
     pid = records[0][0]
     counts = {}
     for name, (process, record) in zip(cases, records):
-        match = re.fullmatch(name.encode() + rb" matched front=(\d+) back=(\d+)", record)
+        match = re.fullmatch(name.encode() + rb" matched( frames)? front=(\d+) back=(\d+)", record)
         if pid != process or not match:
             raise ValueError(f"Invalid comparison for {name}")
-        front, back = map(int, match.groups())
+        frames = bool(match[1])
+        front, back = int(match[2]), int(match[3])
         # DxDiag's chevron contains 44 triangles. GL 3.1 draws two
-        # instances. Gen6 counts tiles and VirGL counts whole batches.
+        # instances. Retained surfaces count one completed color read
+        # per view. Direct3D 10 and 11 count VirGL batches or Gen6 tiles.
         per_view = 0 if reference or standard else 88 if name == "gl31" else 44
-        if virgl:
-            per_view = int(name in ("d3d10", "d3d101", "d3d11"))
+        modern = name in ("d3d10", "d3d101", "d3d11")
+        if frames and (modern or not (paired or virgl)):
+            raise ValueError(f"Unexpected retained frame path for {name}")
+        if virgl and not modern and not frames:
+            raise ValueError(f"Missing retained frame readback for {name}")
+        if virgl or frames:
+            per_view = 1
         if front != per_view or back != per_view:
             raise ValueError(f"Unexpected per-view readback count for {name}")
         counts[name] = front + back

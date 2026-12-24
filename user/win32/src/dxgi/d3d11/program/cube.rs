@@ -31,21 +31,26 @@ pub struct Location {
     pub slice: f32,
     pub face: usize,
     projection: Option<[f32; 3]>,
+    kind: TextureKind,
 }
 
 impl Location {
     pub fn new(kind: TextureKind, read: impl Fn(usize) -> f32) -> Self {
-        let (x, y) = (read(0), read(1));
+        let x = read(0);
+        // A 1D image occupies one row in the common filter. Its center
+        // leaves no weight on the border, even with linear filtering.
+        let y = if kind.is_line() { 0.5 } else { read(1) };
         if !kind.is_cube() {
             return Self {
                 uv: [x, y],
-                slice: if kind == TextureKind::Array {
-                    read(2)
-                } else {
-                    0.
+                slice: match kind {
+                    TextureKind::LineArray => read(1),
+                    TextureKind::Array | TextureKind::Volume => read(2),
+                    _ => 0.,
                 },
                 face: 0,
                 projection: None,
+                kind,
             };
         }
         let direction = [x, y, read(2)];
@@ -61,18 +66,30 @@ impl Location {
             },
             face: side,
             projection: Some([s, t, major]),
+            kind,
         }
     }
 
-    pub fn gradient(&self, read: impl Fn(usize) -> f32) -> [f32; 2] {
+    pub fn gradient(&self, read: impl Fn(usize) -> f32) -> [f32; 3] {
+        if self.kind.is_line() {
+            return [read(0), 0., 0.];
+        }
         let (x, y) = (read(0), read(1));
         let Some([s, t, major]) = self.projection else {
-            return [x, y];
+            return [
+                x,
+                y,
+                if self.kind == TextureKind::Volume {
+                    read(2)
+                } else {
+                    0.
+                },
+            ];
         };
         // Differentiate the quotient on this face even when another lane
         // of the quad selects a different face.
         let [du, dv, dm] = orient(self.face, [x, y, read(2)]);
-        [0.5 * (du - s * dm) / major, 0.5 * (dv - t * dm) / major]
+        [0.5 * (du - s * dm) / major, 0.5 * (dv - t * dm) / major, 0.]
     }
 }
 
@@ -217,7 +234,7 @@ mod tests {
             d[side / 2] = if side % 2 == 0 { 4. } else { -4. };
             let p = Location::new(TextureKind::Cube, |i| d[i]);
             assert_eq!(p.face, side);
-            assert_eq!(p.gradient(|i| d[i] * 2.), [0.; 2]);
+            assert_eq!(p.gradient(|i| d[i] * 2.), [0.; 3]);
         }
         let p = Location::new(TextureKind::Cube, |i| [1., -1., 0.][i]);
         assert_eq!((p.face, p.uv), (3, [1., 0.5]));

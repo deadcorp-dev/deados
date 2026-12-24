@@ -122,24 +122,35 @@ pub(super) unsafe extern "system" fn glIsEnabledi(target: u32, index: u32) -> u8
     })
 }
 
-unsafe fn get_indexed<T>(target: u32, index: u32, data: *mut T, convert: impl Fn(i32) -> T) {
+unsafe fn get_indexed<T: Copy>(
+    data: *mut T,
+    query: impl FnOnce(&mut super::Context) -> Option<([T; 4], usize)>,
+) {
     if data.is_null() {
         return invalid();
     }
     current(|c, _| {
-        if let Some((v, n)) = c.indexed_query(target, index) {
+        if let Some((v, n)) = query(c) {
             for (i, &item) in v[..n].iter().enumerate() {
                 // SAFETY: caller provides space for the queried components.
-                unsafe { data.add(i).write_unaligned(convert(item)) };
+                unsafe { data.add(i).write_unaligned(item) };
             }
         }
     })
 }
 pub(super) unsafe extern "system" fn glGetBooleani_v(target: u32, index: u32, data: *mut u8) {
-    unsafe { get_indexed(target, index, data, |v| u8::from(v != 0)) }
+    unsafe {
+        get_indexed(data, |c| {
+            let (values, n) = c.indexed_query64(target, index)?;
+            Some((values.map(|v| u8::from(v != 0)), n))
+        })
+    }
 }
 pub(super) unsafe extern "system" fn glGetIntegeri_v(target: u32, index: u32, data: *mut i32) {
-    unsafe { get_indexed(target, index, data, |v| v) }
+    unsafe { get_indexed(data, |c| c.indexed_query(target, index)) }
+}
+pub(super) unsafe extern "system" fn glGetInteger64i_v(target: u32, index: u32, data: *mut i64) {
+    unsafe { get_indexed(data, |c| c.indexed_query64(target, index)) }
 }
 
 pub(super) unsafe extern "system" fn glDrawBuffers(n: i32, buffers: *const u32) {
@@ -203,6 +214,46 @@ pub(super) unsafe extern "system" fn glRenderbufferStorage(
 ) {
     current(|c, _| c.renderbuffer_storage(target, format, w, h))
 }
+pub(super) unsafe extern "system" fn glRenderbufferStorageMultisample(
+    target: u32,
+    samples: i32,
+    format: u32,
+    w: i32,
+    h: i32,
+) {
+    current(|c, _| c.renderbuffer_storage_multisample(target, samples, format, w, h))
+}
+pub(super) unsafe extern "system" fn glSampleCoverage(value: f32, invert: u8) {
+    super::super::gl::command(deados_softgl::Command::Fixed(
+        deados_softgl::Fixed::SampleCoverage(value, invert != 0),
+    ))
+}
+pub(super) unsafe extern "system" fn glSampleMaski(index: u32, mask: u32) {
+    super::super::gl::command(deados_softgl::Command::Fixed(
+        deados_softgl::Fixed::SampleMask(index, mask),
+    ))
+}
+pub(super) unsafe extern "system" fn glGetMultisamplefv(key: u32, index: u32, data: *mut f32) {
+    if data.is_null() {
+        return invalid();
+    }
+    current(|c, _| {
+        if let Some(position) = c.multisample_position(key, index) {
+            // SAFETY: SAMPLE_POSITION has two caller-provided floats.
+            unsafe { data.cast::<[f32; 2]>().write_unaligned(position) };
+        }
+    })
+}
+pub(super) unsafe extern "system" fn glTexImage2DMultisample(
+    target: u32,
+    samples: i32,
+    internal: u32,
+    w: i32,
+    h: i32,
+    fixed: u8,
+) {
+    current(|c, _| c.multisample_image(target, samples, internal, [w, h], fixed != 0))
+}
 pub(super) unsafe extern "system" fn glFramebufferRenderbuffer(
     target: u32,
     point: u32,
@@ -211,6 +262,16 @@ pub(super) unsafe extern "system" fn glFramebufferRenderbuffer(
 ) {
     current(|c, _| c.framebuffer_renderbuffer(target, point, kind, name))
 }
+pub(super) unsafe extern "system" fn glFramebufferTexture1D(
+    target: u32,
+    point: u32,
+    kind: u32,
+    name: u32,
+    level: i32,
+) {
+    current(|c, _| c.framebuffer_texture_1d(target, point, kind, name, level))
+}
+
 pub(super) unsafe extern "system" fn glFramebufferTexture2D(
     target: u32,
     point: u32,

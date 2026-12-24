@@ -1,18 +1,29 @@
-// Same x64 SDK executable on Windows and DeadOS. No CRT or shader compiler.
+// Same SDK executable per architecture on Windows and DeadOS. No CRT or shader compiler.
 #include <windows.h>
 #include <d3d11.h>
 #include <d3d10_1.h>
 #include "shaders.h"
 
-static_assert(sizeof(D3D11_INPUT_ELEMENT_DESC) == 32 && offsetof(D3D11_INPUT_ELEMENT_DESC, AlignedByteOffset) == 20);
+static_assert(sizeof(D3D11_INPUT_ELEMENT_DESC) == sizeof(void *) + 24);
+static_assert(offsetof(D3D11_INPUT_ELEMENT_DESC, AlignedByteOffset) == sizeof(void *) + 12);
 static_assert(sizeof(D3D11_VIEWPORT) == 24);
 
 static_assert(sizeof(D3D11_BUFFER_DESC) == 24 && sizeof(D3D11_TEXTURE2D_DESC) == 44);
-static_assert(sizeof(D3D11_BOX) == 24 && sizeof(D3D11_SUBRESOURCE_DATA) == 16);
-static_assert(sizeof(D3D11_MAPPED_SUBRESOURCE) == 16);
-static_assert(sizeof(DXGI_SWAP_CHAIN_DESC) == 72 && offsetof(DXGI_SWAP_CHAIN_DESC, OutputWindow) == 48);
+static_assert(sizeof(D3D11_BOX) == 24 && sizeof(D3D11_SUBRESOURCE_DATA) == sizeof(void *) + 8);
+static_assert(sizeof(D3D11_MAPPED_SUBRESOURCE) == sizeof(void *) + 8);
+static_assert(sizeof(DXGI_SWAP_CHAIN_DESC) == (sizeof(void *) == 8 ? 72 : 60));
+static_assert(offsetof(DXGI_SWAP_CHAIN_DESC, OutputWindow) == (sizeof(void *) == 8 ? 48 : 44));
+static_assert(offsetof(DXGI_SWAP_CHAIN_DESC, Flags) == (sizeof(void *) == 8 ? 64 : 56));
 
 static_assert(sizeof(D3D11_RENDER_TARGET_VIEW_DESC) == 20);
+#ifdef _M_IX86
+#pragma function(memset)
+extern "C" void *memset(void *dst, int value, size_t count) {
+    auto p = static_cast<volatile BYTE *>(dst);
+    while (count--) *p++ = BYTE(value);
+    return dst;
+}
+#endif
 static UINT errors;
 
 static void report(const char *name, bool ok) {
@@ -47,6 +58,25 @@ static bool present_frame(IDXGISwapChain *chain) {
     for (UINT i=0;i<8;i++) label[11+i]="0123456789abcdef"[(UINT(hr)>>(4*i))&15];
     report(label,false);
     return false;
+}
+
+static void indirect_buffers(ID3D11Device *d) {
+    const bool ten = d->GetFeatureLevel() == D3D_FEATURE_LEVEL_10_0;
+    D3D11_BUFFER_DESC b = {16, D3D11_USAGE_DEFAULT, 0, 0, D3D11_RESOURCE_MISC_DRAWINDIRECT_ARGS};
+    auto reject = [&](const char *validate, const char *create) {
+        check(validate, d->CreateBuffer(&b, nullptr, nullptr) == E_INVALIDARG);
+        auto out = reinterpret_cast<ID3D11Buffer *>(d);
+        HRESULT hr = d->CreateBuffer(&b, nullptr, &out);
+        check(create, hr == E_INVALIDARG && !out);
+        if (SUCCEEDED(hr) && out) out->Release();
+    };
+    reject(ten ? "indirect_validate_40" : "indirect_validate_41",
+           ten ? "indirect_create_40" : "indirect_create_41");
+    b.ByteWidth = 20;
+    b.BindFlags = D3D11_BIND_UNORDERED_ACCESS;
+    b.MiscFlags |= D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS;
+    reject(ten ? "indirect_raw_validate_40" : "indirect_raw_validate_41",
+           ten ? "indirect_raw_create_40" : "indirect_raw_create_41");
 }
 
 static void buffers(ID3D11Device *d, ID3D11DeviceContext *c) {
@@ -250,6 +280,8 @@ static bool unorm16_pixels(const Map &map,UINT width,UINT height,Expected expect
 #include "d3d11_d16.h"
 #include "d3d11_r16.h"
 #include "d3d11_blocks.h"
+#include "d3d11_volume.h"
+#include "d3d11_texture1d.h"
 #include "d3d11_cubemap.h"
 #include "d3d11_srgb.h"
 #include "d3d11_images.h"
@@ -1098,6 +1130,7 @@ extern "C" void start() {
     c->GetDevice(&parent);
     check("context_owner", parent == d);
     if (parent) parent->Release();
+    indirect_buffers(d);
     buffers(d, c);
     compute_test(d, c);
     vector_test(d, c);

@@ -1,14 +1,13 @@
-//! Directional lighting, default linear coordinate planes and per-vertex fog.
+//! Default linear coordinate planes and per-vertex fog.
 use super::{Context, INVALID_ENUM, INVALID_VALUE};
 pub(super) const FOG: u32 = 1 << 16;
 pub(super) const COLOR_MATERIAL: u32 = 1 << 17;
-pub(super) const GEN_S: u32 = 1 << 18;
+use super::texture::FIXED_UNITS;
 
 pub(super) struct Legacy {
-    pub global: [f32; 4],
-    pub track: u32,
-    pub texgen: [u32; 4],
-    light_params: [f32; 5],
+    pub generate: [u8; FIXED_UNITS],
+    pub texgen: [[u32; 4]; FIXED_UNITS],
+    index: f32,
     mode: u32,
     density: f32,
     start: f32,
@@ -18,10 +17,9 @@ pub(super) struct Legacy {
 impl Default for Legacy {
     fn default() -> Self {
         Self {
-            global: [0.2, 0.2, 0.2, 1.],
-            track: 0x1602,
-            texgen: [0x2400; 4],
-            light_params: [0., 180., 1., 0., 0.],
+            generate: [0; FIXED_UNITS],
+            texgen: [[0x2400; 4]; FIXED_UNITS],
+            index: 0.,
             mode: 0x800,
             density: 1.,
             start: 0.,
@@ -31,24 +29,10 @@ impl Default for Legacy {
     }
 }
 impl Context {
-    pub(super) fn light_param(&mut self, light: u32, name: u32, value: f32) {
-        if light != 0x4000 || !(0x1205..=0x1209).contains(&name) {
-            return self.error(INVALID_ENUM);
-        }
-        let valid = match name {
-            0x1205 => (0.0..=128.).contains(&value),
-            0x1206 => (0.0..=90.).contains(&value) || value == 180.,
-            _ => value >= 0.,
-        };
-        if !valid {
-            return self.error(INVALID_VALUE);
-        }
-        // Attenuation does not affect the supported directional light.
-        self.legacy.light_params[(name - 0x1205) as usize] = value;
-    }
     pub(super) fn fog_param(&mut self, name: u32, p: [f32; 4]) {
         let f = &mut self.legacy;
         match name {
+            0xb61 => f.index = p[0],
             0xb65
                 if matches!(p[0] as u32, 0x800 | 0x801 | 0x2601) && p[0] == p[0] as u32 as f32 =>
             {
@@ -62,18 +46,23 @@ impl Context {
             _ => self.error(INVALID_ENUM),
         }
     }
-    pub(super) fn track_material(&mut self) {
-        if self.flags & COLOR_MATERIAL != 0 {
-            if self.legacy.track != 0x1201 {
-                self.ambient = self.color
-            }
-            if self.legacy.track != 0x1200 {
-                self.diffuse = self.color
-            }
-        }
-    }
 }
 impl Legacy {
+    pub fn fog_values(&self, name: u32) -> &[f32] {
+        match name {
+            0xb61 => core::slice::from_ref(&self.index),
+            0xb62 => core::slice::from_ref(&self.density),
+            0xb63 => core::slice::from_ref(&self.start),
+            0xb64 => core::slice::from_ref(&self.end),
+            0xb66 => &self.color,
+            _ => unreachable!(),
+        }
+    }
+
+    pub fn fog_mode(&self) -> u32 {
+        self.mode
+    }
+
     pub(super) fn fog(&self, rgb: [f32; 3], distance: f32) -> [f32; 3] {
         let factor = if self.mode == 0x2601 {
             ((self.end - distance) / (self.end - self.start)).clamp(0., 1.)

@@ -4,6 +4,8 @@ use super::*;
 
 const RESOURCE10: Guid = guid(0x9b7e4c01_342c_4106_a19f_4f2704f689f0);
 const BUFFER10: Guid = guid(0x9b7e4c02_342c_4106_a19f_4f2704f689f0);
+const TEXTURE1D10: Guid = guid(0x9b7e4c03_342c_4106_a19f_4f2704f689f0);
+const VOLUME10: Guid = guid(0x9b7e4c05_342c_4106_a19f_4f2704f689f0);
 const TEXTURE10: Guid = guid(0x9b7e4c04_342c_4106_a19f_4f2704f689f0);
 
 pub(super) fn supports(desc: Desc, id: Guid) -> bool {
@@ -11,7 +13,9 @@ pub(super) fn supports(desc: Desc, id: Guid) -> bool {
         || id
             == match desc {
                 Desc::Buffer(_) => BUFFER10,
+                Desc::Line(_) => TEXTURE1D10,
                 Desc::Texture(_) => TEXTURE10,
+                Desc::Volume(_) => VOLUME10,
             }
 }
 
@@ -33,7 +37,8 @@ pub(in crate::dxgi::d3d11) struct Mapped10 {
 
 const _: () = {
     assert!(size_of::<Buffer10>() == 20 && core::mem::offset_of!(Buffer10, misc) == 16);
-    assert!(size_of::<Mapped10>() == 16 && core::mem::offset_of!(Mapped10, pitch) == 8);
+    let p = size_of::<usize>();
+    assert!(size_of::<Mapped10>() == 2 * p && core::mem::offset_of!(Mapped10, pitch) == p);
 };
 
 pub(in crate::dxgi::d3d11) unsafe extern "system" fn buffer10(
@@ -110,7 +115,7 @@ pub(in crate::dxgi::d3d11) unsafe extern "system" fn map_texture10(
     index: u32,
     kind: u32,
     flags: u32,
-    out: *mut Mapped10,
+    out: *mut c_void,
 ) -> i32 {
     if out.is_null() {
         return ARG;
@@ -127,7 +132,17 @@ pub(in crate::dxgi::d3d11) unsafe extern "system" fn map_texture10(
         );
         if hr == 0 {
             let data = data.assume_init();
-            out.write(Mapped10 {
+            // The Texture1D slot writes one pointer. Only 2D and 3D
+            // mappings return a row pitch, and only 3D has a depth pitch.
+            if matches!((*r).desc, Desc::Line(_)) {
+                out.cast::<*mut u8>().write(data.bytes);
+                return hr;
+            }
+            if matches!((*r).desc, Desc::Volume(_)) {
+                out.cast::<Data>().write(data);
+                return hr;
+            }
+            out.cast::<Mapped10>().write(Mapped10 {
                 data: data.bytes,
                 pitch: data.pitch,
             });

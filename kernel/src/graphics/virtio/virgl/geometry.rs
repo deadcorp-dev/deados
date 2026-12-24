@@ -402,8 +402,9 @@ impl GeometryStats {
     fn record(&mut self, s: Streams<'_>, texture: Option<Texture>, lighting: Option<Lighting<'_>>) {
         if let Some(light) = lighting {
             self.lit_batches += 1;
-            self.lit_groups +=
-                (light.groups.len() / deados_abi::graphics::TRIANGLE_GROUP_WORDS) as u64;
+            if let Some(width) = super::lighting::stride(light.groups) {
+                self.lit_groups += (light.groups.len() / width) as u64;
+            }
             self.lit_reuses += u64::from(!s.cold_vertex && !s.cold_index);
         }
         self.batches += 1;

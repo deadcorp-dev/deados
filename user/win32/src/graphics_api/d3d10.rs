@@ -114,25 +114,21 @@ unsafe fn create(
         return 0x80070057u32 as i32;
     }
     if adapter == 0 && driver == 5 && software == 0 && matches!(level, 0xa000 | 0xa100) {
-        #[cfg(target_arch = "x86_64")]
-        {
-            use crate::dxgi::d3d11::{Api, create_device};
-            let api = if newer { Api::TenOne } else { Api::Ten };
-            return unsafe {
-                create_device(
-                    api,
-                    adapter,
-                    flags,
-                    level,
-                    desc,
-                    swap,
-                    device,
-                    ptr::null_mut(),
-                    ptr::null_mut(),
-                )
-            };
-        }
+        use crate::dxgi::d3d11::{Api, create_device};
+        let api = if newer { Api::TenOne } else { Api::Ten };
+        return unsafe {
+            create_device(
+                api,
+                adapter,
+                flags,
+                level,
+                desc,
+                swap,
+                device,
+                ptr::null_mut(),
+                ptr::null_mut(),
+            )
+        };
     }
-    let _ = flags;
     0x887a0004u32 as i32
 }

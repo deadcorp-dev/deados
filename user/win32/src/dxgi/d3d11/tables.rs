@@ -1,6 +1,7 @@
-//! Slot order from the SDK d3d11.h and dxgi.h. The x64 ABI passes the
-//! unused integer and pointer arguments in the same position. Keep floating
-//! point parameters and return values in their own register class.
+//! Slot order from the SDK d3d11.h and dxgi.h. Preserve the argument
+//! count for i386 stack cleanup. Unused integer and pointer arguments
+//! occupy one slot each. Floating-point parameters and returns keep
+//! their own register class.
 use super::*;
 mod ten;
 pub(super) use ten::{TEN_BUFFER_TABLE, TEN_TABLE, TEN_TEXTURE_TABLE};
@@ -113,9 +114,9 @@ pub(super) static DEVICE_TABLE: [Method; 43] = [
     Method(add::<Device> as _),         // AddRef
     Method(release::<Device> as _),     // Release
     Method(buffer as _),                // CreateBuffer
-    Method(reject4 as _),               // CreateTexture1D
+    Method(texture1d as _),             // CreateTexture1D
     Method(texture as _),               // CreateTexture2D
-    Method(reject4 as _),               // CreateTexture3D
+    Method(volume as _),                // CreateTexture3D
     Method(create_view::<8> as _),      // CreateShaderResourceView
     Method(create_view::<128> as _),    // CreateUnorderedAccessView
     Method(create_view::<32> as _),     // CreateRenderTargetView

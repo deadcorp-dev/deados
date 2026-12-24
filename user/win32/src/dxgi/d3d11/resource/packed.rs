@@ -1,8 +1,9 @@
 //! A8 and R8 store four little-endian samples per word. D16, R16 and R8G8 store two.
-//! Scanlines can share a word. Only subresources have padding.
+//! Scanlines can share a word. Subresources and volume planes start on whole words.
 //! RGB10A2 uses the same component layout as vertex attributes.
 use super::program::vertex::rgb10_channels;
 use super::unorm::MAX16;
+pub(super) use crate::dxgi::unorm;
 
 #[inline]
 pub(crate) fn read8(words: &[u32], index: usize) -> u32 {
@@ -43,11 +44,76 @@ pub(crate) fn clear16(words: &mut [u32], count: usize, value: u16) {
     }
 }
 
-pub(super) fn unorm(value: f32, max: u32) -> u32 {
-    let scaled = value.clamp(0., 1.) * max as f32;
-    let low = scaled as u32;
-    let fraction = scaled - low as f32;
-    low + u32::from(fraction > 0.5 || fraction == 0.5 && low & 1 != 0)
+// The frame sampler consumes expanded RGBA8 and the target transport
+// returns BGRA8. Keep row and mip padding out of both conversions.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Color8 {
+    Red,
+    Rg,
+    Alpha,
+    Rgba,
+    Bgra,
+}
+
+impl Color8 {
+    pub(crate) fn bytes(self) -> usize {
+        match self {
+            Self::Red | Self::Alpha => 1,
+            Self::Rg => 2,
+            Self::Rgba | Self::Bgra => 4,
+        }
+    }
+
+    pub(crate) fn mask(self) -> u8 {
+        match self {
+            Self::Red => 1,
+            Self::Rg => 3,
+            Self::Alpha => 8,
+            Self::Rgba | Self::Bgra => 15,
+        }
+    }
+
+    pub(crate) fn channels(self, [r, g, b, a]: [u8; 4]) -> [u8; 4] {
+        match self {
+            Self::Red => [r, 0, 0, 255],
+            Self::Rg => [r, g, 0, 255],
+            Self::Alpha => [0, 0, 0, a],
+            Self::Rgba | Self::Bgra => [r, g, b, a],
+        }
+    }
+
+    pub(crate) fn texels(self, words: &[u32], count: usize) -> impl Iterator<Item = [u8; 4]> {
+        (0..count).map(move |i| match self {
+            Self::Red => [read8(words, i) as u8, 0, 0, 255],
+            Self::Alpha => [0, 0, 0, read8(words, i) as u8],
+            Self::Rg => {
+                let [r, g] = (read16(words, i) as u16).to_le_bytes();
+                [r, g, 0, 255]
+            }
+            Self::Rgba => words[i].to_le_bytes(),
+            Self::Bgra => {
+                let [b, g, r, a] = words[i].to_le_bytes();
+                [r, g, b, a]
+            }
+        })
+    }
+
+    pub(crate) fn store_bgra(self, words: &mut [u32], color: &[u32]) {
+        if self == Self::Bgra {
+            words.copy_from_slice(color);
+            return;
+        }
+        for (i, &pixel) in color.iter().enumerate() {
+            let [b, g, r, a] = pixel.to_le_bytes();
+            match self {
+                Self::Red => write8(words, i, r),
+                Self::Alpha => write8(words, i, a),
+                Self::Rg => write16(words, i, u16::from_le_bytes([r, g])),
+                Self::Rgba => words[i] = u32::from_le_bytes([r, g, b, a]),
+                Self::Bgra => unreachable!(),
+            }
+        }
+    }
 }
 
 fn join([r, g, b, a]: [u32; 4]) -> u32 {
@@ -73,6 +139,43 @@ mod tests {
     use super::super::program::vertex::rgb10_unorm;
     use super::super::subresource::reduce;
     use super::*;
+
+    #[test]
+    fn frame_channels_round_trip_across_packed_rows_and_partial_words() {
+        for (format, bytes, mask) in [
+            (Color8::Red, 1, 1),
+            (Color8::Rg, 2, 3),
+            (Color8::Alpha, 1, 8),
+            (Color8::Rgba, 4, 15),
+            (Color8::Bgra, 4, 15),
+        ] {
+            assert_eq!(format.bytes(), bytes);
+            assert_eq!(format.mask(), mask);
+            for count in 1..=15 {
+                let mut packed = [0xcccc_cccc; 16];
+                let bgra: [u32; 15] = core::array::from_fn(|i| {
+                    let x = i as u8;
+                    u32::from_le_bytes([100 + x, 83 - x, 7 * x, 250 - x])
+                });
+                let n = (count * bytes).div_ceil(4);
+                format.store_bgra(&mut packed[..n], &bgra[..count]);
+                for (i, actual) in format.texels(&packed[..n], count).enumerate() {
+                    let [b, g, r, a] = bgra[i].to_le_bytes();
+                    let expected = [
+                        if mask & 1 == 0 { 0 } else { r },
+                        if mask & 2 == 0 { 0 } else { g },
+                        if mask & 4 == 0 { 0 } else { b },
+                        if mask & 8 == 0 { 255 } else { a },
+                    ];
+                    assert_eq!(actual, expected);
+                    assert_eq!(format.channels([r, g, b, a]), expected);
+                }
+                for i in count * bytes..packed.len() * 4 {
+                    assert_eq!(read8(&packed, i), 0xcc);
+                }
+            }
+        }
+    }
 
     #[test]
     fn r8_scanlines_share_words_without_touching_neighbors_or_padding() {

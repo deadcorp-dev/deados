@@ -113,9 +113,26 @@ fn with<T>(f: impl FnOnce(&mut Device) -> T) -> T {
 }
 
 pub static API: FrameApi = FrameApi {
-    create_surface: |w, h| with(|d| d.create_surface(w, h)),
+    color_border: || false,
+    color_product: || true,
+    texture_pair: || true,
+    tinted_pair: || true,
+    sampler_pair: || true,
+    mip_pair: || true,
+    filtered_pair: || true,
+    address_modes: || f::MIRROR_ONCE | f::PAIR_ADDRESS,
+    create_surface: |w, h, kind| match kind {
+        f::DepthFormat::Float32 => with(|d| d.create_surface(w, h)),
+        f::DepthFormat::Unorm16 | f::DepthFormat::Unorm24Stencil8 => None,
+    },
     release_surface: |s| with(|d| d.release_surface(s)),
-    create_texture: |w, h, n| with(|d| d.create_texture(w, h, n)),
+    snapshot: |_, _| Ok(None),
+    create_texture: |w, h, n, format| {
+        if format != f::TextureFormat::Rgba8 {
+            return None;
+        }
+        with(|d| d.create_texture(w, h, n))
+    },
     upload_texture: |t, level, pixels| with(|d| d.upload_texture(t, level, pixels)),
     release_texture: |t| with(|d| d.release_texture(t)),
     submit: |s, words| with(|d| d.submit(s, words)),
@@ -135,7 +152,8 @@ fn state(flags: u32, texture: u32, sampler: u32) -> Vec<u32> {
 /// STATE with word 13, the RGB8 fog color (red in the low byte).
 fn fogged(flags: u32, texture: u32, sampler: u32, fog: u32) -> Vec<u32> {
     let mut w = vec![header(f::STATE, f::STATE_WORDS), flags, 0, 0, 0, 0, 0, 0];
-    w.extend_from_slice(&[texture, sampler, 0, 0, 0, 0, fog]);
+    w.extend_from_slice(&[texture, sampler, 0, 0, 0, 0, fog, 0, 0, 0]);
+    w.extend_from_slice(&[0; 4]);
     assert_eq!(w.len(), 1 + f::STATE_WORDS);
     w
 }
@@ -467,7 +485,105 @@ fn d3d9() -> bool {
         }
         with(|d| d.release_texture(t));
     }
+    ok & paired_samplers()
+}
+
+/// Bind one mip chain twice. The first coordinates span the surface,
+/// the second stay at (-1.875, 1). Mirrored repeat samples the left
+/// texel there, while mirror-once reaches the right edge.
+fn paired_state(t: u32, first: u32, second: u32, once: bool) -> Vec<u32> {
+    use deados_softgl::frames::FrameSampler;
+
+    let sampler = |word| FrameSampler::new(word, || [0.; 4], API.color_border).unwrap();
+    let other = sampler(second)
+        .limit_coords([once, false], API.address_modes)
+        .unwrap();
+    let mut state = [0; f::MAX_STATE_WORDS];
+    state[0] = 15 << f::COLOR_MASK_SHIFT | f::COMBINE_TEXTURE_ADD << f::COMBINE_SHIFT;
+    state[7] = t;
+    state[f::SECOND_TEXTURE] = t;
+    sampler(first).pair(other, &API).unwrap().write(&mut state);
+    let len = f::state_words(state[0], state[f::PAIR_LIMITS]);
+    let mut words = vec![header(f::STATE, len)];
+    words.extend_from_slice(&state[..len]);
+    words
+}
+
+const BASE: u32 = f::WRAP_EDGE | f::WRAP_EDGE << 2;
+const MIRROR: u32 = f::WRAP_MIRROR | f::WRAP_EDGE << 2;
+const COARSE: u32 = BASE | f::MIP_NEAREST << f::MIP_SHIFT | 16 << f::LOD_MIN_SHIFT;
+const HALF: u32 =
+    MIRROR | f::MIP_LINEAR << f::MIP_SHIFT | 8 << f::LOD_MIN_SHIFT | 9 << f::LOD_MAX_SHIFT;
+
+fn paired_samplers() -> bool {
+    let Some(s) = with(|d| d.create_surface(16, 8)) else {
+        return false;
+    };
+    let Some(t) = with(|d| d.create_texture(2, 1, 2)) else {
+        with(|d| d.release_surface(s));
+        return false;
+    };
+    let mut ok = with(|d| {
+        d.upload_texture(t, 0, &[[32, 0, 0, 255], [0, 64, 0, 255]])
+            && d.upload_texture(t, 1, &[[0, 0, 96, 255]])
+    });
+    if ok {
+        let red = [96, 0, 32, 255];
+        let green = [96, 64, 0, 255];
+        let mut plane = [0; 16 * 8 * 4];
+        for (label, first, second, once, left, right) in [
+            ("mirror once", COARSE, MIRROR, true, green, green),
+            ("mirror repeat", COARSE, MIRROR, false, red, red),
+            ("swap levels", BASE, COARSE, false, red, green),
+            (
+                "half LOD",
+                BASE,
+                HALF,
+                true,
+                [48, 32, 32, 255],
+                [48, 96, 0, 255],
+            ),
+        ] {
+            let state = paired_state(t, first, second, once);
+            let pass = cover(s, state, 0xffff_ffff, -1.875)
+                && with(|d| d.read(s, f::COLOR, &mut plane))
+                && plane
+                    .chunks_exact(4)
+                    .enumerate()
+                    .all(|(i, pixel)| pixel == if i % 16 < 8 { left } else { right });
+            println!(
+                "sampler pair {label}: {}",
+                if pass { "ok" } else { "FAILED" }
+            );
+            ok &= pass;
+        }
+    }
+    with(|d| {
+        d.release_texture(t);
+        d.release_surface(s);
+    });
     ok
+}
+
+#[test]
+fn paired_lab_stream_retains_both_samplers() {
+    use graphics::frame::{Command, Decoder};
+    for (first, second, once) in [
+        (COARSE, MIRROR, true),
+        (COARSE, MIRROR, false),
+        (BASE, COARSE, false),
+        (BASE, HALF, true),
+    ] {
+        let words = paired_state(1, first, second, once);
+        let mut commands = Decoder::new(&words, 16, 8);
+        let Some(Ok(Command::State(s))) = commands.next() else {
+            panic!("invalid pair")
+        };
+        assert!(commands.next().is_none());
+        assert!(graphics::intel_frame::gfx6::supports_sampling(&s));
+        assert_eq!((s.sampler, s.second_sampler), (first, second));
+        assert_eq!(s.flags & f::SECOND_LIMIT_S != 0, once);
+    }
 }
 
 /// Present engine-rendered frames into a stand-in scanout and compare
@@ -475,7 +591,9 @@ fn d3d9() -> bool {
 fn present(count: u32) -> bool {
     const FILL: u8 = 0x5a;
     let mut guard = DEVICE.lock().unwrap();
-    let device = guard.0.get_or_insert_with(|| Device::Direct(direct::Device::open()));
+    let device = guard
+        .0
+        .get_or_insert_with(|| Device::Direct(direct::Device::open()));
     let Device::Direct(d) = device else {
         panic!("present needs --direct");
     };
@@ -516,9 +634,17 @@ fn present(count: u32) -> bool {
             let at = (y as usize + r) * pitch + x as usize * 4;
             let got = &scanout.bytes()[at..at + row];
             let want = &plane[r * row..(r + 1) * row];
-            client += got.chunks(4).zip(want.chunks(4)).filter(|(a, b)| a != b).count();
+            client += got
+                .chunks(4)
+                .zip(want.chunks(4))
+                .filter(|(a, b)| a != b)
+                .count();
         }
-        let shadow = copy.chunks(4).zip(plane.chunks(4)).filter(|(a, b)| a != b).count();
+        let shadow = copy
+            .chunks(4)
+            .zip(plane.chunks(4))
+            .filter(|(a, b)| a != b)
+            .count();
         // Everything else keeps the fill, then the client is refilled.
         let mut outside = 0;
         for (i, &byte) in scanout.bytes()[..pitch * 768].iter().enumerate() {

@@ -10,6 +10,7 @@ import sys
 import tempfile
 
 import runtime
+import verify_compositor
 import verify_d3d11
 import verify_devlink
 import verify_gl
@@ -50,11 +51,11 @@ def expected(exe, directory, prefix):
 
 def replay_shaders(work):
     """Run the same SDK compute bytecode through the provider and Gen6 packet model."""
-    externs = []
-    for name, folder in (("deados_softgl", "user/softgl"), ("deados_abi", "crates/abi")):
+    # compile_probe built both libraries alongside the shaders. SoftGL's
+    # retained frame transport must use the same ABI crate as the packet model.
+    externs = ["-L", f"dependency={work}"]
+    for name in ("deados_abi", "deados_softgl"):
         lib = work / f"lib{name}.rlib"
-        subprocess.run(["rustc", "--crate-name", name, "--edition", "2024", "-O", "--crate-type=rlib",
-                        folder + "/src/lib.rs", "-o", lib], cwd=ROOT, check=True)
         externs.extend(["--extern", f"{name}={lib}"])
     env = dict(os.environ, DEADOS_CS=str(work / "compute.dxbc"),
                DEADOS_VS=str(work / "vertex.dxbc"), DEADOS_PS=str(work / "pixel.dxbc"),
@@ -75,7 +76,7 @@ def replay_shaders(work):
     subprocess.run(["rustc", "--test", "--edition", "2024", "-O", "--cfg", "mesh",
                     "--cfg", "window", "--cfg", 'feature="exports"', *externs,
                     "scripts/verify_triangle.rs", "-o", standard], cwd=ROOT, check=True)
-    subprocess.run([standard, "d3dkmt::standard_provider"], cwd=ROOT, check=True)
+    subprocess.run([standard, "d3dkmt::standard_"], cwd=ROOT, check=True)
     checks = work / "gen6-tests.exe"
     subprocess.run(["rustc", "--test", "--edition", "2024", "-O", "--cfg", "mesh",
                     "--cfg", "window", "--cfg", "word_shaders", "--cfg", 'feature="gen6-coverage"',
@@ -95,12 +96,14 @@ def main():
     profiles.add_argument("--textures", action="store_true", help="Check nearest and linear window sampling")
     profiles.add_argument("--apis", action="store_true", help="Check the DevLink renderers on a private reference runtime")
     parser.add_argument("--distro", default="Debian")
+    parser.add_argument("--qemu", type=Path, help="Run the guest with a local QEMU executable outside WSL")
     args = parser.parse_args()
     if not args.reuse_build:
         subprocess.run([sys.executable, "-B", "scripts/build.py"], cwd=ROOT, check=True)
     out = verify_d3d11.OUT
     out.mkdir(parents=True, exist_ok=True)
     distro = ["wsl", "-d", args.distro, "--"]
+    verifier = verify_compositor.verifier(distro, args.qemu, args.virgl)
     wsl = [*distro, "python3", "-B"]
 
     def relative(path):
@@ -124,7 +127,7 @@ def main():
                 subprocess.run([*wsl, "scripts/image.py", ".", "--dev-lab", "--brief-vm",
                                 "--fixture-tree", relative(tree),
                                 "--output", relative(iso)], cwd=ROOT, check=True)
-                subprocess.run([*wsl, "scripts/verify_compositor.py", relative(iso),
+                subprocess.run([*verifier, relative(iso),
                                 "--paired-compare"], cwd=ROOT, check=True)
                 name = "DeadOS-Gen6-Standard-" + hashlib.sha256(iso.read_bytes()).hexdigest()[:12] + ".iso"
                 target = out / name
@@ -136,12 +139,7 @@ def main():
                 subprocess.run([*wsl, "scripts/image.py", ".", "--brief-vm",
                                 "--fixture-tree", relative(tree), "--output", relative(iso)],
                                cwd=ROOT, check=True)
-                if args.virgl:
-                    subprocess.run([*distro, "sh", "scripts/virgl.sh", "--compare", relative(iso), "--standard-compare"],
-                                   cwd=ROOT, check=True)
-                else:
-                    subprocess.run([*wsl, "scripts/verify_compositor.py", relative(iso),
-                                    "--standard-compare"], cwd=ROOT, check=True)
+                subprocess.run([*verifier, relative(iso), "--standard-compare"], cwd=ROOT, check=True)
                 return
             feature = "reference-coverage"
             dll, _ = runtime.compile_runtime("x64", out / feature / "runtime", features=(feature,))
@@ -149,7 +147,7 @@ def main():
             subprocess.run([*wsl, "scripts/image.py", ".", "--dev-lab", "--brief-vm",
                             "--fixture-tree", relative(tree), "--d3d11-lab-runtime", relative(dll),
                             "--output", relative(iso)], cwd=ROOT, check=True)
-            subprocess.run([*wsl, "scripts/verify_compositor.py", relative(iso),
+            subprocess.run([*verifier, relative(iso),
                             "--compute-compare" if args.compute else
                             "--texture-compare" if args.textures else "--api-compare"],
                            cwd=ROOT, check=True)
@@ -171,7 +169,7 @@ def main():
                         "--fixture-tree", relative(tree), "--d3d11-lab-runtime", relative(dll),
                         "--output", relative(iso)], cwd=ROOT, check=True)
         capture = out / (work.name + "-suite.png")
-        subprocess.run([*wsl, "scripts/verify_compositor.py", relative(iso), "--gpu-suite",
+        subprocess.run([*verifier, relative(iso), "--gpu-suite",
                         "--suite-capture", relative(capture)], cwd=ROOT, check=True)
         print("Suite dialog", capture)
         name = "DeadOS-Gen6-Graphics-" + hashlib.sha256(iso.read_bytes()).hexdigest()[:12] + ".iso"

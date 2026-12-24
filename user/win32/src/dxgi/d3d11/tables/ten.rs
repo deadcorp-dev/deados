@@ -188,9 +188,9 @@ pub(in crate::dxgi::d3d11) static TEN_TABLE: [Method; 101] = [
     Method(reset as _),                 // ClearState
     Method(flush10 as _),               // Flush
     Method(buffer10 as _),              // CreateBuffer
-    Method(reject4 as _),               // CreateTexture1D
+    Method(texture1d as _),             // CreateTexture1D
     Method(texture as _),               // CreateTexture2D
-    Method(reject4 as _),               // CreateTexture3D
+    Method(volume as _),                // CreateTexture3D
     Method(create_view::<8> as _),      // CreateShaderResourceView
     Method(create_view::<32> as _),     // CreateRenderTargetView
     Method(create_view::<64> as _),     // CreateDepthStencilView

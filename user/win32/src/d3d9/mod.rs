@@ -1,11 +1,17 @@
-//! Windowed Direct3D 9. One HAL adapter supports indexed fixed-function
-//! draws, depth and stencil, one texture stage, limited Shader Model 2 shading and
-//! GDI presentation. Interfaces follow d3d9.h. Spotlights,
-//! state blocks and full-screen swap chains report failure.
+//! Windowed Direct3D 7 and 8 (x86), 9 and 9Ex. One HAL adapter supports indexed
+//! fixed-function draws, depth and stencil, two texture stages and direct
+//! or GDI presentation. The 9 interfaces accept subsets of Shader Models 2 and 3.
+//! State blocks and full-screen swap chains report failure.
 mod child;
 mod declaration;
 mod depth;
 mod device;
+pub(crate) use device::blit;
+#[cfg(target_arch = "x86")]
+pub(crate) use device::v7 as legacy;
+#[cfg(target_arch = "x86")]
+mod eight;
+mod ex;
 mod frequency;
 mod lighting;
 mod queries;
@@ -23,11 +29,14 @@ use deados_bindings::d3d9::*;
 pub(crate) use device::Device;
 
 const STREAMS: usize = 16;
+// D3DVTXPCAPS_DIRECTIONALLIGHTS | D3DVTXPCAPS_POSITIONALLIGHTS
+pub(crate) const LIGHT_CAPS: u32 = 0x8 | 0x10;
 type Guid = [u8; 16];
 pub(super) const OK: i32 = 0;
 pub(super) const NO_INTERFACE: i32 = 0x80004002u32 as i32;
 pub(super) const POINTER: i32 = 0x80004003u32 as i32;
 pub(super) const MEMORY: i32 = 0x8007000eu32 as i32;
+pub(super) const DEVICE_LOST: i32 = 0x88760868u32 as i32;
 pub(super) const INVALID: i32 = 0x8876086cu32 as i32;
 pub(super) const NOT_AVAILABLE: i32 = 0x8876086au32 as i32;
 pub(super) const NOT_FOUND: i32 = 0x88760866u32 as i32;
@@ -40,6 +49,9 @@ pub(super) const TEXTURE_FILTER: i32 = 0x88760822u32 as i32;
 
 pub(super) const UNKNOWN: Guid = crate::guid(0x00000000_0000_0000_c000_000000000046);
 const DIRECT3D: Guid = crate::guid(0x81bdcbca_64d4_426d_ae8d_ad0147f4275c);
+const DIRECT3D_EX: Guid = crate::guid(0x02177241_69fc_400c_8ff1_93a44df6861d);
+const DEVICE_EX: Guid = crate::guid(0xb18b10ce_2649_405a_870f_95f777d4313a);
+const SWAP_CHAIN_EX: Guid = crate::guid(0x91886caf_1c3d_4d2e_a0ab_3e4c7d8d3303);
 pub(super) const DEVICE: Guid = crate::guid(0xd0223b96_bf7a_43fd_92bd_a43b0d82b9eb);
 pub(super) const RESOURCE: Guid = crate::guid(0x05eec05d_8f7d_4362_b999_d1baf357c704);
 pub(super) const BASE_TEXTURE: Guid = crate::guid(0x580ca87e_1d3c_4d54_991d_b7d3e3c298ce);
@@ -106,9 +118,17 @@ pub(super) fn color_format(format: u32) -> bool {
 }
 
 #[repr(transparent)]
+#[derive(Clone, Copy)]
 pub(super) struct Method(pub(super) *const ());
 // SAFETY: immutable vtables contain only static system-ABI functions.
 unsafe impl Sync for Method {}
+
+/// Each Ex vtable starts with the complete original interface.
+#[repr(C)]
+struct Extended<const BASE: usize, const EXTRA: usize> {
+    base: [Method; BASE],
+    extra: [Method; EXTRA],
+}
 
 // Arity-specific stubs keep x86 stdcall stack cleanup exact. Every
 // parameter of the stubbed methods occupies one native slot.
@@ -165,16 +185,30 @@ pub(super) unsafe extern "system" fn no10(
     INVALID
 }
 
+unsafe extern "system" fn no9(
+    _: usize,
+    _: usize,
+    _: usize,
+    _: usize,
+    _: usize,
+    _: usize,
+    _: usize,
+    _: usize,
+    _: usize,
+) -> i32 {
+    INVALID
+}
+
 /// Serializes one device and its resources. D3D9 permits concurrent use
 /// only with D3DCREATE_MULTITHREADED, but the lock is cheap and also keeps
 /// misbehaving callers from corrupting provider state. Holders never call
 /// application code. The guard keeps a raw pointer so that it never
 /// overlaps a mutable borrow of the device that contains the flag.
-pub(super) struct Guard(*const AtomicBool);
+pub(crate) struct Guard(*const AtomicBool);
 impl Guard {
     /// # Safety
     /// `flag` must stay valid until the guard drops.
-    pub(super) unsafe fn new(flag: *const AtomicBool) -> Self {
+    pub(crate) unsafe fn new(flag: *const AtomicBool) -> Self {
         let mut spins = 0u32;
         while unsafe { &*flag }
             .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
@@ -247,8 +281,8 @@ pub(super) fn caps() -> Caps {
         // PERSPECTIVE | ALPHA | MIPMAP; no power-of-two or square restriction.
         texture_caps: 0x4005,
         texture_filter_caps: 0x0303_0300,
-        texture_address_caps: 0x1f,
-        line_caps: 0xf, // TEXTURE | ZTEST | BLEND | ALPHACMP
+        texture_address_caps: 0x3f, // Independent U/V, including MIRRORONCE
+        line_caps: 0xf,             // TEXTURE | ZTEST | BLEND | ALPHACMP
         max_texture_width: resource::MAX_EXTENT,
         max_texture_height: resource::MAX_EXTENT,
         max_texture_repeat: 8192,
@@ -263,10 +297,10 @@ pub(super) fn caps() -> Caps {
         // DISABLE through BLENDFACTORALPHA except ADDSIGNED2X, plus
         // BLENDCURRENTALPHA.
         texture_op_caps: 0x0000_beff,
-        max_texture_blend_stages: 1,
-        max_simultaneous_textures: 1,
+        max_texture_blend_stages: 2,
+        max_simultaneous_textures: 2,
         max_active_lights: lighting::COUNT as u32,
-        vertex_processing_caps: 0x8, // D3DVTXPCAPS_DIRECTIONALLIGHTS
+        vertex_processing_caps: LIGHT_CAPS,
         max_point_size: 1.0,
         max_primitive_count: 0x00ff_ffff,
         max_vertex_index: 0x00ff_ffff,
@@ -275,10 +309,47 @@ pub(super) fn caps() -> Caps {
         master_adapter_ordinal: 0,
         adapter_ordinal_in_group: 0,
         number_of_adapters_in_group: 1,
-        dev_caps2: 1, // STREAMOFFSET
+        dev_caps2: 0x11, // STREAMOFFSET | CAN_STRETCHRECT_FROM_TEXTURES
         num_simultaneous_rts: 1,
         stretch_rect_filter_caps: 0x0300_0300,
         ..Caps::default()
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Api {
+    #[cfg(target_arch = "x86")]
+    Eight,
+    Nine,
+    Ex,
+}
+
+impl Api {
+    fn is_eight(self) -> bool {
+        match self {
+            #[cfg(target_arch = "x86")]
+            Self::Eight => true,
+            _ => false,
+        }
+    }
+
+    fn accepts(self, iid: Guid, factory: bool) -> bool {
+        iid == UNKNOWN
+            || match self {
+                #[cfg(target_arch = "x86")]
+                Self::Eight => {
+                    iid == if factory {
+                        eight::DIRECT3D
+                    } else {
+                        eight::DEVICE
+                    }
+                }
+                Self::Nine | Self::Ex => {
+                    let base = if factory { DIRECT3D } else { DEVICE };
+                    let extended = if factory { DIRECT3D_EX } else { DEVICE_EX };
+                    iid == base || (self == Self::Ex && iid == extended)
+                }
+            }
     }
 }
 
@@ -286,6 +357,7 @@ pub(super) fn caps() -> Caps {
 pub(super) struct Direct3D {
     table: *const Method,
     refs: AtomicU32,
+    api: Api,
 }
 
 unsafe extern "system" fn d3d_add(this: *mut Direct3D) -> u32 {
@@ -304,7 +376,11 @@ unsafe extern "system" fn d3d_query(this: *mut Direct3D, id: *const Guid, out: *
     }
     unsafe {
         out.write(0);
-        if id.is_null() || !matches!(id.read_unaligned(), UNKNOWN | DIRECT3D) {
+        if id.is_null() {
+            return NO_INTERFACE;
+        }
+        let iid = id.read_unaligned();
+        if !(*this).api.accepts(iid, true) {
             return NO_INTERFACE;
         }
         d3d_add(this);
@@ -549,6 +625,16 @@ static DIRECT3D_METHODS: [Method; 17] = [
     Method(adapter_monitor as _),
     Method(create_device as _),
 ];
+static DIRECT3D_EX_METHODS: Extended<17, 5> = Extended {
+    base: DIRECT3D_METHODS,
+    extra: [
+        Method(ex::mode_count as _),
+        Method(ex::enum_modes as _),
+        Method(ex::adapter_mode as _),
+        Method(ex::create_device as _),
+        Method(ex::adapter_luid as _),
+    ],
+};
 unsafe extern "system" fn check_depth(
     _: *mut Direct3D,
     adapter: u32,
@@ -574,18 +660,33 @@ pub(super) unsafe fn add_d3d(this: *mut Direct3D) {
 /// SDK versions 31 (9.0b) and 32 (9.0c), optionally with the debug bit.
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn Direct3DCreate9(version: u32) -> *mut Direct3D {
+    factory(version, false).unwrap_or(ptr::null_mut())
+}
+
+fn factory(version: u32, ex: bool) -> Result<*mut Direct3D, i32> {
     if !matches!(version & 0x7fff_ffff, 31 | 32) {
-        return ptr::null_mut();
+        return Err(NOT_AVAILABLE);
     }
+    new_factory(if ex { Api::Ex } else { Api::Nine })
+}
+
+fn new_factory(api: Api) -> Result<*mut Direct3D, i32> {
     unsafe {
         let this = alloc(Layout::new::<Direct3D>()).cast::<Direct3D>();
-        if !this.is_null() {
-            this.write(Direct3D {
-                table: DIRECT3D_METHODS.as_ptr(),
-                refs: AtomicU32::new(1),
-            });
+        if this.is_null() {
+            return Err(MEMORY);
         }
-        this
+        this.write(Direct3D {
+            table: match api {
+                #[cfg(target_arch = "x86")]
+                Api::Eight => eight::METHODS.as_ptr(),
+                Api::Ex => DIRECT3D_EX_METHODS.base.as_ptr(),
+                Api::Nine => DIRECT3D_METHODS.as_ptr(),
+            },
+            refs: AtomicU32::new(1),
+            api,
+        });
+        Ok(this)
     }
 }
 
@@ -614,10 +715,13 @@ pub unsafe extern "system" fn DXVA2CreateVideoService(
 }
 
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
-pub unsafe extern "system" fn Direct3DCreate9Ex(_version: u32, out: *mut usize) -> i32 {
+pub unsafe extern "system" fn Direct3DCreate9Ex(version: u32, out: *mut *mut Direct3D) -> i32 {
     if out.is_null() {
-        return 0x8876086cu32 as i32;
+        return INVALID;
     }
-    unsafe { out.write(0) }
-    NOT_AVAILABLE
+    unsafe { out.write(ptr::null_mut()) };
+    match factory(version, true) {
+        Ok(api) => unsafe { write(out, api) },
+        Err(e) => e,
+    }
 }

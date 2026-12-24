@@ -81,9 +81,8 @@ static int depth_checks(IDirect3D9 *api, IDirect3DDevice9 *d, IDirect3DSurface9 
     TEST(52, draw(.5f,.5f,green) && inner->Issue(D3DISSUE_END)==D3D_OK &&
              outer->Issue(D3DISSUE_END)==D3D_OK && d->EndScene()==D3D_OK);
     TEST(284,finish_query(inner,&passed,4) && passed==2048);
-    // On the tested Windows HAL both open intervals count from
-    // the latest BEGIN. Check a single two-draw interval separately.
-    TEST(285,finish_query(outer,&passed,4) && passed==2048);
+    // The outer interval also includes the first fully visible quad.
+    TEST(285,finish_query(outer,&passed,4) && passed==4096+2048);
     TEST(53, pixels(32,red,green));
     D3DRECT half = {0,0,19,64};
     TEST(54, d->Clear(1,&half,D3DCLEAR_ZBUFFER,0,1,0) == D3D_OK && d->BeginScene() == D3D_OK);

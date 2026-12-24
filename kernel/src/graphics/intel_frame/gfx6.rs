@@ -19,18 +19,17 @@ use eu::{Asm, g, m, null, scalar};
 /// then each again with fog.
 pub const PROGRAM_STRIDE: u32 = 1024;
 const PROGRAMS: u32 = 2 * f::COMBINES;
-pub const PROGRAM_BYTES: usize = 16 * PROGRAM_STRIDE as usize;
+pub const PROGRAM_BYTES: usize = (PROGRAMS * PROGRAM_STRIDE).div_ceil(4096) as usize * 4096;
 const _: () = assert!(PROGRAMS * PROGRAM_STRIDE <= PROGRAM_BYTES as u32);
 
 const B8G8R8A8_UNORM: u32 = 192;
 const R8G8B8A8_UNORM: u32 = 199;
 const R32G32B32A32_FLOAT: u32 = 0;
-const VERTEX_BYTES: u32 = (f::VERTEX_WORDS * 4) as u32;
 const TRIANGLE_WORDS: usize = 3 * f::VERTEX_WORDS;
 /// Words any state change can take, commands and state together.
-const STATE_BUDGET: usize = 224;
-/// Vertex buffer and primitive commands, plus vertex alignment.
-const DRAW_WORDS: usize = 11 + 16;
+const STATE_BUDGET: usize = 240;
+/// Vertex elements, vertex buffer and primitive commands, plus alignment.
+const DRAW_WORDS: usize = 9 + 11 + 16;
 
 const ONE: u32 = 0x3f80_0000;
 const HALF: u32 = 0x3f00_0000;
@@ -204,7 +203,20 @@ fn fragment(a: &mut Asm<'_>, combine: u32, fog: bool) {
     // Message registers cannot be read back: fog starts from GRFs.
     let out = |c: u32| if fog { g(RESULT + 2 * c) } else { m(2 + 2 * c) };
     let temp = g(TEMP);
-    if combine != f::COMBINE_COLOR {
+    let pair = f::texture_pair(combine);
+    if pair {
+        // SNB PRM volume 4 part 1, sampler message descriptor.
+        // Bits 7:0 select surfaces 1 and 2, bits 11:8 samplers 0 and 1.
+        for (i, dst) in [TEXEL, COLOR].into_iter().enumerate() {
+            for j in 0..2 {
+                let coord = g(COORDS + 2 * j);
+                a.pln(false, coord, texcoord(2 * i as u32 + j), bary);
+                a.mov(false, m(2 + 2 * j), coord);
+            }
+            let descriptor = (eu::SAMPLE + i as u32) | (i as u32) << 8;
+            a.send(eu::SAMPLER, g(dst), 2, descriptor);
+        }
+    } else if f::samples_texture(combine) {
         // Perspective-correct S, T and Q, then TXP: U = S/Q, V = T/Q.
         let [s, t, q, inverse] = [0, 2, 4, 6].map(|n| COORDS + n);
         a.pln(false, g(s), texcoord(0), bary);
@@ -215,14 +227,43 @@ fn fragment(a: &mut Asm<'_>, combine: u32, fog: bool) {
         a.mul(false, m(4), g(t), g(inverse));
         a.send(eu::SAMPLER, g(TEXEL), 2, eu::SAMPLE);
     }
-    if combine != f::COMBINE_REPLACE {
+    if !pair && combine != f::COMBINE_REPLACE {
         for c in 0..4 {
             a.pln(true, color(c), color_setup(c), bary);
         }
     }
     match combine {
         f::COMBINE_COLOR => (0..4).for_each(|c| a.mov(false, out(c), color(c))),
-        f::COMBINE_MODULATE => (0..4).for_each(|c| a.mul(true, out(c), color(c), texel(c))),
+        f::COMBINE_PRODUCT => {
+            // STRQ carries the second color. Use its four planes directly
+            // without projective division or a sampler message.
+            for c in 0..4 {
+                a.pln(false, temp, texcoord(c), bary);
+                a.mul(true, out(c), color(c), temp);
+            }
+        }
+        f::COMBINE_TEXTURE_ADD => (0..4).for_each(|c| a.add(true, out(c), texel(c), color(c))),
+        f::COMBINE_TEXTURE_ADD_RGB => {
+            (0..3).for_each(|c| a.add(true, out(c), texel(c), color(c)));
+            a.mul(true, out(3), texel(3), color(3));
+        }
+        f::COMBINE_MODULATE_TEXTURE | f::COMBINE_TEXTURE_MUL_COLOR => {
+            // The second sample occupies COLOR. Interpolate the primary
+            // color one component at a time and keep the first product in a GRF.
+            for c in 0..4 {
+                a.pln(true, temp, color_setup(c), bary);
+                let (first, last) = if combine == f::COMBINE_MODULATE_TEXTURE {
+                    (temp, color(c))
+                } else {
+                    (color(c), temp)
+                };
+                a.mul(false, texel(c), texel(c), first);
+                a.mul(true, out(c), texel(c), last);
+            }
+        }
+        f::COMBINE_TEXTURE_MUL | f::COMBINE_MODULATE => {
+            (0..4).for_each(|c| a.mul(true, out(c), color(c), texel(c)))
+        }
         f::COMBINE_REPLACE => (0..4).for_each(|c| a.mov(true, out(c), texel(c))),
         f::COMBINE_REPLACE_RGB => {
             (0..3).for_each(|c| a.mov(true, out(c), texel(c)));
@@ -300,9 +341,59 @@ pub struct Output {
 /// Everything that selects the hardware pipeline for a draw.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Pipeline {
-    Draw(State, Option<Texture>),
+    Draw(State, [Option<Texture>; 2]),
     /// Color and depth enables and the depth value for a full clear.
     Clear(bool, bool, u32),
+}
+
+/// SNB can return zero for CLAMP_BORDER. Check both samplers before
+/// the kernel backend or the i915 lab encodes any command in the stream.
+pub fn supports_sampling(s: &State) -> bool {
+    s.border == [0; 4]
+        && s.second_border.is_none_or(|color| color == [0; 4])
+        && !s.legacy_clamp()
+        && s.flags & f::FILTER_UNORM8 == 0
+}
+
+fn sampler_state(s: &State, t: Texture, unit: usize) -> [u32; 4] {
+    let (word, u, v) = if unit == 1 && s.flags & f::SEPARATE_SAMPLERS != 0 {
+        (s.second_sampler, f::SECOND_LIMIT_S, f::SECOND_LIMIT_T)
+    } else {
+        (s.sampler, f::LIMIT_S, f::LIMIT_T)
+    };
+    // SNB PRM vol. 4 part 1, SAMPLER_STATE TCX/TCY. The
+    // fragment program uses normalized SAMPLE coordinates.
+    // The decoder permits limits only on mirror and linear
+    // border. The backend rejects the latter before drawing.
+    let wrap = |w: u32, limit: u32| {
+        if s.flags & limit != 0 {
+            5
+        } else {
+            [0, 2, 4, 1][w as usize]
+        }
+    };
+    let min = word & f::MIN_LINEAR != 0;
+    let mag = word & f::MAG_LINEAR != 0;
+    let mip = [0, 1, 3][(word >> f::MIP_SHIFT & 3) as usize];
+    // Address rounding for linear filters: U, V and R min at
+    // bits 17, 15 and 13, mag at 18, 16 and 14.
+    let rounding = if min { 0b1_0101 << 13 } else { 0 } | if mag { 0b10_1010 << 13 } else { 0 };
+    // Texture LOD Bias, S4.6 at bits 13:3 (Mesa gen60.xml).
+    let dw0 = 1 << 28
+        | u32::from(min != mag) << 27
+        | mip << 20
+        | u32::from(mag) << 17
+        | u32::from(min) << 14
+        | ((f::lod_bias(word) * 4) as u32 & 0x7ff) << 3;
+    // SNB PRM vol. 4 part 1, SAMPLER_STATE DW1. Convert
+    // sixteenths to U4.6 and keep both bounds inside the view.
+    let last = (t.levels - 1) << 4;
+    let dw1 = (f::lod_min(word).min(last) << 2) << 22
+        | (f::lod_max(word).min(last) << 2) << 12
+        | wrap(word & 3, u) << 6
+        | wrap((word >> 2) & 3, v) << 3
+        | 2;
+    [dw0, dw1, 0, rounding]
 }
 
 /// Packed state for one pipeline.
@@ -315,7 +406,6 @@ struct Hardware {
     fog: Option<[u32; 4]>,
     /// The program may discard pixels (alpha test).
     kills: bool,
-    sampler: Option<(Texture, [u32; 4])>,
     scissor: Option<[u32; 2]>,
     /// Depth offset constant and scale.
     offset: Option<[u32; 2]>,
@@ -332,14 +422,13 @@ impl Hardware {
             combine: f::COMBINE_COLOR,
             fog: None,
             kills: false,
-            sampler: None,
             scissor: None,
             offset: None,
             depth: Some(value),
         }
     }
 
-    fn draw(s: &State, texture: Option<Texture>) -> Self {
+    fn draw(s: &State) -> Self {
         let [sr, dr, sa, da, er, ea] = s.blend_terms();
         let mut blend0 = 0;
         if s.flags & f::BLEND != 0 {
@@ -386,28 +475,6 @@ impl Hardware {
         // GL polygon offset units are in minimum resolvable differences;
         // crocus programs twice the units for SNB.
         let offset = (s.flags & f::OFFSET != 0).then(|| [twice(s.offset[1]), s.offset[0]]);
-        let sampler = texture.map(|t| {
-            let wrap = |w: u32| [0, 2, 4][w as usize];
-            let min = s.sampler & f::MIN_LINEAR != 0;
-            let mag = s.sampler & f::MAG_LINEAR != 0;
-            let mip = [0, 1, 3][(s.sampler >> f::MIP_SHIFT & 3) as usize];
-            // Address rounding for linear filters: U, V and R min at
-            // bits 17, 15 and 13, mag at 18, 16 and 14.
-            let rounding =
-                if min { 0b1_0101 << 13 } else { 0 } | if mag { 0b10_1010 << 13 } else { 0 };
-            let dw0 = 1 << 28
-                | u32::from(min != mag) << 27
-                | mip << 20
-                | u32::from(mag) << 17
-                | u32::from(min) << 14
-                // Texture LOD Bias, S4.6 at bits 13:3 (Mesa gen60.xml).
-                | ((f::lod_bias(s.sampler) * 4) as u32 & 0x7ff) << 3;
-            let dw1 = (t.levels - 1) << 6 << 12
-                | wrap(s.sampler & 3) << 6
-                | wrap((s.sampler >> 2) & 3) << 3
-                | 2;
-            (t, [dw0, dw1, 0, rounding])
-        });
         Self {
             blend: [blend0, blend1],
             dsa: [0, 0, depth],
@@ -415,7 +482,6 @@ impl Hardware {
             combine: s.combine(),
             fog: (s.flags & f::FOG != 0).then(|| crate::graphics::frame::fog_color(s)),
             kills,
-            sampler,
             scissor,
             offset,
             depth: None,
@@ -427,8 +493,9 @@ impl Hardware {
 /// lazily before each draw and again at the start of every batch.
 pub struct Encoder {
     target: Target,
-    state: Option<(State, Option<Texture>)>,
+    state: Option<(State, [Option<Texture>; 2])>,
     emitted: Option<Pipeline>,
+    vertex_color: Option<f::VertexColor>,
     /// The pixel shader push constant buffer is enabled.
     pushed: bool,
     viewports: [u32; 3],
@@ -454,6 +521,7 @@ impl Encoder {
             target,
             state: None,
             emitted: None,
+            vertex_color: None,
             pushed: false,
             viewports: [0; 3],
             surface: 0,
@@ -465,8 +533,8 @@ impl Encoder {
     }
 
     /// Select state for following triangles. The platform has resolved
-    /// the texture handle, if the combine mode samples one.
-    pub fn set_state(&mut self, state: State, texture: Option<Texture>) {
+    /// each handle against the submitting process's texture table.
+    pub fn set_state(&mut self, state: State, texture: [Option<Texture>; 2]) {
         self.state = Some((state, texture));
     }
 
@@ -596,7 +664,20 @@ impl Encoder {
         b.reloc(depth + 2, Object::Depth(slot), 0, true);
         b.cmd(&[0x7910_0000, 0]); // CLEAR_PARAMS
         b.cmd(&[0x7900_0002, 0, (height - 1) << 16 | (width - 1), 0]);
-        // VUE header zeros, then position, R8G8B8A8 color and STRQ.
+        self.vertex_color = None;
+        Some(())
+    }
+
+    fn elements<S: Space>(&mut self, b: &mut Batch<'_, S>, color: f::VertexColor) {
+        if self.vertex_color == Some(color) {
+            return;
+        }
+        // The VUE always carries four float channels. Only the source
+        // format of the color and the byte offset of STRQ change.
+        let (format, strq) = match color {
+            f::VertexColor::Unorm8 => (R8G8B8A8_UNORM, 20),
+            f::VertexColor::Float32 => (R32G32B32A32_FLOAT, 32),
+        };
         let source = 0x1111_0000;
         b.cmd(&[
             0x7809_0007,
@@ -604,12 +685,12 @@ impl Encoder {
             0x2222_0000,
             1 << 25 | R32G32B32A32_FLOAT << 16,
             source,
-            1 << 25 | R8G8B8A8_UNORM << 16 | 16,
+            1 << 25 | format << 16 | 16,
             source,
-            1 << 25 | R32G32B32A32_FLOAT << 16 | 20,
+            1 << 25 | R32G32B32A32_FLOAT << 16 | strq,
             source,
         ]);
-        Some(())
+        self.vertex_color = Some(color);
     }
 
     /// RENDER_SURFACE_STATE: 2D linear B8G8R8A8_UNORM of the target size.
@@ -664,8 +745,8 @@ impl Encoder {
         for &output in outputs {
             self.surface = self.render_target(b, output);
             self.emitted = None;
-            self.emit(b, Pipeline::Draw(state, Some(color)));
-            self.draw(b, &words);
+            self.emit(b, Pipeline::Draw(state, [Some(color), None]));
+            self.draw(b, f::VertexColor::Unorm8, &words);
         }
         Some(())
     }
@@ -685,37 +766,46 @@ impl Encoder {
             return;
         }
         let h = match pipeline {
-            Pipeline::Draw(s, texture) => Hardware::draw(&s, texture),
+            Pipeline::Draw(s, _) => Hardware::draw(&s),
             Pipeline::Clear(color, depth, value) => Hardware::clear(color, depth, value),
         };
         let blend = b.state(&h.blend, 64);
         let dsa = b.state(&h.dsa, 64);
         let cc = b.state(&h.cc, 64);
         b.cmd(&[0x780e_0002, blend | 1, dsa | 1, cc | 1]);
-        let mut table = [self.surface, 0];
-        if let Some((texture, mut sampler)) = h.sampler {
-            sampler[2] = self.border;
-            let sampler = b.state(&sampler, 32);
+        let mut table = [self.surface, 0, 0];
+        let entries = if f::texture_pair(h.combine) { 3 } else { 2 };
+        if let Pipeline::Draw(s, views @ [Some(_), _]) = pipeline {
+            // SAMPLER_STATE is four dwords per entry. Only the table
+            // base is 32-byte aligned. Repack even shared settings for
+            // each view since their last mip levels can differ.
+            let mut samplers = [[0; 4]; 2];
+            for (index, texture) in views.into_iter().flatten().enumerate() {
+                samplers[index] = sampler_state(&s, texture, index);
+                samplers[index][2] = self.border;
+                let (object, format, pitch) = if texture.plane {
+                    (
+                        Object::Color(texture.slot),
+                        B8G8R8A8_UNORM,
+                        color_pitch(texture.width),
+                    )
+                } else {
+                    let layout = Layout::new(texture.width, texture.height, texture.levels);
+                    (Object::Texture(texture.slot), R8G8B8A8_UNORM, layout.pitch)
+                };
+                let at = b.alloc(6, 32);
+                b.words[at] = 1 << 29 | format << 18;
+                b.reloc(at + 1, object, 0, false);
+                b.words[at + 2] = (texture.height - 1) << 19
+                    | (texture.width - 1) << 6
+                    | (texture.levels - 1) << 2;
+                b.words[at + 3] = (pitch - 1) << 3;
+                table[1 + index] = (at * 4) as u32;
+            }
+            let sampler = b.state(samplers[..entries - 1].as_flattened(), 32);
             b.cmd(&[0x7802_1002, 0, 0, sampler]);
-            let (object, format, pitch) = if texture.plane {
-                (
-                    Object::Color(texture.slot),
-                    B8G8R8A8_UNORM,
-                    color_pitch(texture.width),
-                )
-            } else {
-                let layout = Layout::new(texture.width, texture.height, texture.levels);
-                (Object::Texture(texture.slot), R8G8B8A8_UNORM, layout.pitch)
-            };
-            let at = b.alloc(6, 32);
-            b.words[at] = 1 << 29 | format << 18;
-            b.reloc(at + 1, object, 0, false);
-            b.words[at + 2] =
-                (texture.height - 1) << 19 | (texture.width - 1) << 6 | (texture.levels - 1) << 2;
-            b.words[at + 3] = (pitch - 1) << 3;
-            table[1] = (at * 4) as u32;
         }
-        let table = b.state(&table, 32);
+        let table = b.state(&table[..entries], 32);
         b.cmd(&[0x7801_1002, 0, 0, table]);
         if let Some(rect) = h.scissor {
             let rect = b.state(&rect, 32);
@@ -754,12 +844,12 @@ impl Encoder {
             b.cmd(&[0x7817_0003, 0, 0, 0, 0]);
             self.pushed = false;
         }
-        let textured = h.combine != f::COMBINE_COLOR;
+        let textured = f::samples_texture(h.combine);
         let program = h.combine + if h.fog.is_some() { f::COMBINES } else { 0 };
         b.cmd(&[
             0x7814_0007,
             program * PROGRAM_STRIDE,
-            u32::from(textured) << 27 | 2 << 18,
+            u32::from(textured) << 27 | (entries as u32) << 18,
             0,
             SETUP << 16,
             79 << 25 | u32::from(h.kills) << 22 | 1 << 19 | 1 << 1,
@@ -771,15 +861,16 @@ impl Encoder {
     }
 
     /// Copy vertices into the batch and draw them.
-    fn draw<S: Space>(&mut self, b: &mut Batch<'_, S>, data: &[u32]) {
+    fn draw<S: Space>(&mut self, b: &mut Batch<'_, S>, color: f::VertexColor, data: &[u32]) {
+        self.elements(b, color);
         let at = b.alloc(data.len(), 64);
         b.words[at..at + data.len()].copy_from_slice(data);
         let start = (at * 4) as u32;
         let bytes = (data.len() * 4) as u32;
-        let vb = b.cmd(&[0x7808_0003, VERTEX_BYTES, 0, 0, 0]);
+        let vb = b.cmd(&[0x7808_0003, (4 * color.words()) as u32, 0, 0, 0]);
         b.reloc(vb + 2, Object::Batch, start, false);
         b.reloc(vb + 3, Object::Batch, start + bytes - 1, false);
-        let count = (data.len() / f::VERTEX_WORDS) as u32;
+        let count = (data.len() / color.words()) as u32;
         b.cmd(&[0x7b00_1004, count, 0, 1, 0, 0]);
         self.draws += 1;
         self.vertices += count;
@@ -824,10 +915,12 @@ impl Encoder {
                 {
                     words[i * 9..i * 9 + 9].copy_from_slice(v);
                 }
-                self.draw(b, &words);
+                self.draw(b, f::VertexColor::Unorm8, &words);
                 Some(0)
             }
-            Command::Triangles(data) => {
+            // The Gen6 decoder rejects lighting before any command runs.
+            Command::Directional(..) => None,
+            Command::Triangles(color, data) => {
                 // The decoder admits no triangles before a state.
                 let Some((state, texture)) = self.state else {
                     return Some(data.len());
@@ -839,12 +932,13 @@ impl Encoder {
                     }
                 }
                 let room = b.room().checked_sub(STATE_BUDGET + DRAW_WORDS)?;
-                let n = data.len().min(room / TRIANGLE_WORDS * TRIANGLE_WORDS);
+                let triangle = 3 * color.words();
+                let n = data.len().min(room) / triangle * triangle;
                 if n == 0 {
                     return None;
                 }
                 self.emit(b, Pipeline::Draw(state, texture));
-                self.draw(b, &data[..n]);
+                self.draw(b, color, &data[..n]);
                 Some(n)
             }
         }
@@ -915,6 +1009,305 @@ mod tests {
     }
 
     #[test]
+    fn normalized_sampler_encodes_mirror_for_either_axis() {
+        let texture = Texture {
+            slot: 1,
+            width: 4,
+            height: 2,
+            levels: 1,
+            plane: false,
+        };
+        for (u, v, limits, expected) in [
+            (f::WRAP_MIRROR, f::WRAP_BORDER, 0, 1 << 6 | 4 << 3),
+            (f::WRAP_EDGE, f::WRAP_MIRROR, 0, 2 << 6 | 1 << 3),
+            (f::WRAP_MIRROR, f::WRAP_MIRROR, f::LIMIT_S, 5 << 6 | 1 << 3),
+            (f::WRAP_MIRROR, f::WRAP_MIRROR, f::LIMIT_T, 1 << 6 | 5 << 3),
+        ] {
+            let state = State {
+                flags: (f::COMBINE_MODULATE << f::COMBINE_SHIFT) | limits,
+                sampler: u | v << 2,
+                ..State::default()
+            };
+            let words = sampler_state(&state, texture, 0);
+            assert_eq!(words[1] & 0x1ff, expected | 2);
+        }
+    }
+
+    #[test]
+    fn sampler_selects_independent_filters_and_address_rounding() {
+        let texture = Texture {
+            slot: 1,
+            width: 4,
+            height: 2,
+            levels: 3,
+            plane: false,
+        };
+        // SNB PRM vol. 4 part 1, SAMPLER_STATE DW0 and DW3.
+        for (filter, min, mag, rounding) in [
+            (0, 0, 0, 0),
+            (f::MIN_LINEAR, 1, 0, 0b010101),
+            (f::MAG_LINEAR, 0, 1, 0b101010),
+            (f::MIN_LINEAR | f::MAG_LINEAR, 1, 1, 0b111111),
+        ] {
+            let state = State {
+                sampler: filter | f::MIP_LINEAR << f::MIP_SHIFT | 0xfc << f::LOD_BIAS_SHIFT,
+                ..State::default()
+            };
+            let words = sampler_state(&state, texture, 0);
+            assert_eq!(words[0] >> 27 & 3, 2 | u32::from(min != mag));
+            assert_eq!(words[0] >> 20 & 3, 3);
+            assert_eq!(words[0] >> 17 & 7, mag);
+            assert_eq!(words[0] >> 14 & 7, min);
+            assert_eq!(words[0] >> 3 & 0x7ff, 0x7f0); // -0.25 in S4.6
+            assert_eq!(words[3] >> 13 & 63, rounding);
+        }
+    }
+
+    #[test]
+    fn sampler_clamps_both_limits_to_the_last_uploaded_level() {
+        let texture = Texture {
+            slot: 1,
+            width: 4,
+            height: 2,
+            levels: 3,
+            plane: false,
+        };
+        for (min, max, expected) in [
+            (0, 0, [0, 128]),
+            (12, 21, [48, 80]),
+            (0, 1, [0, 0]),
+            (48, 0, [128, 128]),
+        ] {
+            let state = State {
+                sampler: f::MIP_LINEAR << f::MIP_SHIFT
+                    | min << f::LOD_MIN_SHIFT
+                    | max << f::LOD_MAX_SHIFT,
+                ..State::default()
+            };
+            let words = sampler_state(&state, texture, 0);
+            assert_eq!([words[1] >> 22, words[1] >> 12 & 1023], expected);
+        }
+    }
+
+    #[test]
+    fn paired_sampling_rejects_nonzero_borders_and_legacy_clamp_on_either_unit() {
+        let flags = f::COMBINE_TEXTURE_MUL << f::COMBINE_SHIFT | f::SEPARATE_SAMPLERS;
+        let linear = f::MIN_LINEAR | f::MAG_LINEAR;
+        let mut s = State {
+            flags,
+            texture: 1,
+            second_texture: 2,
+            sampler: f::WRAP_BORDER | f::WRAP_MIRROR << 2 | linear,
+            second_sampler: f::WRAP_MIRROR | f::WRAP_BORDER << 2 | linear,
+            ..State::default()
+        };
+        assert!(supports_sampling(&s));
+        for axis in [f::LIMIT_S, f::SECOND_LIMIT_T] {
+            s.flags = flags | axis;
+            assert!(!supports_sampling(&s));
+        }
+        s.flags = flags | f::LIMIT_T | f::SECOND_LIMIT_S;
+        assert!(supports_sampling(&s));
+        s.border = [1f32.to_bits(); 4];
+        assert!(!supports_sampling(&s));
+        s.border = [0; 4];
+        s.flags |= f::SECOND_BORDER;
+        s.second_border = Some([0, 0, 0, 1f32.to_bits()]);
+        assert!(!supports_sampling(&s));
+    }
+
+    #[test]
+    fn paired_state_uses_two_adjacent_samplers_with_view_relative_bounds() {
+        let mut words = [0u32; 4096];
+        let mut space = Flat;
+        let mut b = Batch::new(&mut words, &mut space);
+        let mut e = Encoder::new(Target {
+            slot: 0,
+            width: 64,
+            height: 48,
+        });
+        e.begin(&mut b).unwrap();
+        let image = |slot, levels| {
+            Some(Texture {
+                slot,
+                width: 16,
+                height: 8,
+                levels,
+                plane: false,
+            })
+        };
+        let mut s = State {
+            flags: f::COMBINE_TEXTURE_MUL << f::COMBINE_SHIFT
+                | f::SEPARATE_SAMPLERS
+                | f::LIMIT_S
+                | f::SECOND_LIMIT_T,
+            texture: 1,
+            second_texture: 2,
+            sampler: f::WRAP_MIRROR
+                | f::MIN_LINEAR
+                | f::MIP_NEAREST << f::MIP_SHIFT
+                | 8 << 8
+                | 4 << 16,
+            second_sampler: f::WRAP_MIRROR << 2
+                | f::MAG_LINEAR
+                | f::MIP_LINEAR << f::MIP_SHIFT
+                | 0xf8 << 8
+                | 12 << 16
+                | 37 << 24,
+            ..State::default()
+        };
+        let draw = |e: &mut Encoder, b: &mut Batch<'_, Flat>, s: State, views| {
+            let at = b.head;
+            e.set_state(s, views);
+            let triangle = [0; TRIANGLE_WORDS];
+            e.command(b, &Command::Triangles(f::VertexColor::Unorm8, &triangle))
+                .unwrap();
+            let commands = &b.words[at..b.head];
+            let offset = commands.iter().position(|&w| w == 0x7802_1002).unwrap();
+            let ptr = commands[offset + 3] as usize;
+            assert_eq!(ptr & 31, 0);
+            let wm = commands.iter().position(|&w| w == 0x7814_0007).unwrap();
+            assert_eq!(commands[wm + 2] >> 27 & 7, 1);
+            <[u32; 8]>::try_from(&b.words[ptr / 4..ptr / 4 + 8]).unwrap()
+        };
+        let views = [image(1, 2), image(2, 4)];
+        let pair = draw(&mut e, &mut b, s, views);
+        assert_eq!(pair[0] >> 14 & 255, 1 << 6 | 1);
+        assert_eq!(pair[4] >> 14 & 255, 3 << 6 | 8);
+        assert_eq!(pair[0] >> 3 & 0x7ff, 32);
+        assert_eq!(pair[4] >> 3 & 0x7ff, 0x7e0);
+        assert_eq!(pair[1], 16 << 22 | 64 << 12 | 5 << 6 | 2);
+        assert_eq!(pair[5], 48 << 22 | 144 << 12 | 5 << 3 | 2);
+        assert_eq!((pair[2], pair[6]), (e.border, e.border));
+        assert_eq!((pair[3], pair[7]), (0b010101 << 13, 0b101010 << 13));
+        s.second_texture = 1;
+        let alias = draw(&mut e, &mut b, s, [views[0]; 2]);
+        assert_eq!(alias[..4], pair[..4]);
+        assert_eq!(alias[4], pair[4]);
+        assert_eq!(alias[5], 48 << 22 | 64 << 12 | 5 << 3 | 2);
+        // The short shared form must overwrite the second slot too.
+        s.flags = f::COMBINE_TEXTURE_MUL << f::COMBINE_SHIFT;
+        s.sampler = f::WRAP_EDGE | f::MAG_LINEAR;
+        s.second_sampler = 0;
+        let shared = draw(&mut e, &mut b, s, [views[0]; 2]);
+        assert_eq!(shared[..4], shared[4..]);
+    }
+
+    #[test]
+    fn paired_bindings_select_two_objects_and_invalidate_on_slot_changes() {
+        struct Addresses;
+        impl Space for Addresses {
+            fn address(&mut self, _: usize, object: Object, delta: u32, write: bool) -> u32 {
+                if let Object::Texture(slot) = object {
+                    assert!(!write);
+                    return (u32::from(slot) << 16) + delta;
+                }
+                delta
+            }
+        }
+        let mut words = [0u32; 4096];
+        let mut space = Addresses;
+        let mut b = Batch::new(&mut words, &mut space);
+        let mut e = Encoder::new(Target {
+            slot: 0,
+            width: 64,
+            height: 48,
+        });
+        e.begin(&mut b).unwrap();
+        let image = |slot| {
+            Some(Texture {
+                slot,
+                width: 16,
+                height: 8,
+                levels: 1,
+                plane: false,
+            })
+        };
+        let mut state = State {
+            flags: f::COMBINE_TEXTURE_ADD << f::COMBINE_SHIFT,
+            texture: 1,
+            second_texture: 2,
+            ..State::default()
+        };
+        for other in [7, 11, 3, 0] {
+            let at = b.head;
+            let mut views = [image(3), image(other)];
+            if other == 0 {
+                state.flags = f::COMBINE_REPLACE << f::COMBINE_SHIFT;
+                state.second_texture = 0;
+                views[1] = None;
+            }
+            e.set_state(state, views);
+            let triangle = [0; TRIANGLE_WORDS];
+            assert_eq!(
+                e.command(
+                    &mut b,
+                    &Command::Triangles(f::VertexColor::Unorm8, &triangle)
+                ),
+                Some(TRIANGLE_WORDS)
+            );
+            let commands = &b.words[at..b.head];
+            let table = commands.iter().position(|&w| w == 0x7801_1002).unwrap();
+            let base = commands[table + 3] as usize / 4;
+            let wm = commands.iter().position(|&w| w == 0x7814_0007).unwrap();
+            assert_eq!(commands[wm + 2] >> 18 & 255, if other == 0 { 2 } else { 3 });
+            for (i, view) in views.iter().enumerate() {
+                if let Some(texture) = view {
+                    let offset = b.words[base + 1 + i] as usize / 4;
+                    assert_eq!(b.words[offset + 1], u32::from(texture.slot) << 16);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn float_color_elements_and_stride_follow_the_draw() {
+        use f::VertexColor::{Float32, Unorm8};
+        let mut words = [0u32; 4096];
+        let mut space = Flat;
+        let mut b = Batch::new(&mut words, &mut space);
+        let mut e = Encoder::new(Target {
+            slot: 0,
+            width: 64,
+            height: 48,
+        });
+        e.begin(&mut b).unwrap();
+        e.set_state(
+            State {
+                flags: 15 << f::COLOR_MASK_SHIFT,
+                ..State::default()
+            },
+            [None; 2],
+        );
+        for (color, count, format, strq, change) in [
+            (Float32, 36, R32G32B32A32_FLOAT, 32, true),
+            (Float32, 36, R32G32B32A32_FLOAT, 32, false),
+            (Unorm8, 27, R8G8B8A8_UNORM, 20, true),
+        ] {
+            let at = b.head;
+            let data = [0; 36];
+            assert_eq!(
+                e.command(&mut b, &Command::Triangles(color, &data[..count])),
+                Some(count)
+            );
+            let commands = &b.words[at..b.head];
+            let elements = commands.iter().position(|&w| w == 0x7809_0007);
+            assert_eq!(elements.is_some(), change);
+            if let Some(i) = elements {
+                assert_eq!(commands[i + 5], 1 << 25 | format << 16 | 16);
+                assert_eq!(commands[i + 7], 1 << 25 | R32G32B32A32_FLOAT << 16 | strq);
+            }
+            assert!(
+                commands
+                    .windows(2)
+                    .any(|w| w == [0x7808_0003, (count * 4 / 3) as u32])
+            );
+            assert!(commands.windows(2).any(|w| w == [0x7b00_1004, 3]));
+        }
+        assert_eq!((e.draws, e.vertices), (3, 9));
+    }
+
+    #[test]
     fn fog_pushes_its_color_and_selects_the_fog_program() {
         let mut words = [0u32; 4096];
         let mut space = Flat;
@@ -936,8 +1329,14 @@ mod tests {
         };
         let triangle = [0; TRIANGLE_WORDS];
         for s in [fogged, plain] {
-            e.set_state(s, None);
-            assert_eq!(e.command(&mut b, &Command::Triangles(&triangle)), Some(27));
+            e.set_state(s, [None; 2]);
+            assert_eq!(
+                e.command(
+                    &mut b,
+                    &Command::Triangles(f::VertexColor::Unorm8, &triangle)
+                ),
+                Some(27)
+            );
         }
         let length = b.length() / 4;
         let commands = &words[..length];
@@ -968,6 +1367,49 @@ mod tests {
         programs(&mut out);
         for program in 0..PROGRAMS as usize {
             let words = &out[program * 256..(program + 1) * 256];
+            if program == f::COMBINE_PRODUCT as usize {
+                let count = |opcode| {
+                    words
+                        .chunks_exact(4)
+                        .filter(|i| i[0] & 0x7f == opcode)
+                        .count()
+                };
+                assert_eq!(count(eu::PLN), 8);
+                assert_eq!(count(eu::MUL), 4);
+                assert_eq!(count(eu::SEND), 0);
+            }
+            if f::texture_pair(program as u32) {
+                let samples: Vec<_> = words
+                    .chunks_exact(4)
+                    .filter(|i| i[0] & 0x7f == eu::SEND)
+                    .map(|i| i[3])
+                    .collect();
+                assert_eq!(samples.as_slice(), [0x0882_0001, 0x0882_0102]);
+                if f::tinted_pair(program as u32) {
+                    let mut mul = words.chunks_exact(4).filter(|i| i[0] & 0x7f == eu::MUL);
+                    for c in 0..4 {
+                        let mut sources = [TEMP, COLOR + 2 * c];
+                        if program == f::COMBINE_TEXTURE_MUL_COLOR as usize {
+                            sources.reverse();
+                        }
+                        for (sat, src) in sources.into_iter().enumerate() {
+                            let op = mul.next().unwrap();
+                            assert_eq!(op[0] >> 31, sat as u32);
+                            assert_eq!(op[2] >> 5 & 0xff, TEXEL + 2 * c);
+                            assert_eq!(op[3] >> 5 & 0xff, src);
+                        }
+                    }
+                    assert!(mul.next().is_none());
+                }
+                if program == f::COMBINE_TEXTURE_ADD_RGB as usize {
+                    let ops: Vec<_> = words
+                        .chunks_exact(4)
+                        .filter(|i| i[0] >> 31 != 0)
+                        .map(|i| i[0] & 0x7f)
+                        .collect();
+                    assert_eq!(ops, [eu::ADD, eu::ADD, eu::ADD, eu::MUL]);
+                }
+            }
             let sends = words
                 .chunks(4)
                 .filter(|i| i[0] & 0x7f == eu::SENDC && i[3] >> 31 != 0)

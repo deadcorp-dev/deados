@@ -12,8 +12,9 @@ pub(crate) struct Entry {
 }
 
 const _: () = {
-    assert!(size_of::<Entry>() == 24 && core::mem::offset_of!(Entry, name) == 8);
-    assert!(core::mem::offset_of!(Entry, slot) == 22);
+    let p = size_of::<usize>();
+    assert!(size_of::<Entry>() == 2 * p + 8 && core::mem::offset_of!(Entry, name) == p);
+    assert!(core::mem::offset_of!(Entry, slot) == 2 * p + 6);
 };
 
 #[derive(Clone, Copy, Default)]

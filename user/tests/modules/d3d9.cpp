@@ -29,6 +29,9 @@ static DWORD *row(const D3DLOCKED_RECT &lock, int y) {
 #ifdef DEADOS_GRAPHICS_SUITE
 #include "d3d9_pixel.h"
 #include "d3d9_pair.h"
+#include "d3d_stages.h"
+#include "d3d_spot.h"
+#include "d3d9_stretch.h"
 #endif
 #include "d3d9_srgb.h"
 
@@ -58,8 +61,13 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE, LPSTR, int) {
     pp.SwapEffect = D3DSWAPEFFECT_DISCARD;
     pp.PresentationInterval = D3DPRESENT_INTERVAL_IMMEDIATE;
     IDirect3DDevice9 *dev = nullptr;
+    // Exercise HAL vertex processing for the viewport depth transform.
+    // The second device below separately requests software processing.
     TEST(5, SUCCEEDED(api->CreateDevice(0, D3DDEVTYPE_HAL, hwnd,
-                                        D3DCREATE_SOFTWARE_VERTEXPROCESSING, &pp, &dev)));
+                                        D3DCREATE_HARDWARE_VERTEXPROCESSING, &pp, &dev)));
+#ifdef DEADOS_GRAPHICS_SUITE
+    if (!spotlights9(dev, 64)) return 1;
+#endif
     int query_result=event_checks(dev);
     if (query_result) return query_result;
     IDirect3DTexture9 *tex = nullptr;
@@ -300,6 +308,10 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE, LPSTR, int) {
     TEST(296,pending->GetData(nullptr,0,0)==D3DERR_INVALIDCALL);
     TEST(279,pending->Release()==0);
     TEST(28, SUCCEEDED(dev->Reset(&pp)));
+#ifdef DEADOS_GRAPHICS_SUITE
+    SpotLight prior;
+    TEST(600, dev->GetLight(257, &prior) == D3DERR_INVALIDCALL);
+#endif
     IDirect3DVertexDeclaration9 *cleared = nullptr;
     DWORD current = ~0u;
     TEST(115, dev->GetVertexDeclaration(&cleared) == D3D_OK && !cleared &&
@@ -325,6 +337,14 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE, LPSTR, int) {
     TEST(84, api->CreateDevice(0, D3DDEVTYPE_HAL, hwnd, D3DCREATE_SOFTWARE_VERTEXPROCESSING,
                                &pp, &dev) == D3D_OK && dev);
     TEST(85, auto_depth(dev, 48, 32));
+#ifdef DEADOS_GRAPHICS_SUITE
+    TEST(535, dev->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &source) == D3D_OK);
+    result = stretch_checks(dev, source, true);
+    if (result) return result;
+    result = stage_checks(dev, source, 48, 32);
+    if (result) return result;
+    source->Release();
+#endif
     TEST(86, dev->Release() == 0);
     TEST(30, api->Release() == 0);
     TEST(31, DestroyWindow(hwnd));

@@ -13,7 +13,8 @@ pub(in super::super) struct Entry10 {
 }
 
 const _: () = {
-    assert!(size_of::<Entry10>() == 16 && core::mem::offset_of!(Entry10, slot) == 14);
+    let p = size_of::<usize>();
+    assert!(size_of::<Entry10>() == p + 8 && core::mem::offset_of!(Entry10, slot) == p + 6);
 };
 
 mod packing;

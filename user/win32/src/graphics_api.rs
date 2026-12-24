@@ -1,14 +1,14 @@
 //! GDI pixel formats, WGL, OpenGL and graphics device entry points.
 pub(crate) mod coverage;
-pub(crate) mod timing;
 mod d3d10;
 mod fixed;
-mod gl;
-mod programmable;
-mod wgl;
 pub(crate) mod frame;
-#[cfg(target_arch = "x86_64")]
+mod gl;
+mod pixels;
+mod programmable;
+pub(crate) mod timing;
 pub(crate) mod triangles;
+mod wgl;
 use crate::{Handle, SetLastError};
 pub(crate) use wgl::{detach_thread, remove_window};
 
@@ -17,7 +17,6 @@ const D3D_DRIVER_TYPE_WARP: u32 = 5;
 const E_INVALIDARG: i32 = 0x80070057u32 as i32;
 const DXGI_ERROR_UNSUPPORTED: i32 = 0x887a0004u32 as i32;
 
-#[cfg(target_arch = "x86_64")]
 fn d3d11_level(requests: Option<&[u32]>) -> Result<u32, i32> {
     // D3D11CreateDevice uses this descending list only for a null pointer.
     // An explicit list can prefer 10_0 over 10_1, or contain no entries.
@@ -105,33 +104,28 @@ pub unsafe extern "system" fn D3D11CreateDeviceAndSwapChain(
     if !matches!(driver, D3D_DRIVER_TYPE_UNKNOWN | D3D_DRIVER_TYPE_WARP) || _software != 0 {
         return DXGI_ERROR_UNSUPPORTED;
     }
-    #[cfg(target_arch = "x86_64")]
-    {
-        // SAFETY: the caller supplies count readable D3D_FEATURE_LEVELs.
-        // On x64 a UINT count of four-byte elements fits in isize.
-        let requests = (!levels.is_null())
-            .then(|| unsafe { core::slice::from_raw_parts(levels, count as usize) });
-        let selected = match d3d11_level(requests) {
-            Ok(value) => value,
-            Err(hr) => return hr,
-        };
-        unsafe {
-            crate::dxgi::d3d11::create_device(
-                crate::dxgi::d3d11::Api::Eleven,
-                adapter,
-                _flags,
-                selected,
-                _desc,
-                swap,
-                device,
-                level,
-                context,
-            )
-        }
+    // SAFETY: the caller supplies count readable D3D_FEATURE_LEVELs.
+    if count as usize > isize::MAX as usize / size_of::<u32>() {
+        return E_INVALIDARG;
     }
-    #[cfg(not(target_arch = "x86_64"))]
-    {
-        DXGI_ERROR_UNSUPPORTED
+    let requests =
+        (!levels.is_null()).then(|| unsafe { core::slice::from_raw_parts(levels, count as usize) });
+    let selected = match d3d11_level(requests) {
+        Ok(value) => value,
+        Err(hr) => return hr,
+    };
+    unsafe {
+        crate::dxgi::d3d11::create_device(
+            crate::dxgi::d3d11::Api::Eleven,
+            adapter,
+            _flags,
+            selected,
+            _desc,
+            swap,
+            device,
+            level,
+            context,
+        )
     }
 }
 

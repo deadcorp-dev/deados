@@ -1,4 +1,4 @@
-//! Homogeneous clipping, window coordinates and single-sample RGB/depth.
+//! Homogeneous clipping, window coordinates and framebuffer rasterization.
 use crate::framebuffer::COLORS;
 use crate::{CULL, Context, DEPTH, state::*, texture::Rgba};
 use alloc::vec::Vec;
@@ -7,14 +7,19 @@ use crate::CoverageSource;
 use crate::texture::SampleUse;
 mod device;
 mod lists;
+mod pixels;
 
 #[derive(Default)]
 pub struct Surface {
     width: usize,
     height: usize,
+    // Zero denotes ordinary single-sample storage. The window stays at zero.
+    samples: usize,
+    sample: usize,
     pixels: Vec<u32>,
     attachment: Option<Attachment>,
     depth: Vec<f32>,
+    window_stencil: bool,
     stencil: Vec<u8>,
     stencil_stride: usize,
     pub(super) coverage: CoverageSource,
@@ -33,9 +38,19 @@ struct Attachment {
 struct Plane {
     pixels: Vec<[u8; 4]>,
     color_stride: usize,
-    alpha: bool,
+    mask: u32,
     // Both the attachment format and FRAMEBUFFER_SRGB enable conversion.
     srgb: bool,
+}
+
+impl Plane {
+    // All stored texels have the same expansion as a texture upload.
+    // In particular, destination alpha for blending is one without A.
+    fn stored(&self, [r, g, b, a]: [u8; 4]) -> [u8; 4] {
+        let color = u32::from_be_bytes([a, r, g, b]);
+        let [a, r, g, b] = ((color & self.mask) | (0xff000000 & !self.mask)).to_be_bytes();
+        [r, g, b, a]
+    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -49,6 +64,22 @@ pub(super) struct Vertex {
 }
 
 impl Vertex {
+    // Fixed draws have no shader outputs. Reuse those interpolation slots
+    // for the extra coordinate sets, including during polygon clipping.
+    fn coordinate(&self, unit: usize) -> [f32; 4] {
+        const { assert!(crate::FIXED_UNITS <= crate::shader::VARYINGS) };
+        if unit == 0 { self.uv } else { self.vary[unit] }
+    }
+
+    pub(super) fn can_defer_lighting(&self) -> bool {
+        self.plane >= 0.
+            && self.p[..3].iter().all(|v| v.abs() <= self.p[3])
+            && self
+                .rgb
+                .iter()
+                .all(|v| deados_abi::graphics::frame::lighting_value(v.to_bits()))
+    }
+
     fn distance(self, plane: usize) -> f32 {
         if plane == 6 {
             return self.plane;
@@ -102,9 +133,22 @@ pub(super) fn quantize_depth(z: f32, bits: u32) -> f32 {
 }
 
 impl Surface {
+    /// Window storage is selected once, before the first resize.
+    pub fn window(stencil: bool) -> Self {
+        Self {
+            window_stencil: stencil,
+            ..Default::default()
+        }
+    }
+
+    pub fn window_stencil(&self) -> bool {
+        self.window_stencil
+    }
+
     pub(super) fn attachment(
         [width, height]: [usize; 2],
-        colors: [([usize; 2], bool, bool); COLORS],
+        samples: usize,
+        colors: [([usize; 2], u32, bool); COLORS],
         depth: [usize; 2],
         depth_bits: u32,
         stencil_stride: usize,
@@ -117,18 +161,52 @@ impl Surface {
         Self {
             width,
             height,
+            samples,
             stencil_stride,
             attachment: Some(Attachment {
-                colors: colors.map(|(size, alpha, srgb)| Plane {
+                colors: colors.map(|(size, channels, srgb)| Plane {
                     srgb,
                     pixels: Vec::new(),
                     color_stride: size[0],
-                    alpha,
+                    mask: match channels {
+                        1 => 0xff0000,
+                        2 => 0xffff00,
+                        3 => 0xffffff,
+                        4 => u32::MAX,
+                        _ => 0,
+                    },
                 }),
                 depth_stride: depth[0],
                 depth_bits,
             }),
             ..Default::default()
+        }
+    }
+
+    pub(super) fn select_sample(&mut self, sample: usize) {
+        debug_assert!(sample < self.samples.max(1));
+        self.sample = sample;
+    }
+
+    // Offsets from the center, in top-down raster coordinates. When
+    // MULTISAMPLE is off, use center coverage for every stored sample.
+    // Depth, stencil, blending and masked writes still see each old value.
+    fn positions(&self, c: &Context) -> &'static [[f32; 2]] {
+        Self::sample_offsets(self.samples, c.flags & MULTISAMPLE != 0)
+    }
+
+    pub(super) fn sample_offsets(samples: usize, enabled: bool) -> &'static [[f32; 2]] {
+        match (samples, enabled) {
+            (2, true) => &[[-0.25, -0.25], [0.25, 0.25]],
+            (4, true) => &[
+                [-0.125, -0.375],
+                [0.375, -0.125],
+                [-0.375, 0.125],
+                [0.125, 0.375],
+            ],
+            (2, false) => &[[0.; 2]; 2],
+            (4, false) => &[[0.; 2]; 4],
+            _ => &[[0., 0.]],
         }
     }
 
@@ -201,7 +279,7 @@ impl Surface {
                     for plane in &mut image.colors {
                         if plane.color_stride != 0 {
                             plane.pixels[dy as usize * plane.color_stride + dx as usize] =
-                                [r, g, b, if plane.alpha { a } else { 255 }];
+                                plane.stored([r, g, b, a]);
                         }
                     }
                 } else {
@@ -234,10 +312,8 @@ impl Surface {
                                 p[i] = crate::srgb::encode((value[i] / 255.) as f32);
                             }
                         }
-                        if !plane.alpha {
-                            p[3] = 255;
-                        }
-                        plane.pixels[y * plane.color_stride + x] = p;
+                        let at = (y * plane.color_stride + x) * self.samples.max(1) + self.sample;
+                        plane.pixels[at] = plane.stored(p);
                     }
                 }
             } else {
@@ -246,24 +322,13 @@ impl Surface {
             }
         }
         if let Some(value) = stencil {
-            self.stencil[y * self.stencil_stride + x] = value;
+            let i = self.image_index(at, self.stencil_stride);
+            self.stencil[i] = value;
         }
         if let Some(value) = depth {
             let i = self.depth_index(at);
             self.depth[i] = value;
         }
-    }
-
-    pub(super) fn with_window_coverage(
-        &mut self,
-        window: &mut Surface,
-        op: impl FnOnce(&mut Surface),
-    ) {
-        // Keep completion ordering and retirement on the drawable across
-        // changes of offscreen target. Attachments never own a device.
-        core::mem::swap(&mut self.coverage, &mut window.coverage);
-        op(self);
-        core::mem::swap(&mut self.coverage, &mut window.coverage);
     }
 
     pub(super) fn offscreen(&self) -> bool {
@@ -285,7 +350,8 @@ impl Surface {
         if x as usize >= self.width || y as usize >= self.height || self.stencil.is_empty() {
             return 0;
         }
-        self.stencil[y as usize * self.stencil_stride + x as usize]
+        self.stencil
+            [(y as usize * self.stencil_stride + x as usize) * self.samples.max(1) + self.sample]
     }
 
     pub(super) fn swap_depth(&mut self, depth: &mut Vec<f32>) {
@@ -293,7 +359,8 @@ impl Surface {
     }
 
     fn image_index(&self, at: usize, stride: usize) -> usize {
-        (self.height - 1 - at / self.width) * stride + at % self.width
+        let pixel = (self.height - 1 - at / self.width) * stride + at % self.width;
+        pixel * self.samples.max(1) + self.sample
     }
 
     fn depth_index(&self, at: usize) -> usize {
@@ -303,7 +370,12 @@ impl Surface {
     }
 
     fn depth_value(&self, z: f32) -> f32 {
-        quantize_depth(z, self.attachment.as_ref().map_or(32, |a| a.depth_bits))
+        quantize_depth(
+            z,
+            self.attachment
+                .as_ref()
+                .map_or(if self.window_stencil { 24 } else { 32 }, |a| a.depth_bits),
+        )
     }
 
     /// Opt in per drawable. The synchronous callback receives positive
@@ -339,12 +411,21 @@ impl Surface {
                 .depth
                 .try_reserve_exact(n.saturating_sub(self.depth.len()))
                 .is_err()
+            || self.window_stencil
+                && self
+                    .stencil
+                    .try_reserve_exact(n.saturating_sub(self.stencil.len()))
+                    .is_err()
         {
             return false;
         }
         self.device_resize();
         self.pixels.resize(n, 0);
         self.depth.resize(n, 1.);
+        if self.window_stencil {
+            self.stencil.resize(n, 0);
+            self.stencil_stride = w;
+        }
         self.width = w;
         self.height = h;
         true
@@ -373,11 +454,8 @@ impl Surface {
             if a.color_stride == 0 {
                 return [0; 4];
             }
-            let mut color = a.pixels[y as usize * a.color_stride + x as usize];
-            if !a.alpha {
-                color[3] = 255;
-            }
-            return color;
+            let i = (y as usize * a.color_stride + x as usize) * self.samples.max(1) + self.sample;
+            return a.pixels[i];
         }
         let c = self.pixels[(self.height - 1 - y as usize) * self.width + x as usize];
         let [_, r, g, b] = c.to_be_bytes();
@@ -409,16 +487,35 @@ impl Surface {
         if c.flags & DISCARD != 0 {
             return;
         }
-        if !self.offscreen() && self.device_clear(c, mask, only, color, depth) {
+        if !self.offscreen() && self.device_clear(c, mask, only, color, depth, stencil) {
             return;
         }
         let [l, t, r, b] = self.bounds(c);
+        let z = self.depth_value(depth);
+        let n = self.samples.max(1);
+        // Both window and attachment stencil rows start at the lower left.
+        if mask & 0x400 != 0 && self.stencil_stride != 0 {
+            let (l, r) = (l * n, r * n);
+            let write = c.state.stencil[0].mask as u8;
+            let v = stencil as u8 & write;
+            for y in self.height - b..self.height - t {
+                let row = y * self.stencil_stride * n;
+                let slice = &mut self.stencil[row + l..row + r];
+                if write == 255 {
+                    slice.fill(v)
+                } else {
+                    for value in slice {
+                        *value = (*value & !write) | v;
+                    }
+                }
+            }
+        }
         if self.offscreen() {
-            let z = self.depth_value(depth);
+            let (l, r) = (l * n, r * n);
             let a = self.attachment.as_mut().unwrap();
             if mask & 0x4000 != 0 {
                 for (i, plane) in a.colors.iter_mut().enumerate() {
-                    let write = c.state.color_mask[i];
+                    let write = c.state.color_mask[i] & plane.mask;
                     if plane.color_stride == 0 || only.is_some_and(|slot| slot != i) {
                         continue;
                     }
@@ -426,12 +523,12 @@ impl Surface {
                         write & 0xff0000 != 0,
                         write & 0xff00 != 0,
                         write & 255 != 0,
-                        plane.alpha && write & 0xff000000 != 0,
+                        write & 0xff000000 != 0,
                     ];
-                    let rgba = color_bytes(color, plane.srgb);
-                    let all_channels = channels == [true; 4];
+                    let rgba = plane.stored(color_bytes(color, plane.srgb));
+                    let all_channels = write == plane.mask;
                     for y in self.height - b..self.height - t {
-                        let row = y * plane.color_stride;
+                        let row = y * plane.color_stride * n;
                         if all_channels {
                             plane.pixels[row + l..row + r].fill(rgba);
                         } else {
@@ -446,24 +543,9 @@ impl Surface {
                     }
                 }
             }
-            if mask & 0x400 != 0 && self.stencil_stride != 0 {
-                let write = c.state.stencil[0].mask as u8;
-                let v = stencil as u8 & write;
-                for y in self.height - b..self.height - t {
-                    let row = y * self.stencil_stride;
-                    let slice = &mut self.stencil[row + l..row + r];
-                    if write == 255 {
-                        slice.fill(v)
-                    } else {
-                        for value in slice {
-                            *value = (*value & !write) | v;
-                        }
-                    }
-                }
-            }
             if mask & 0x100 != 0 && c.state.depth_mask && a.depth_stride != 0 {
                 for y in self.height - b..self.height - t {
-                    let row = y * a.depth_stride;
+                    let row = y * a.depth_stride * n;
                     self.depth[row + l..row + r].fill(z);
                 }
             }
@@ -490,7 +572,7 @@ impl Surface {
                 }
             }
             if mask & 0x100 != 0 && c.state.depth_mask {
-                self.depth[range].fill(depth)
+                self.depth[range].fill(z)
             }
         }
     }
@@ -518,7 +600,11 @@ impl Surface {
             if d < 0. {
                 a = a.lerp(b, d / (d - e))
             } else if e < 0. {
-                b = a.lerp(b, d / (d - e))
+                let mut end = a.lerp(b, d / (d - e));
+                if let Some(exe) = c.programs.active() {
+                    exe.apply_flat(core::slice::from_mut(&mut end), &b);
+                }
+                b = end;
             }
         }
         if self.project(&mut a, c) && self.project(&mut b, c) {
@@ -527,37 +613,53 @@ impl Surface {
     }
     fn line(&mut self, c: &Context, a: Vertex, b: Vertex) {
         // The frame stream carries filled triangles only.
+        self.resolve_attachment(c);
         self.device_demote();
+        for (i, &offset) in self.positions(c).iter().enumerate() {
+            self.sample = i;
+            self.line_sample(c, a, b, offset);
+        }
+        self.sample = 0;
+    }
+    fn line_sample(&mut self, c: &Context, a: Vertex, b: Vertex, offset: [f32; 2]) {
         let [l, top, r, bottom] = self.bounds(c);
         let dx = b.p[0] - a.p[0];
         let dy = b.p[1] - a.p[1];
         let major = dx.abs().max(dy.abs());
         let steps = (major as usize).clamp(1, 8192);
         let width = (c.state.line + 0.5).clamp(1., 16.) as i32;
-        let texture = if c.flags & TEXTURE != 0 {
-            c.textures.sampler()
-        } else {
-            None
-        };
         let program = c.programs.active();
+        let mut stages = c.textures.stages();
+        let textures: [_; crate::FIXED_UNITS] = core::array::from_fn(|_| {
+            if program.is_none() {
+                stages.next()
+            } else {
+                None
+            }
+        });
         let late = program.is_some_and(|p| p.writes_depth());
-        for i in 0..steps {
+        'sample: for i in 0..steps {
             let t = i as f32 / steps as f32;
             let v = a.lerp(b, t);
             let attr = a.lerp(b, t * b.p[3] / v.p[3]);
             let f = if c.flat { b } else { attr };
-            let mut color = [f.rgb[0], f.rgb[1], f.rgb[2], f.alpha];
-            if let Some(tex) = &texture {
-                let [u, v, r, q] = attr.uv;
+            let primary = [f.rgb[0], f.rgb[1], f.rgb[2], f.alpha];
+            let mut color = primary;
+            let mut samples = [[0.; 4]; crate::FIXED_UNITS];
+            for (unit, tex) in textures.iter().map_while(Option::as_ref) {
+                let [u, v, r, q] = attr.coordinate(*unit);
                 if q == 0. {
-                    continue;
+                    continue 'sample;
                 }
-                color = tex.apply([u / q, v / q], 0., color, r / q);
+                samples[*unit] = tex.fixed_texel([u / q, v / q], 0., r / q);
+            }
+            for (unit, tex) in textures.iter().map_while(Option::as_ref) {
+                color = tex.stage(*unit, &samples, primary, color);
             }
             for j in 0..width {
                 let shift = (j - width / 2) as f32;
-                let x = v.p[0] + if dy.abs() > dx.abs() { shift } else { 0. };
-                let y = v.p[1] + if dy.abs() > dx.abs() { 0. } else { shift };
+                let x = v.p[0] - offset[0] + if dy.abs() > dx.abs() { shift } else { 0. };
+                let y = v.p[1] - offset[1] + if dy.abs() > dx.abs() { 0. } else { shift };
                 if x < l as f32 || x >= r as f32 || y < top as f32 || y >= bottom as f32 {
                     continue;
                 }
@@ -573,9 +675,16 @@ impl Surface {
                         v.p[2],
                         v.p[3],
                     ];
-                    let Some((src, z)) = exe.fragment(&c.textures, coord, true, None, |k| {
-                        (attr.vary[k], [0.; 4], [0.; 4])
-                    }) else {
+                    let Some((src, z)) =
+                        exe.fragment((&c.textures, &c.buffers), coord, true, None, |k| {
+                            let value = if exe.flat_varying(k) {
+                                b.vary[k]
+                            } else {
+                                attr.vary[k]
+                            };
+                            (value, [0.; 4], [0.; 4])
+                        })
+                    else {
                         continue;
                     };
                     if late && !self.early_pass(c, at, z) {
@@ -655,7 +764,7 @@ impl Surface {
         self.emit_projected(&mut a[..n], ctx, source);
     }
 
-    fn emit_projected(&mut self, a: &mut [Vertex], ctx: &Context, source: Vertex) {
+    fn emit_projected(&mut self, a: &mut [Vertex], ctx: &Context, mut source: Vertex) {
         let n = a.len();
         for v in a.iter_mut() {
             if !self.project(v, ctx) {
@@ -669,6 +778,21 @@ impl Surface {
             && (ctx.state.cull == 0x408 || ctx.state.cull == 0x404 + u32::from(back))
         {
             return;
+        }
+        if back
+            && ctx.flags & crate::LIGHTING != 0
+            && ctx.lighting.two_sided
+            && ctx.programs.active().is_none()
+        {
+            // The provoking vertex may itself have been clipped out.
+            for v in a.iter_mut().chain(core::iter::once(&mut source)) {
+                let [r, g, b, alpha] = v.vary[0];
+                v.rgb = [r, g, b];
+                v.alpha = alpha;
+            }
+        }
+        if let Some(exe) = ctx.programs.active() {
+            exe.apply_flat(a, &source);
         }
         match ctx.state.polygon[back as usize] {
             0x1b00 => {
@@ -689,7 +813,77 @@ impl Surface {
         }
     }
 
-    fn triangle(&mut self, mut tri: [Vertex; 3], ctx: &Context, source: Vertex) {
+    /// Each contiguous run of set bits is one filled rectangle. Submit
+    /// projected triangles directly so polygon mode, face culling, the
+    /// viewport and vertex processing cannot alter the pixel operation.
+    pub(super) fn bitmap(&mut self, c: &Context, image: &crate::bitmap::Bitmap) {
+        let mut v = c.raster.vertex;
+        let [x, y, z, w] = v.p;
+        let [x, y] = [x - image.origin[0], y - image.origin[1]];
+        if !x.is_finite() || !y.is_finite() {
+            return;
+        }
+        let [left, top, right, bottom] = self.bounds(c);
+        let [width, height] = image.size;
+        let multi = self.samples != 0 && c.flags & MULTISAMPLE != 0;
+        // A single-sample bitmap starts at floor(position - origin).
+        // Keep subpixel offsets for multisample coverage.
+        let axis = |v: f32, lo: usize, hi: usize, count: usize| {
+            let whole = v as i64;
+            let floor = whole.saturating_sub(i64::from(v < whole as f32));
+            let clip =
+                |edge: usize| (edge as i64).saturating_sub(floor).clamp(0, count as i64) as usize;
+            let frac = if multi { v - floor as f32 } else { 0. };
+            (
+                floor,
+                frac,
+                clip(lo.saturating_sub(usize::from(frac > 0.)))..clip(hi),
+            )
+        };
+        let (x0, dx, xs) = axis(x, left, right, width);
+        let (y0, dy, ys) = axis(y, self.height - bottom, self.height - top, height);
+        if xs.is_empty() || ys.is_empty() {
+            return;
+        }
+        v.rgb = v.rgb.map(|n| n.clamp(0., 1.));
+        v.alpha = v.alpha.clamp(0., 1.);
+        if c.flags & crate::legacy::FOG != 0 && c.programs.active().is_none() {
+            v.rgb = c.legacy.fog(v.rgb, c.raster.distance);
+        }
+        let at = |i: usize, y: f32| Vertex {
+            p: [(x0 + i as i64) as f32 + dx, y, z, 1. / w],
+            ..v
+        };
+        for j in ys {
+            let y = self.height as f32 - (y0 + j as i64) as f32 - dy;
+            let mut i = xs.start;
+            while i < xs.end {
+                if !image.set(i, j) {
+                    i += 1;
+                    continue;
+                }
+                let start = i;
+                i += 1;
+                while i < xs.end && image.set(i, j) {
+                    i += 1;
+                }
+                self.pixel_quad(
+                    c,
+                    [at(start, y), at(i, y), at(i, y - 1.), at(start, y - 1.)],
+                );
+            }
+        }
+    }
+
+    fn triangle(&mut self, mut tri: [Vertex; 3], ctx: &Context, mut source: Vertex) {
+        if let Some(lights) = &ctx.directional {
+            if self.device_directional(&tri, ctx, source, lights) {
+                return;
+            }
+            for v in tri.iter_mut().chain(core::iter::once(&mut source)) {
+                ctx.shade_deferred(v);
+            }
+        }
         if self.batch.collecting {
             self.batch.push(tri, ctx.flat, source);
             return;
@@ -697,6 +891,22 @@ impl Surface {
         if self.device_triangle(&tri, ctx, source) {
             return;
         }
+        // Repeat rasterization only. Vertex processing, transform feedback
+        // and primitive queries have already executed exactly once.
+        for (i, &offset) in self.positions(ctx).iter().enumerate() {
+            self.sample = i;
+            self.triangle_sample(tri, ctx, source, offset);
+        }
+        self.sample = 0;
+    }
+
+    fn triangle_sample(
+        &mut self,
+        mut tri: [Vertex; 3],
+        ctx: &Context,
+        source: Vertex,
+        offset: [f32; 2],
+    ) {
         // RGB storage is top down, reversing the sign of front faces.
         let cross = |a: Vertex, b: Vertex, c: Vertex| {
             (b.p[0] - a.p[0]) * (c.p[1] - a.p[1]) - (b.p[1] - a.p[1]) * (c.p[0] - a.p[0])
@@ -761,7 +971,8 @@ impl Surface {
                             .and_then(|colors| self.coverage.shade(screen, colors))
                     }
                 }
-                None if ctx.flags & TEXTURE != 0 => ctx.textures.sampler().and_then(|s| {
+                None if ctx.textures.fixed_mask() > 1 => None,
+                None if ctx.textures.fixed_mask() == 1 => ctx.textures.sampler().and_then(|s| {
                     if !tri.iter().all(|v| v.uv[3] == 1.) {
                         return None;
                     }
@@ -845,7 +1056,8 @@ impl Surface {
             None
         };
         if ctx.flat
-            && ctx.flags & (TEXTURE | OFFSET) == 0
+            && ctx.textures.fixed_mask() == 0
+            && ctx.flags & OFFSET == 0
             && ctx.programs.active().is_none()
             && let Some(mask) = &coverage
         {
@@ -877,11 +1089,6 @@ impl Surface {
         }
         let include: [bool; 3] =
             core::array::from_fn(|i| dx[i] > 0. || (dx[i] == 0. && dy[i] > 0.));
-        let tex = if ctx.flags & TEXTURE != 0 {
-            ctx.textures.sampler()
-        } else {
-            None
-        };
         let gradient = |d: [f32; 3], v: [f32; 3]| (d[0] * v[0] + d[1] * v[1] + d[2] * v[2]) * inv;
         let z = tri.map(|v| v.p[2]);
         let bias = if ctx.flags & OFFSET != 0 {
@@ -892,9 +1099,16 @@ impl Surface {
         };
         // Numerators and denominator are linear in screen space. Differentiate
         // their ratio per fragment to choose a mip footprint under perspective.
-        let derivatives =
-            |d| -> [f32; 3] { [0, 1, 3].map(|i| gradient(d, tri.map(|v| v.uv[i] * v.p[3]))) };
-        let (du, dv) = (derivatives(dx), derivatives(dy));
+        let mut stages = ctx.textures.stages();
+        let textures: [_; crate::FIXED_UNITS] = core::array::from_fn(|_| {
+            if exe.is_some() {
+                return None;
+            }
+            let (unit, sampler) = stages.next()?;
+            let derivatives =
+                |d| [0, 1, 3].map(|i| gradient(d, tri.map(|v| v.coordinate(unit)[i] * v.p[3])));
+            Some((unit, sampler, derivatives(dx), derivatives(dy)))
+        });
         use crate::shader::batch::{LANES, Packet, Triangle};
         use crate::simd::F4;
         let late = exe.is_some_and(|p| p.writes_depth());
@@ -953,6 +1167,7 @@ impl Surface {
             && coverage.is_none()
             && samples.is_none()
             && colors.is_none()
+            && ctx.textures.simple_environment()
             && exe.is_none()
         {
             let width = self.width;
@@ -963,7 +1178,7 @@ impl Surface {
             let bw = b.p[3];
             let cw = c.p[3];
             let z_less = depth_enabled && depth_func == 0x201;
-            if let Some(t) = &tex {
+            if let Some((_, t, du, dv)) = &textures[0] {
                 let [tw, th] = t.size();
                 let needs_fp = t.needs_footprint();
                 let uses_ref = t.uses_reference();
@@ -1169,7 +1384,12 @@ impl Surface {
             let height = self.height;
             let (az, bz, cz) = (a.p[2], b.p[2], c.p[2]);
             let (aw, bw, cw) = (a.p[3], b.p[3], c.p[3]);
-            let z_less = depth_enabled && depth_func == 0x201 && ctx.flags & STENCIL == 0;
+            // Only the window depth plane uses the top-down pixel index.
+            // Attachments need their own stride, sample and depth precision.
+            let z_less = !self.offscreen()
+                && depth_enabled
+                && depth_func == 0x201
+                && ctx.flags & STENCIL == 0;
             let opaque_fast = fast_opaque && !late;
             for y in ys {
                 let row_base = y * width;
@@ -1258,6 +1478,11 @@ impl Surface {
                 let p = edges[i].0.p;
                 dx[i] * (xs.start as f32 + 0.5 - p[0]) + dy[i] * (y as f32 + 0.5 - p[1])
             });
+            let e0 = if self.samples == 0 {
+                e0
+            } else {
+                core::array::from_fn(|i| e0[i] + dx[i] * offset[0] + dy[i] * offset[1])
+            };
             let (lo, hi) = if coverage.is_none() && samples.is_none() {
                 let Some(span) = clamp_span(e0) else {
                     continue;
@@ -1272,7 +1497,7 @@ impl Surface {
                 e[1] += dx[1];
                 e[2] += dx[2];
             }
-            for x in xs.start + lo..xs.start + hi {
+            'pixel: for x in xs.start + lo..xs.start + hi {
                 let [u, v, w] = e;
                 let inside = match (&coverage, &samples) {
                     (Some(mask), _) => mask.contains(x, y),
@@ -1327,6 +1552,9 @@ impl Surface {
                         continue;
                     }
                     let interp = |i: usize| {
+                        if program.flat_varying(i) {
+                            return (source.vary[i], [0.; 4], [0.; 4]);
+                        }
                         let (l, m, n) = (a.vary[i], b.vary[i], c.vary[i]);
                         let val = ((F4::from(l) * F4::splat(u)
                             + F4::from(m) * F4::splat(v)
@@ -1349,7 +1577,7 @@ impl Surface {
                         (val, deriv(dx, 1.), deriv(dy, -1.))
                     };
                     if let Some((color, z)) = program.fragment(
-                        &ctx.textures,
+                        (&ctx.textures, &ctx.buffers),
                         coord,
                         front,
                         samples.as_ref().map(|t| (t, x, y)),
@@ -1377,11 +1605,19 @@ impl Surface {
                         interp(a.alpha, b.alpha, c.alpha),
                     ]
                 };
-                if let Some(t) = &tex {
-                    let uvq = |i: usize| u * a.uv[i] + v * b.uv[i] + w * c.uv[i];
+                // A combiner can reference a later unit. Filter once per
+                // enabled unit before applying the environments in order.
+                let primary = color;
+                let mut texels = [[0.; 4]; crate::FIXED_UNITS];
+                for (unit, t, du, dv) in textures.iter().map_while(Option::as_ref) {
+                    let uvq = |i: usize| {
+                        u * a.coordinate(*unit)[i]
+                            + v * b.coordinate(*unit)[i]
+                            + w * c.coordinate(*unit)[i]
+                    };
                     let den = uvq(3);
                     if den == 0. {
-                        continue;
+                        continue 'pixel;
                     }
                     let inv_den = 1. / den;
                     let uv = [uvq(0) * inv_den, uvq(1) * inv_den];
@@ -1401,7 +1637,10 @@ impl Surface {
                     } else {
                         0.
                     };
-                    color = t.apply(uv, rho, color, reference);
+                    texels[*unit] = t.fixed_texel(uv, rho, reference);
+                }
+                for (unit, t, _, _) in textures.iter().map_while(Option::as_ref) {
+                    color = t.stage(*unit, &texels, primary, color);
                 }
                 self.write(ctx, at, depth, color, front);
             }
@@ -1470,8 +1709,20 @@ impl Surface {
         result == 2
     }
 
-    fn write(&mut self, c: &Context, at: usize, z: f32, src: Rgba, front: bool) {
+    fn write(&mut self, c: &Context, at: usize, z: f32, mut src: Rgba, front: bool) {
         let s = &c.state;
+        if self.samples != 0 && c.flags & MULTISAMPLE != 0 {
+            let covered = |value: f32| self.sample < (value * self.samples as f32 + 0.5) as usize;
+            if c.flags & SAMPLE_COVERAGE != 0 && covered(s.sample_coverage.0) == s.sample_coverage.1
+                || c.flags & ALPHA_TO_COVERAGE != 0 && !covered(src[3])
+                || c.flags & SAMPLE_MASK != 0 && s.sample_mask & (1 << self.sample) == 0
+            {
+                return;
+            }
+            if c.flags & ALPHA_TO_ONE != 0 {
+                src[3] = 1.;
+            }
+        }
         if c.flags & ALPHA != 0 && !compare(s.alpha.0, src[3], s.alpha.1) {
             return;
         }
@@ -1499,22 +1750,29 @@ impl Surface {
 
     fn write_color(&mut self, c: &Context, at: usize, slot: usize, src: Rgba) {
         let s = &c.state;
-        let mask = s.color_mask[slot] & 0xffffff;
-        let write_alpha = self
-            .attachment
-            .as_ref()
-            .is_some_and(|a| a.colors[slot].alpha)
-            && s.color_mask[slot] & 0xff000000 != 0;
-        if mask == 0 && !write_alpha {
+        let write = s.color_mask[slot]
+            & self
+                .attachment
+                .as_ref()
+                .map_or(0xffffff, |a| a.colors[slot].mask);
+        let mask = write & 0xffffff;
+        let write_alpha = write & 0xff000000 != 0;
+        if write == 0 {
             return;
         }
-        let src = if slot != 0
+        let mut src = if slot != 0
             && let Some(program) = c.programs.active()
         {
             program.output(slot, src)
         } else {
             src
         };
+        if slot != 0
+            && self.samples != 0
+            && c.flags & (MULTISAMPLE | ALPHA_TO_ONE) == (MULTISAMPLE | ALPHA_TO_ONE)
+        {
+            src[3] = 1.;
+        }
         let (old, index, srgb) = if let Some(a) = &self.attachment {
             let a = &a.colors[slot];
             if a.color_stride == 0 {
@@ -1522,11 +1780,7 @@ impl Surface {
             }
             let i = self.image_index(at, a.color_stride);
             let [r, g, b, alpha] = a.pixels[i];
-            (
-                u32::from_be_bytes([if a.alpha { alpha } else { 255 }, r, g, b]),
-                i,
-                a.srgb,
-            )
+            (u32::from_be_bytes([alpha, r, g, b]), i, a.srgb)
         } else {
             (self.pixels[at] | 0xff000000, at, false)
         };
@@ -1540,7 +1794,7 @@ impl Surface {
             };
             core::array::from_fn(|i| {
                 let mode = usize::from(i == 3);
-                match s.equation[mode] {
+                match s.equation[slot][mode] {
                     0x8007 => return src[i].min(dst[i]),
                     0x8008 => return src[i].max(dst[i]),
                     _ => {}
@@ -1568,9 +1822,9 @@ impl Surface {
                     0x8004 => 1. - s.blend_color[3],
                     _ => 0.,
                 };
-                let a = src[i] * factor(s.blend[mode * 2]);
-                let b = dst[i] * factor(s.blend[mode * 2 + 1]);
-                match s.equation[mode] {
+                let a = src[i] * factor(s.blend[slot][mode * 2]);
+                let b = dst[i] * factor(s.blend[slot][mode * 2 + 1]);
+                match s.equation[slot][mode] {
                     0x800a => a - b,
                     0x800b => b - a,
                     _ => a + b,

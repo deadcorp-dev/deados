@@ -1,4 +1,4 @@
-"""Run the x64 SDK resource probe on Windows and a private QEMU fixture."""
+"""Run the Direct3D SDK resource probe on Windows and a private QEMU fixture."""
 import argparse
 import hashlib
 import os
@@ -8,6 +8,7 @@ import sys
 import tempfile
 
 import runtime
+import verify_compositor
 
 ROOT = runtime.ROOT
 OUT = ROOT / "target/d3d11-lab"
@@ -26,11 +27,18 @@ def sdk_tools():
     return vc, kit, sdk
 
 
-def d3d9_shaders(work, fxc):
+def d3d9_blobs(work, fxc):
     with (work / "d3d9_shaders.h").open("w", encoding="ascii") as header:
-        for entry in ("tinted", "projected", "dual", "weighted", "reorder", "position", "instanced", "paired"):
-            vertex = entry in ("position", "instanced", "paired")
-            profile = "vs_2_0" if vertex else "ps_2_0"
+        for entry in ("tinted", "projected", "dual", "weighted", "reorder", "lightmap", "addmap",
+                      "layer_tint", "layer_first", "layer_defined", "layer_diffuse", "one_diffuse", "one_tint",
+                      "select_channels", "metrics", "mix_normal", "layer_fraction",
+                      "position", "instanced", "paired", "directions",
+                      "mapped_vertex", "mapped_pixel", "mapped_color", "mapped_range",
+                      "mapped_branch_vertex", "mapped_branch_pixel", "mapped_diverge", "mapped_loop_vertex"):
+            vertex = entry in ("position", "instanced", "paired", "directions", "mapped_vertex", "mapped_branch_vertex",
+                               "mapped_loop_vertex")
+            version = "3_0" if entry.startswith("mapped_") else "2_0"
+            profile = ("vs_" if vertex else "ps_") + version
             source = "d3d9_vertex.hlsl" if vertex else "d3d9.hlsl"
             blob = work / (entry + ".bin")
             subprocess.run([fxc, "/nologo", "/T", profile, "/E", entry, "/Fo", blob,
@@ -38,6 +46,10 @@ def d3d9_shaders(work, fxc):
             data = blob.read_bytes()
             words = ", ".join(hex(int.from_bytes(data[i:i+4], "little")) for i in range(0, len(data), 4))
             header.write(f"static const DWORD {entry}_code[] = {{{words}}};\n")
+
+
+def d3d9_shaders(work, fxc):
+    d3d9_blobs(work, fxc)
     abi = work / "libdeados_abi.rlib"
     subprocess.run(["rustc", "--edition", "2024", "--crate-name", "deados_abi",
                     "--crate-type=rlib", "-O", "crates/abi/src/lib.rs", "-o", abi],
@@ -48,8 +60,23 @@ def d3d9_shaders(work, fxc):
                     "--extern", f"deados_abi={abi}"],
                    cwd=ROOT, check=True)
     checks = work / "d3d9-program-tests.exe"
-    env = dict(os.environ, DEADOS_DUAL=str(work / "dual.bin"), DEADOS_PAIRED=str(work / "paired.bin"),
+    env = dict(os.environ, DEADOS_LIGHTMAP=str(work / "lightmap.bin"), DEADOS_ADDMAP=str(work / "addmap.bin"),
+               DEADOS_LAYER_TINT=str(work / "layer_tint.bin"), DEADOS_LAYER_FIRST=str(work / "layer_first.bin"),
+               DEADOS_LAYER_DEFINED=str(work / "layer_defined.bin"), DEADOS_LAYER_DIFFUSE=str(work / "layer_diffuse.bin"),
+               DEADOS_ONE_TINT=str(work / "one_tint.bin"), DEADOS_ONE_DIFFUSE=str(work / "one_diffuse.bin"),
+               DEADOS_DUAL=str(work / "dual.bin"), DEADOS_PAIRED=str(work / "paired.bin"),
                DEADOS_TINTED=str(work / "tinted.bin"), DEADOS_PROJECTED=str(work / "projected.bin"),
+               DEADOS_CHANNELS=str(work / "select_channels.bin"), DEADOS_METRICS=str(work / "metrics.bin"),
+               DEADOS_MIX_NORMAL=str(work / "mix_normal.bin"), DEADOS_FRACTION=str(work / "layer_fraction.bin"),
+               DEADOS_DIRECTIONS=str(work / "directions.bin"),
+               DEADOS_MAPPED_VERTEX=str(work / "mapped_vertex.bin"),
+               DEADOS_MAPPED_PIXEL=str(work / "mapped_pixel.bin"),
+               DEADOS_MAPPED_COLOR=str(work / "mapped_color.bin"),
+               DEADOS_MAPPED_RANGE=str(work / "mapped_range.bin"),
+               DEADOS_BRANCH_VERTEX=str(work / "mapped_branch_vertex.bin"),
+               DEADOS_BRANCH_PIXEL=str(work / "mapped_branch_pixel.bin"),
+               DEADOS_DIVERGE=str(work / "mapped_diverge.bin"),
+               DEADOS_LOOP_VERTEX=str(work / "mapped_loop_vertex.bin"),
                DEADOS_POSITION=str(work / "position.bin"), DEADOS_INSTANCED=str(work / "instanced.bin"))
     subprocess.run(["rustc", "--edition", "2024", "--test", "user/tests/modules/d3d9_program.rs",
                     "--extern", f"deados_softgl={softgl}", "-L", f"dependency={work}",
@@ -58,7 +85,35 @@ def d3d9_shaders(work, fxc):
     return softgl
 
 
-def compile_probe(tree, *, modern_only=False):
+def compile_blend(tree, arch):
+    vc, kit, sdk = sdk_tools()
+    fxc = kit / "bin" / sdk.name / "x64/fxc.exe"
+    for entry, profile in (
+        ("blend_vs", "vs_4_0"), ("blend_ps", "ps_4_0"), ("sample_ps", "ps_4_0"),
+        ("strip_ps", "ps_4_0"), ("modulate_ps", "ps_4_0"), ("pair_ps", "ps_4_0"), ("product_ps", "ps_4_0"),
+        ("dual_ps", "ps_4_0"), ("tint_first_ps", "ps_4_0"), ("tint_product_ps", "ps_4_0"),
+    ):
+        subprocess.run([fxc, "/nologo", "/T", profile, "/E", entry, "/Vn", entry,
+                        "/Fh", tree.parent / (entry + ".h"), "user/tests/modules/d3d11_blend.hlsl"],
+                       cwd=ROOT, check=True)
+    for entry, profile in (("mrtVertex", "vs_4_0"), ("mrtPixel", "ps_4_0"), ("mrtLast", "ps_4_0")):
+        subprocess.run([fxc, "/nologo", "/T", profile, "/E", entry, "/Vn", entry + "40_code",
+                        "/Fh", tree.parent / (entry + "40.h"), "user/tests/modules/d3d11.hlsl"],
+                       cwd=ROOT, check=True)
+    exe = tree / "d3d.exe"
+    subprocess.run([
+        vc / "bin/Hostx64" / arch / "cl.exe", "/nologo", "/O2", "/GS-", "/GR-", "/Zl", "/Oi", "/std:c++17",
+        *("/I" + str(p) for p in (tree.parent, vc / "include", sdk / "shared", sdk / "um", sdk / "ucrt")),
+        "/Fo" + str(tree.parent) + "/", "/Fe" + str(exe),
+        "user/tests/modules/d3d11_blend.cpp", "user/tests/modules/d3d9_start.cpp",
+        "/link", "/nodefaultlib", "/entry:start", "/subsystem:console",
+        "/libpath:" + str(kit / "Lib" / sdk.name / "um" / arch),
+        "d3d11.lib", "d3d10.lib", "d3d10_1.lib", "user32.lib", "kernel32.lib", "/Brepro",
+    ], cwd=ROOT, check=True)
+    return exe
+
+
+def compile_probe(tree, *, modern_only=False, arch="x64"):
     vc, kit, sdk = sdk_tools()
     fxc = kit / "bin" / sdk.name / "x64/fxc.exe"
     softgl = d3d9_shaders(tree.parent, fxc)
@@ -187,6 +242,14 @@ def compile_probe(tree, *, modern_only=False):
                                ("rgbVertex40", "vs_4_0"), ("rgbUV40", "vs_4_0"),
                                ("rgbSample40", "ps_4_0"), ("rgbRead40", "ps_4_0"),
                                ("cubeLevel40", "ps_4_0"), ("cubeGrad40", "ps_4_0"),
+                               ("lineDirect40", "ps_4_0"),
+                               ("lineLevel40", "ps_4_0"), ("lineLoad40", "ps_4_0"),
+                               ("lineFetch40", "ps_4_0"), ("lineInfo40", "ps_4_0"),
+                               ("lineGrad40", "ps_4_0"), ("lineAuto40", "ps_4_0"),
+                               ("lineRead40", "cs_4_0"),
+                               ("volumeLoad40", "ps_4_0"), ("volumeLevel40", "ps_4_0"),
+                               ("volumeGrad40", "ps_4_0"), ("volumeAuto40", "ps_4_0"),
+                               ("volumeRead40", "cs_4_0"),
                                ("cubeAuto40", "ps_4_0"), ("cubeRead40", "cs_4_0"),
                                ("cubeArrayLevel", "ps_4_1"), ("cubeArrayGrad", "ps_4_1"),
                                ("cubeArrayAuto", "ps_4_1"), ("cubeArrayRead", "cs_4_1"),
@@ -229,8 +292,39 @@ def compile_probe(tree, *, modern_only=False):
                             "/Fo", blob, ROOT / "user/tests/modules" / source], cwd=ROOT, check=True)
             data = ", ".join(map(str, blob.read_bytes()))
             header.write(f"alignas(4) static const BYTE {entry}_code[] = {{{data}}};\n")
+    # Exercise the shared color lowering with the same entry points
+    # as the D3D10/11 blend and D3D12 graphics probes.
+    for entry, profile, source in [("product_ps", "ps_4_0", "d3d11_blend.hlsl"),
+                                   ("dual_ps", "ps_4_0", "d3d11_blend.hlsl"),
+                                   ("tint_first_ps", "ps_4_0", "d3d11_blend.hlsl"),
+                                   ("tint_product_ps", "ps_4_0", "d3d11_blend.hlsl"),
+                                   ("tint_first", "ps_5_0", "d3d12_draw.hlsl"),
+                                   ("tint_product", "ps_5_0", "d3d12_draw.hlsl"),
+                                   ("pair", "ps_5_0", "d3d12_draw.hlsl"),
+                                   ("strip_mix", "ps_5_0", "d3d12_draw.hlsl"),
+                                   ("strip_info", "vs_5_0", "d3d12_draw.hlsl"),
+                                   ("raw_cs", "cs_5_0", "d3d12_compute.hlsl"),
+                                   ("pair_cs", "cs_5_0", "d3d12_compute.hlsl"),
+                                   ("float_cs", "cs_5_0", "d3d12_compute.hlsl"),
+                                   ("square", "ps_5_0", "d3d12_draw.hlsl")]:
+        subprocess.run([fxc, "/nologo", "/T", profile, "/E", entry,
+                        "/Fo", tree.parent / ("frame_" + entry + ".dxbc"),
+                        ROOT / "user/tests/modules" / source], cwd=ROOT, check=True)
     checks = tree.parent / "program-tests.exe"
     env = dict(os.environ, DEADOS_VS=str(tree.parent / "vertex.dxbc"),
+               DEADOS_PRODUCT=str(tree.parent / "frame_product_ps.dxbc"),
+               DEADOS_DUAL_PS=str(tree.parent / "frame_dual_ps.dxbc"),
+               DEADOS_PAIR_PS=str(tree.parent / "frame_pair.dxbc"),
+               DEADOS_STRIP_PS=str(tree.parent / "frame_strip_mix.dxbc"),
+               DEADOS_STRIP_VS=str(tree.parent / "frame_strip_info.dxbc"),
+               DEADOS_RAW_CS50=str(tree.parent / "frame_raw_cs.dxbc"),
+               DEADOS_PAIR_CS50=str(tree.parent / "frame_pair_cs.dxbc"),
+               DEADOS_FLOAT_CS50=str(tree.parent / "frame_float_cs.dxbc"),
+               DEADOS_FIRST40=str(tree.parent / "frame_tint_first_ps.dxbc"),
+               DEADOS_PRODUCT40=str(tree.parent / "frame_tint_product_ps.dxbc"),
+               DEADOS_FIRST50=str(tree.parent / "frame_tint_first.dxbc"),
+               DEADOS_PRODUCT50=str(tree.parent / "frame_tint_product.dxbc"),
+               DEADOS_SQUARE=str(tree.parent / "frame_square.dxbc"),
                DEADOS_MS_READ=str(tree.parent / "msRead40.dxbc"), DEADOS_MS_OFFSET=str(tree.parent / "msOffset.dxbc"),
                DEADOS_MS_INFO=str(tree.parent / "msInfo.dxbc"), DEADOS_MS_VERTEX=str(tree.parent / "msVertex.dxbc"),
                DEADOS_SHADOW_READ=str(tree.parent / "shadowRead40.dxbc"), DEADOS_SHADOW_CMP=str(tree.parent / "shadowCompare40.dxbc"),
@@ -492,6 +586,15 @@ def compile_probe(tree, *, modern_only=False):
                DEADOS_CUBE_LEVEL=str(tree.parent / "cubeLevel40.dxbc"),
                DEADOS_CUBE_GRAD=str(tree.parent / "cubeGrad40.dxbc"),
                DEADOS_CUBE_AUTO=str(tree.parent / "cubeAuto40.dxbc"),
+               DEADOS_LINE_DIRECT=str(tree.parent / "lineDirect40.dxbc"),
+               DEADOS_LINE_LEVEL=str(tree.parent / "lineLevel40.dxbc"),
+               DEADOS_LINE_FETCH=str(tree.parent / "lineFetch40.dxbc"),
+               DEADOS_LINE_AUTO=str(tree.parent / "lineAuto40.dxbc"),
+               DEADOS_LINE_CS=str(tree.parent / "lineRead40.dxbc"),
+               DEADOS_VOLUME_LOAD=str(tree.parent / "volumeLoad40.dxbc"),
+               DEADOS_VOLUME_GRAD=str(tree.parent / "volumeGrad40.dxbc"),
+               DEADOS_VOLUME_AUTO=str(tree.parent / "volumeAuto40.dxbc"),
+               DEADOS_VOLUME_CS=str(tree.parent / "volumeRead40.dxbc"),
                DEADOS_CUBE_READ=str(tree.parent / "cubeRead40.dxbc"),
                DEADOS_CUBE_ARRAY_LEVEL=str(tree.parent / "cubeArrayLevel.dxbc"),
                DEADOS_CUBE_ARRAY_GRAD=str(tree.parent / "cubeArrayGrad.dxbc"),
@@ -518,30 +621,56 @@ def compile_probe(tree, *, modern_only=False):
     subprocess.run([checks], cwd=ROOT, check=True)
     exe = tree / "d3d.exe"
     subprocess.run([
-        vc / "bin/Hostx64/x64/cl.exe", "/nologo", "/O2", "/GS-", "/GR-", "/Zl", "/Oi", "/std:c++17",
+        vc / "bin/Hostx64" / arch / "cl.exe", "/nologo", "/O2", "/GS-", "/GR-", "/Zl", "/Oi", "/std:c++17",
         *("/I" + str(p) for p in (tree.parent, vc / "include", sdk / "shared", sdk / "um", sdk / "ucrt")),
         *([] if modern_only else ["/DDEADOS_GRAPHICS_SUITE", "user/tests/modules/d3d9.cpp"]),
         "/Fo" + str(tree.parent) + "/", "/Fe" + str(exe),
         "user/tests/modules/d3d11.cpp",
         "/link", "/nodefaultlib", "/entry:start", "/subsystem:console",
-        "/libpath:" + str(kit / "Lib" / sdk.name / "um/x64"),
+        "/libpath:" + str(kit / "Lib" / sdk.name / "um" / arch),
         "d3d9.lib", "d3d11.lib", "d3d10.lib", "d3d10_1.lib", "dxgi.lib", "user32.lib", "kernel32.lib", "gdi32.lib", "/Brepro",
     ], cwd=ROOT, check=True)
     return exe
 
 
+def coverage_image(mode):
+    """Select a private x64 runtime for a standard VGA comparison."""
+    if not mode:
+        return []
+    feature = mode + "-coverage"
+    dll, _ = runtime.compile_runtime("x64", OUT / feature / "runtime", features=(feature,))
+    return ["--dev-lab", "--d3d11-lab-runtime", dll.relative_to(ROOT).as_posix()]
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--distro", default="Debian", help="WSL distribution with the image tools and QEMU")
+    parser.add_argument("--distro", default="Debian", help="WSL distribution with the image tools")
+    parser.add_argument("--qemu", type=Path, help="Run the guest with a local QEMU executable outside WSL")
     parser.add_argument("--reuse-build", action="store_true", help="Reuse an up-to-date scripts/build.py build")
     parser.add_argument("--coverage", choices=("reference", "gen6"), help="Exercise reference tiles or Gen6 fallback on QEMU")
+    parser.add_argument("--require-compute", action="store_true",
+                        help="Require committed compute results from the VirGL2 device")
     parser.add_argument("--virgl", action="store_true", help="Check VirGL execution and visible presentation in QEMU")
+    parser.add_argument("--readback-only", action="store_true",
+                        help="Compare VirGL results without checking the SDL window on a local emulator")
+    parser.add_argument("--arch", choices=("x86", "x64"), default="x64", help="SDK application architecture")
+    parser.add_argument("--blend", action="store_true", help="Exercise D3D10, 10.1 and 11 blending, depth and texture sampling")
     parser.add_argument("--modern-only", action="store_true", help="Run the D3D10/11 probe independently of the D3D9 HAL")
     parser.add_argument("--record", action="store_true", help="Encode the QEMU cube frames with host FFmpeg")
     parser.add_argument("--capture", action="store_true", help="Save the bars, instances, grids and final Direct3D desktop under target/d3d11-lab")
     args = parser.parse_args()
+    if args.require_compute and (not args.virgl or args.blend):
+        parser.error("--require-compute requires --virgl and the compute probe")
+    if args.readback_only and not (args.virgl and args.qemu):
+        parser.error("--readback-only requires --virgl and --qemu")
+    if os.name == "nt" and args.qemu and args.virgl and not args.readback_only:
+        parser.error("VirGL screen comparison requires Linux Xvfb. Use --readback-only for local Windows QEMU.")
     if args.virgl and (args.record or args.capture):
         parser.error("VirGL scanout has no QEMU surface for PNG capture")
+    if args.coverage and args.arch != "x64":
+        parser.error("The private coverage runtime requires x64")
+    if args.blend and (args.record or args.capture or args.coverage or args.modern_only):
+        parser.error("--blend runs a separate blending and texture probe")
     if args.modern_only and args.coverage:
         parser.error("The coverage verifier requires D3D9 and D3D10/11 together")
     if args.virgl and args.coverage:
@@ -555,34 +684,32 @@ def main():
         work = Path(directory)
         tree = work / "tree"
         tree.mkdir()
-        exe = compile_probe(tree, modern_only=args.modern_only)
+        exe = (compile_blend(tree, args.arch) if args.blend else
+               compile_probe(tree, modern_only=args.modern_only, arch=args.arch))
         digest = hashlib.sha256(exe.read_bytes()).hexdigest()
         version = subprocess.check_output(["cmd.exe", "/d", "/c", "ver"], text=True).strip()
         key = hashlib.sha256((digest + version).encode()).hexdigest()[:20]
         reference = OUT / f"windows-{key}.txt"
-        print(version, "x64", digest, flush=True)
+        print(version, args.arch, digest, flush=True)
         if not reference.exists():
             result = subprocess.run([exe], cwd=work, capture_output=True, timeout=60)
             if result.returncode:
                 raise RuntimeError(result.stdout.decode(errors="replace"))
             reference.write_bytes(result.stdout)
-        instrumentation = []
-        if args.coverage:
-            feature = args.coverage + "-coverage"
-            dll, _ = runtime.compile_runtime("x64", OUT / feature / "runtime", features=(feature,))
-            instrumentation = ["--dev-lab", "--d3d11-lab-runtime", dll.relative_to(ROOT).as_posix()]
         iso = work / "probe.iso"
 
         def relative(path):
             return path.relative_to(ROOT).as_posix()
 
         subprocess.run([*wsl, "scripts/image.py", ".", "--fixture-tree", relative(tree),
-                        *instrumentation, "--output", relative(iso)], cwd=ROOT, check=True)
+                        *coverage_image(args.coverage), "--output", relative(iso)], cwd=ROOT, check=True)
         frames = work / "frames"
         capture = OUT / (work.name + "-d3d.png")
-        verifier = [*distro, "sh", "scripts/virgl.sh", "--compare"] if args.virgl else [*wsl, "scripts/verify_compositor.py"]
+        verifier = verify_compositor.verifier(distro, args.qemu, args.virgl)
         subprocess.run([*verifier, relative(iso),
                         "--d3d-reference", relative(reference),
+                        *(["--readback-only"] if args.readback_only else []),
+                        *(["--require-compute"] if args.require_compute else []),
                         *(["--coverage", args.coverage] if args.coverage else []),
                         *(["--d3d-frames", relative(frames)] if args.record else []),
                         *(["--d3d-capture", relative(capture)] if args.capture else [])], cwd=ROOT, check=True)

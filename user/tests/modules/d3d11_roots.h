@@ -103,7 +103,7 @@ static void single(ID3D11Device *d,ID3D11DeviceContext *c,ID3D11RenderTargetView
             check("root_vertices",pixels([&](int x,int y)->UINT {
                 // Interpolate half the three vertex lengths 1, sqrt(2), sqrt(2).
                 float t=(x+y-3)/8.f;
-                return UINT(127.5f*(1+.41421356f*t)+.5f)*0x01010101;
+                return UINT(int(127.5f*(1+.41421356f*t)+.5f))*0x01010101;
             }));
             c->VSSetShader(prev,nullptr,0);
         }
@@ -117,8 +117,8 @@ static void single(ID3D11Device *d,ID3D11DeviceContext *c,ID3D11RenderTargetView
             check("root_emit",pixels([&](int x,int y)->UINT {
                 float u=(2*x-3)/16.f,v=(2*y-3)/16.f;
                 constexpr float k=.70710678f;
-                UINT a=UINT(255*(1+(k-1)*(u+v))+.5f);
-                return (a<<24)|(UINT(255*v*k+.5f)<<8)|UINT(255*u*k+.5f);
+                UINT a=UINT(int(255*(1+(k-1)*(u+v))+.5f));
+                return (a<<24)|(UINT(int(255*v*k+.5f))<<8)|UINT(int(255*u*k+.5f));
             }));
             c->GSSetShader(nullptr,nullptr,0);
         }

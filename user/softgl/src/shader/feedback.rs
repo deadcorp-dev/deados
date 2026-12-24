@@ -26,6 +26,9 @@ pub(super) struct Layout {
 }
 
 impl Selection {
+    pub(super) fn is_empty(&self) -> bool {
+        self.names.is_empty()
+    }
     pub fn link(&self, v: &Code) -> Result<Layout> {
         let mut fields = Vec::new();
         let mut strides = [0; STREAMS];
@@ -48,8 +51,7 @@ impl Selection {
                 .iter()
                 .find(|g| {
                     g.name == name
-                        && (g.kind == Storage::Varying
-                            || name == "gl_Position" && g.kind == Storage::Builtin)
+                        && (g.kind.varying() || name == "gl_Position" && g.kind == Storage::Builtin)
                 })
                 .ok_or("missing vertex output")?
                 .val;
@@ -95,7 +97,6 @@ impl Executable {
                 for &x in &r[..v.width()] {
                     // The linker checked the sum of all field widths.
                     *words.next().unwrap() = match v.ty {
-                        INT => x as i32 as u32,
                         BOOL => u32::from(x != 0.),
                         _ => x.to_bits(),
                     }

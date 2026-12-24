@@ -12,6 +12,9 @@ pub const PACKET: usize = 128 * 1024;
 mod cursor;
 pub use cursor::{CursorCache, CursorMove};
 pub mod frame;
+
+/// VIRTIO_GPU_CMD_SUBMIT_3D, shared by both VirGL packet encoders.
+pub const SUBMIT_3D: u32 = 0x207;
 mod geometry;
 mod lighting;
 mod motion;
@@ -42,8 +45,78 @@ pub enum Resource {
     SecondColor = 10,
     SecondDepth = 11,
     CursorVertices = 12,
+    FrameColor = 13,
 }
 use Resource::*;
+
+/// Large retained clients share a single scanout-sized snapshot, bounded
+/// by the frame API. The two fixed draw targets keep their original size.
+#[derive(Clone, Copy)]
+pub struct Snapshot {
+    width: u32,
+    height: u32,
+}
+
+impl Snapshot {
+    pub fn for_screen(screen: Region) -> Self {
+        use deados_abi::graphics::frame::MAX_SIDE;
+        Self {
+            width: screen.width.min(MAX_SIDE),
+            height: screen.height.min(MAX_SIDE),
+        }
+    }
+
+    fn fits(self, client: Region) -> bool {
+        (1..=self.width).contains(&client.width) && (1..=self.height).contains(&client.height)
+    }
+
+    pub fn resource(client: Region) -> Resource {
+        if client.width > SIDE || client.height > SIDE {
+            FrameColor
+        } else {
+            SecondColor
+        }
+    }
+
+    pub fn bytes(self) -> usize {
+        (self.width * self.height * 4) as usize
+    }
+
+    pub fn create(self, address: u64) -> Option<[frame::Control; 3]> {
+        use frame::Control;
+        if self.bytes() == 0 || address == 0 || address % 4096 != 0 {
+            return None;
+        }
+        address.checked_add(self.bytes() as u64)?;
+        let id = FrameColor as u32;
+        Some([
+            Control::Create([id, 2, BGRA, 2 | 8, self.width, self.height, 0]),
+            Control::Attach {
+                id,
+                address,
+                bytes: self.bytes() as u32,
+            },
+            Control::Link(id),
+        ])
+    }
+
+    /// The client starts at the resource origin. Transfer only its rows
+    /// into a tightly packed guest buffer, even on a wider desktop.
+    pub fn read(self, client: Region) -> Option<(frame::Control, usize)> {
+        if !self.fits(client) || Self::resource(client) != FrameColor {
+            return None;
+        }
+        let stride = client.width * 4;
+        let command = frame::Control::Transfer {
+            id: FrameColor as u32,
+            width: client.width,
+            height: client.height,
+            stride,
+            to_host: false,
+        };
+        Some((command, (stride * client.height) as usize))
+    }
+}
 
 /// Origin-aligned rectangle in both targets, with tightly packed guest rows.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -137,6 +210,7 @@ pub enum Op<'a> {
     SecondDraw(geometry::Draw<'a>),
     MoveCursor(Resource, CursorMove<'a>),
     Blit(Resource, Region, Region, Option<&'a CursorMask>),
+    PublishFrame(usize, Region, Region, Option<&'a CursorMask>),
     UploadGeometry(geometry::Streams<'a>),
     Scanout(bool),
     CursorSurface(bool),
@@ -261,6 +335,7 @@ impl Op<'_> {
             | Self::SecondDraw(_)
             | Self::MoveCursor(..)
             | Self::Blit(..)
+            | Self::PublishFrame(..)
             | Self::UploadGeometry(_)
             | Self::CreateView(_)
             | Self::DropView(_)
@@ -291,13 +366,16 @@ impl Op<'_> {
                     }
                     Self::MoveCursor(src, motion) => motion.encode(&mut stream, src)?,
                     Self::Blit(src, dst, screen, mask) => stream.blit(src, dst, screen, mask)?,
+                    Self::PublishFrame(slot, dst, screen, mask) => {
+                        stream.publish_frame(slot, dst, screen, mask)?
+                    }
                     Self::UploadGeometry(data) => stream.write_streams(data)?,
                     _ => stream.pipeline()?,
                 }
                 let n = stream.used;
                 body[0] = (n * 4) as u32;
                 body[1] = 0;
-                (0x207, CTX, n + 2)
+                (SUBMIT_3D, CTX, n + 2)
             }
         };
         header.copy_from_slice(&[opcode, 1, ticket as u32, (ticket >> 32) as u32, ctx, 0]);
@@ -379,6 +457,44 @@ END
         )
     }
 
+    /// Keep a private copy for cursor erasure and desktop restoration.
+    /// The primary color may still belong to an outstanding DXGI ticket.
+    fn publish_frame(
+        &mut self,
+        slot: usize,
+        dst: Region,
+        screen: Region,
+        mask: Option<&CursorMask>,
+    ) -> Option<()> {
+        if slot >= frame::SURFACES {
+            return None;
+        }
+        Self::check_client(dst, screen)?;
+        let color = Snapshot::resource(dst);
+        // VIRGL_CCMD_RESOURCE_COPY_REGION. Both BGRA targets use the
+        // same origin. Only the subsequent scanout blit reverses Y.
+        self.packet(
+            17,
+            0,
+            &[
+                color as u32,
+                0,
+                0,
+                0,
+                0,
+                frame::surface_resource(slot, false),
+                0,
+                0,
+                0,
+                0,
+                dst.width,
+                dst.height,
+                1,
+            ],
+        )?;
+        self.blit(color, dst, screen, mask)
+    }
+
     fn blit(
         &mut self,
         src: Resource,
@@ -396,8 +512,8 @@ END
     }
 
     fn check_client(dst: Region, screen: Region) -> Option<()> {
-        Readback::new(dst.width, dst.height)?;
-        (dst.x.checked_add(dst.width)? <= screen.width
+        (Snapshot::for_screen(screen).fits(dst)
+            && dst.x.checked_add(dst.width)? <= screen.width
             && dst.y.checked_add(dst.height)? <= screen.height)
             .then_some(())
     }
@@ -410,8 +526,12 @@ END
         screen: Region,
         part: Region,
     ) -> Option<()> {
-        if !matches!(src, Color | SecondColor) {
-            return None;
+        match src {
+            Color | SecondColor => {
+                Readback::new(dst.width, dst.height)?;
+            }
+            FrameColor if Snapshot::resource(dst) == FrameColor => {}
+            _ => return None,
         }
         let Region {
             x,

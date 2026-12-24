@@ -1,6 +1,6 @@
 //! Buffer and texture views pin their resource across binding and presentation.
 use super::super::program::TextureKind;
-use super::super::program::vertex::{Format, TypedBuffer};
+use super::super::program::vertex::{Format, ShaderBuffer};
 use super::*;
 
 const VIEW: Guid = guid(0x839d1216_bb2e_412b_b7f4_a9dbebe08ed1);
@@ -8,6 +8,8 @@ const SRV: Guid = guid(0xb0e06fe0_8192_4e1a_b1ca_36d7414710b2);
 const DSV: Guid = guid(0x9fdac92a_1876_48c3_afad_25b94f84a9b6);
 const UAV: Guid = guid(0x28acf509_7f5c_48f6_8611_f316010a6380);
 const RTV: Guid = guid(0xdfdba067_0b8d_4865_875b_d7b4516cc164);
+// Texture3D has the same dimension value in both SRV and RTV descriptors.
+const TEXTURE3D: u32 = 8;
 const SRV_CUBE: u32 = 9;
 const SRV_CUBE_ARRAY: u32 = 10;
 
@@ -50,10 +52,11 @@ const _: () = {
 };
 
 // The depth dimension enum starts one earlier than the color and shader
-// enums. In each, 2D, 2DArray, 2DMS and 2DMSArray are consecutive.
-fn texture_dimension(kind: u32, multi: bool, array: bool) -> u32 {
-    let base = if kind == 64 { 3 } else { 4 };
-    base + 2 * u32::from(multi) + u32::from(array)
+// enums. Each has three pairs of single and array views, in the order
+// Texture1D, Texture2D and Texture2DMS.
+fn texture_dimension(kind: u32, line: bool, multi: bool, array: bool) -> u32 {
+    let base = if kind == 64 { 1 } else { 2 };
+    base + 2 * (u32::from(!line) + u32::from(multi)) + u32::from(array)
 }
 
 // Read only fields of the selected union member. In particular a plain
@@ -63,6 +66,7 @@ unsafe fn texture_range(
     kind: u32,
     device: &Device,
     t: TextureDesc,
+    line: bool,
 ) -> Option<(u32, u32, Option<[u32; 2]>, TextureKind)> {
     let multi = t.samples > 1;
     unsafe {
@@ -91,8 +95,8 @@ unsafe fn texture_range(
             let faces = subresource::cube_faces(data.add(2).cast::<[u32; 2]>().read(), t.slices)?;
             return Some((first, count, Some(faces), TextureKind::CubeArray));
         }
-        let array = dimension == texture_dimension(kind, multi, true);
-        if !array && dimension != texture_dimension(kind, multi, false) {
+        let array = dimension == texture_dimension(kind, line, multi, true);
+        if !array && dimension != texture_dimension(kind, line, multi, false) {
             return None;
         }
         let ([first, count], start) = if multi {
@@ -115,16 +119,7 @@ unsafe fn texture_range(
         } else {
             None
         };
-        Some((
-            first,
-            count,
-            slices,
-            if array {
-                TextureKind::Array
-            } else {
-                TextureKind::Flat
-            },
-        ))
+        Some((first, count, slices, TextureKind::planar(line, array)))
     }
 }
 
@@ -132,6 +127,7 @@ unsafe fn texture_range(
 pub(in crate::dxgi::d3d11) struct TextureSource<'a> {
     pub desc: TextureDesc,
     pub stride: usize,
+    pub depth: u32,
     pub kind: TextureKind,
     base: *const u32,
     len: usize,
@@ -139,6 +135,30 @@ pub(in crate::dxgi::d3d11) struct TextureSource<'a> {
 }
 
 impl<'a> TextureSource<'a> {
+    pub(in crate::dxgi::d3d11) fn planar(desc: TextureDesc, pixels: &'a [u32], line: bool) -> Self {
+        // A D3D12 view borrows the visible levels of one 1D or 2D texture.
+        // A decoded block occupies one word per logical texel. Keep the
+        // typed format to select the channel representation in the shader.
+        assert!(
+            (flat_color_bytes(desc.format).is_some() || Compression::typed(desc.format).is_some())
+                && (1..=15).contains(&desc.mips)
+                && desc.slices == 1
+                && (!line || desc.height == 1)
+                && desc.samples == 1
+                && desc.offset_words(desc.mips - 1) + desc.level(desc.mips - 1).words()
+                    == pixels.len()
+        );
+        Self {
+            desc,
+            stride: pixels.len(),
+            depth: 1,
+            kind: TextureKind::planar(line, false),
+            base: pixels.as_ptr(),
+            len: pixels.len(),
+            _view: core::marker::PhantomData,
+        }
+    }
+
     pub(in crate::dxgi::d3d11) fn pixels(self, slice: usize) -> &'a [u32] {
         assert!(slice < self.desc.slices as usize);
         // The draw pins the view and excludes overlapping writes. Only
@@ -157,7 +177,7 @@ pub(in crate::dxgi::d3d11) struct View {
     pub(in crate::dxgi::d3d11) first: u32,
     pub(in crate::dxgi::d3d11) count: u32,
     format: u32,
-    // Preserve the array dimension even when a view exposes one slice.
+    // Array slices, or the W range within one mip for a volume RTV.
     slices: Option<[u32; 2]>,
     pub(in crate::dxgi::d3d11) texture_kind: TextureKind,
 }
@@ -281,7 +301,49 @@ pub(in crate::dxgi::d3d11) unsafe extern "system" fn create_view<const KIND: u32
                 }
                 (first, count, format)
             }
-            Desc::Texture(t) => {
+            Desc::Volume(t) => {
+                if !matches!(KIND, 8 | 32) || t.bind & KIND == 0 {
+                    return ARG;
+                }
+                texture_kind = TextureKind::Volume;
+                let (requested, range) = if KIND == 32 {
+                    let (requested, [mip, start, size]) = if desc.is_null() {
+                        (0, [0, 0, t.depth])
+                    } else {
+                        let v = desc.cast::<ViewDesc>();
+                        if (*v).dimension != TEXTURE3D {
+                            return ARG;
+                        }
+                        ((*v).format, (*v).range)
+                    };
+                    if mip >= t.mips {
+                        return ARG;
+                    }
+                    slices = subresource::slices([start, size], t.level(mip).depth);
+                    if slices.is_none() {
+                        return ARG;
+                    }
+                    (requested, [mip, 1])
+                } else if desc.is_null() {
+                    (0, [0, t.mips])
+                } else {
+                    let v = desc.cast::<ShaderDesc>();
+                    if (*v).dimension != TEXTURE3D {
+                        return ARG;
+                    }
+                    ((*v).format, [(*v).first, (*v).levels])
+                };
+                let Some([first, count]) = subresource::slices(range, t.mips) else {
+                    return ARG;
+                };
+                let Some(format) = view_format(t.format, requested).filter(|&f| volume_format(f))
+                else {
+                    return ARG;
+                };
+                (first, count, format)
+            }
+            Desc::Line(t) | Desc::Texture(t) => {
+                let line = matches!((*r).desc, Desc::Line(_));
                 if t.bind & KIND == 0 {
                     return ARG;
                 }
@@ -317,14 +379,12 @@ pub(in crate::dxgi::d3d11) unsafe extern "system" fn create_view<const KIND: u32
                             } else {
                                 TextureKind::CubeArray
                             }
-                        } else if layers.is_some() {
-                            TextureKind::Array
                         } else {
-                            TextureKind::Flat
+                            TextureKind::planar(line, layers.is_some())
                         },
                     )
                 } else {
-                    let Some(range) = texture_range(desc, KIND, &*d, t) else {
+                    let Some(range) = texture_range(desc, KIND, &*d, t, line) else {
                         return ARG;
                     };
                     range
@@ -391,7 +451,16 @@ pub(in crate::dxgi::d3d11) unsafe extern "system" fn view_desc(v: *mut View, out
             }
             let multi = (*(*v).resource).desc.sampling().0 > 1;
             let kind = (*v).kind;
-            let dimension = texture_dimension(kind, multi, (*v).slices.is_some());
+            let dimension = if (*v).texture_kind == TextureKind::Volume {
+                TEXTURE3D
+            } else {
+                texture_dimension(
+                    kind,
+                    (*v).texture_kind.is_line(),
+                    multi,
+                    (*v).slices.is_some(),
+                )
+            };
             let [slice, size] = (*v).slices.unwrap_or([0; 2]);
             if kind == 8 {
                 return out.cast::<ShaderDesc>().write(ShaderDesc {
@@ -571,12 +640,21 @@ pub(in crate::dxgi::d3d11) unsafe extern "system" fn clear_depth(
 
 impl View {
     pub(in crate::dxgi::d3d11) fn overlaps(&self, other: &Self) -> bool {
+        // All W planes of a volume mip form one subresource. A partial
+        // output still conflicts with a shader view of the entire mip.
+        let layers = |v: &Self| {
+            if v.texture_kind == TextureKind::Volume {
+                [0, 1]
+            } else {
+                v.slices.unwrap_or([0, 1])
+            }
+        };
         self.resource == other.resource
             && subresource::overlap(
                 [self.first, self.count],
-                self.slices.unwrap_or([0, 1]),
+                layers(self),
                 [other.first, other.count],
-                other.slices.unwrap_or([0, 1]),
+                layers(other),
             )
     }
 
@@ -593,12 +671,12 @@ impl View {
     }
 
     // The view pins the allocation. The caller excludes writes for this draw.
-    pub(in crate::dxgi::d3d11) unsafe fn typed_source(&self) -> Option<TypedBuffer<'_>> {
+    pub(in crate::dxgi::d3d11) unsafe fn typed_source(&self) -> Option<ShaderBuffer<'_>> {
         if !self.typed_buffer() {
             return None;
         }
         let bytes = unsafe { (*self.resource).buffer_bytes()? };
-        TypedBuffer::new(self.format, bytes, self.first, self.count)
+        ShaderBuffer::new(self.format, bytes, self.first, self.count)
     }
 
     // A raw declaration has stride zero. Its view counts individual
@@ -626,12 +704,27 @@ impl View {
     fn range(&self) -> Option<(TextureDesc, *mut u32, usize, usize)> {
         unsafe {
             let r = &*self.resource;
-            let Desc::Texture(t) = r.desc else {
-                return None;
-            };
             if r.mapped {
                 return None;
             }
+            if let Desc::Volume(t) = r.desc {
+                let mut sub = t.level(self.first);
+                sub.mips = self.count;
+                sub.format = self.format;
+                let data = r.bytes.add(t.offset_bytes(self.first)).cast::<u32>();
+                let mut plane = sub.plane();
+                if let Some([start, count]) = self.slices {
+                    // Output views expose one mip. Its planes are adjacent,
+                    // unlike arrays where each slice has its own mip chain.
+                    plane.slices = count;
+                    let stride = plane.words();
+                    return Some((plane, data.add(start as usize * stride), stride, stride));
+                }
+                return Some((plane, data, sub.offset_bytes(sub.mips) / 4, 0));
+            }
+            let (Desc::Line(t) | Desc::Texture(t)) = r.desc else {
+                return None;
+            };
             let mut sub = t.level(self.first);
             sub.mips = self.count;
             sub.format = self.format;
@@ -660,6 +753,10 @@ impl View {
         let (desc, data, len, stride) = self.range()?;
         Some(TextureSource {
             kind: self.texture_kind,
+            depth: match unsafe { (*self.resource).desc } {
+                Desc::Volume(t) => t.level(self.first).depth,
+                _ => 1,
+            },
             desc,
             stride,
             base: data,
@@ -717,12 +814,20 @@ pub(in crate::dxgi::d3d11) unsafe extern "system" fn generate(ctx: *mut Immediat
         {
             return fault(ctx);
         }
+        // GenerateMips has no effect on a resource without the creation flag.
+        let desc = (*(*v).resource).desc;
+        match desc {
+            Desc::Volume(t) if t.misc & 1 != 0 => {}
+            Desc::Line(t) | Desc::Texture(t) if t.misc & 1 != 0 => {}
+            _ => return,
+        }
         resolve_draws(ctx);
         let Some((t, data, len, stride)) = (*v).range() else {
             return fault(ctx);
         };
-        if t.misc & 1 == 0 {
-            return fault(ctx);
+        if let Desc::Volume(volume) = desc {
+            let depth = volume.level((*v).first).depth;
+            return volume::generate(t, depth, core::slice::from_raw_parts_mut(data, len));
         }
         // The view starts at its first visible level and slice. Use the
         // resource stride to skip any hidden levels between slices.

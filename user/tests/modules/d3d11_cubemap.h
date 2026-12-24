@@ -291,8 +291,11 @@ static void run(ID3D11Device *d,ID3D11DeviceContext *c) {
         bool implicit=p!=nullptr;
         for (UINT i=0;p && i<4;++i) implicit &= p[i]==color(0,1,i%2,i/2);
         test("implicit",implicit);
+        texture1d::run(d,c,point,linear,draw);
+        volume::run(d,c,point,linear,draw);
         arrayDraw(d,c,image,rt,point,linear,draw);
         c->ClearState();
+        texture1d::outputs(d,c);
     }
     if (linear) linear->Release();
     if (point) point->Release();

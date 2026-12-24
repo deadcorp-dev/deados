@@ -1,4 +1,7 @@
 use super::*;
+mod indirect;
+mod objects;
+mod queries;
 const TF: u32 = 0x8c8e;
 const GENERATED: u32 = 0x8c87;
 const WRITTEN: u32 = 0x8c88;
@@ -42,6 +45,10 @@ fn feedback_assembly_precedes_clipping_and_preserves_partial_tail() {
         (4, 4, 5, &[0, 1, 2]),
         (4, 5, 5, &[0, 1, 2, 2, 1, 3, 2, 3, 4]),
         (4, 6, 5, &[0, 1, 2, 0, 2, 3, 0, 3, 4]),
+        (4, 7, 3, &[]),
+        (4, 7, 7, &[0, 1, 2, 0, 2, 3]),
+        (4, 8, 7, &[0, 1, 3, 0, 3, 2, 2, 3, 5, 2, 5, 4]),
+        (4, 9, 5, &[0, 1, 2, 0, 2, 3, 0, 3, 4]),
     ] {
         let (mut c, mut s, _) = setup();
         c.begin_feedback(capture);
@@ -137,4 +144,25 @@ fn feedback_declarations_validate_names_and_component_limits() {
         p.feedback_varyings(id, 5, 0x8c8d, |_| panic!()),
         Err(INVALID_VALUE)
     );
+}
+
+#[test]
+fn feedback_multi_bind_obeys_capture_and_the_actual_allocation() {
+    let (mut c, mut s, _) = setup();
+    c.bind_indexed_buffers(TF, 0, 1, |_| (1, Some((124, 32))));
+    c.begin_query(WRITTEN, 4);
+    c.begin_feedback(0);
+    assert_eq!(c.take_error(), 0);
+    c.bind_indexed_buffers(TF, 0, 1, |_| unreachable!());
+    assert_eq!(c.take_error(), INVALID_OPERATION);
+    // SAFETY: no client arrays are enabled. Only one value fits.
+    unsafe { c.draw(&mut s, 0, 2, 3, None) };
+    c.end_feedback();
+    c.end_query(WRITTEN);
+    assert_eq!(c.query_result(4, 0x8866), Some(1));
+    c.buffer_sub_data(TF, 0, 128, |b| {
+        assert_eq!(b[..124], [0xff; 124]);
+        assert_eq!(b[124..], 2f32.to_le_bytes());
+    });
+    assert_eq!(c.take_error(), 0);
 }

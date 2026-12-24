@@ -61,8 +61,72 @@ static int pixel_checks(IDirect3DDevice9 *d, IDirect3DSurface9 *source, IDirect3
     shader->Release();
     constexpr DWORD projected[]={0x80bfff,0x80bfff,0x80bfff,0x80bfff};
     TEST(134, draw(0xff4080c0,projected));
+    // Independent ps_2_0 constants at c3/c4. Check every pixel after
+    // masked scalar operations, a vector comparison and normalization.
+    auto arithmetic = [&](const DWORD *code, const float *values, DWORD color, DWORD rgb) {
+        IDirect3DPixelShader9 *ps=nullptr;
+        if (d->CreatePixelShader(code,&ps)!=D3D_OK || !ps) return false;
+        HRESULT hr=d->SetPixelShader(ps);
+        ps->Release();
+        const DWORD expected[]={rgb,rgb,rgb,rgb};
+        return hr==D3D_OK && d->SetPixelShaderConstantF(3,values,2)==D3D_OK && draw(color,expected);
+    };
+    const float signs[]={1.25f,-.75f,2.125f,-.5f, 0,0,0,0};
+    TEST(560, arithmetic(select_channels_code,signs,0xffffffff,0x40bf20));
+    const float distances[]={.25f,.125f,.25f,4, 0,0,-16,0};
+    TEST(561, arithmetic(metrics_code,distances,0xffffffff,0x9f4040));
+    const float normals[]={3,4,0,0, 1,0,1,1};
+    TEST(562, arithmetic(mix_normal_code,normals,0xff336699,0xad7a99));
     TEST(135, d->SetPixelShader(nullptr)==D3D_OK && d->GetPixelShader(&held)==D3D_OK && !held);
     constexpr DWORD plain[]={0x4080c0,0x4080c0,0x4080c0,0x4080c0};
     TEST(136, draw(0xff4080c0,plain));
+
+    // Model 3 COLOR inputs carry unclamped floats. The abs modifier
+    // and c223 scaling must both happen before the output merger.
+    IDirect3DVertexShader9 *vs3=nullptr;
+    IDirect3DPixelShader9 *ps3=nullptr;
+    TEST(580, d->CreateVertexShader(mapped_vertex_code,&vs3)==D3D_OK && vs3 &&
+              d->CreatePixelShader(mapped_range_code,&ps3)==D3D_OK && ps3);
+    const float wide[]={-2,.5f,1.5f,1}, narrow[]={.125f,.25f,.5f,1};
+    TEST(581, d->SetFVF(D3DFVF_XYZ|D3DFVF_TEX1)==D3D_OK &&
+              d->SetVertexShader(vs3)==D3D_OK && d->SetPixelShader(ps3)==D3D_OK &&
+              d->SetVertexShaderConstantF(255,wide,1)==D3D_OK &&
+              d->SetPixelShaderConstantF(223,narrow,1)==D3D_OK);
+    vs3->Release();
+    ps3->Release();
+    struct Point {float x,y,z,u,v;};
+    const Point vertices[]={{-1,1,.5f,0,0},{1,1,.5f,1,0},{-1,-1,.5f,0,1},{1,-1,.5f,1,1}};
+    TEST(582, d->Clear(0,nullptr,1,0,1,0)==D3D_OK && d->BeginScene()==D3D_OK &&
+              d->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP,2,vertices,sizeof(Point))==D3D_OK &&
+              d->EndScene()==D3D_OK && d->GetRenderTargetData(source,read)==D3D_OK &&
+              read->LockRect(&lock,nullptr,D3DLOCK_READONLY)==D3D_OK);
+    bool range=true;
+    for (int y=0;y<64;y++) for (int x=0;x<64;x++)
+        range &= (row(lock,y)[x]&0xffffff)==0x4020bf;
+    TEST(583, read->UnlockRect()==D3D_OK && range);
+    // The branch conditions vary across both axes. Test the exact
+    // transitions at pixel centers in the untextured software path.
+    IDirect3DVertexShader9 *branch=nullptr;
+    IDirect3DPixelShader9 *diverge=nullptr;
+    const float colors3[]={1,0,0,1, 0,1,0,1};
+    const float split[]={.501953125f,.501953125f,1,1};
+    TEST(585, d->CreateVertexShader(mapped_branch_vertex_code,&branch)==D3D_OK && branch &&
+              d->CreatePixelShader(mapped_diverge_code,&diverge)==D3D_OK && diverge &&
+              d->SetVertexShader(branch)==D3D_OK && d->SetPixelShader(diverge)==D3D_OK &&
+              d->SetPixelShaderConstantF(3,colors3,2)==D3D_OK &&
+              d->SetPixelShaderConstantF(223,split,1)==D3D_OK);
+    branch->Release();
+    diverge->Release();
+    TEST(586, d->BeginScene()==D3D_OK &&
+              d->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP,2,vertices,sizeof(Point))==D3D_OK &&
+              d->EndScene()==D3D_OK && d->GetRenderTargetData(source,read)==D3D_OK &&
+              read->LockRect(&lock,nullptr,D3DLOCK_READONLY)==D3D_OK);
+    bool branches=true;
+    for (int y=0;y<64;y++) for (int x=0;x<64;x++) {
+        DWORD rgb=x>=33 ? 0x8080ff : y>=33 ? 0x00ff00 : 0xff0000;
+        branches &= (row(lock,y)[x]&0xffffff)==rgb;
+    }
+    TEST(587,read->UnlockRect()==D3D_OK && branches);
+    TEST(584, d->SetVertexShader(nullptr)==D3D_OK && d->SetPixelShader(nullptr)==D3D_OK);
     return 0;
 }

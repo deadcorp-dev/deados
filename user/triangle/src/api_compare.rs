@@ -51,34 +51,49 @@ pub(super) enum Backend {
     Virgl,
 }
 
-fn exercise(api: Api, backend: Backend) -> TestResult<[u64; 2]> {
+fn exercise(api: Api, backend: Backend) -> TestResult<([u64; 2], bool)> {
     let target = target(128)?;
     let (device, size) = Renderer::new(api, target.0, &mut String::new())?;
     if size != [128, 128] {
         return Err("unexpected client dimensions".into());
     }
     let mut counts = [0; 2];
+    let mut frames = false;
     for (i, phase) in [0., 0.5].into_iter().enumerate() {
         let mesh = scene::mesh(phase);
         let before = Activity::snapshot().ok_or("counters unavailable")?;
         device.draw(api, size, &mesh, Some(i == 1))?;
         let delta = before.since().ok_or("counters reset")?;
+        let retained = delta.frame_submits().is_some();
+        if i != 0 && retained != frames {
+            return Err("device path changed between views".into());
+        }
+        frames = retained;
+        let modern = matches!(api, Api::D3D10 | Api::D3D101 | Api::D3D11);
         let valid = match backend {
+            Backend::Virgl | Backend::StandardHardware if retained => {
+                !modern
+                    && delta.frame_submits() == Some(1)
+                    && delta.valid == 1
+                    && delta.presents == 0
+            }
             Backend::Hardware | Backend::StandardHardware => {
-                !delta.reference() && !delta.software() && !delta.virgl() && delta.valid > 0
+                !retained
+                    && !delta.reference()
+                    && !delta.software()
+                    && !delta.virgl()
+                    && delta.valid > 0
             }
             Backend::Reference => delta.reference() && delta.valid == 0,
-            Backend::Virgl if matches!(api, Api::D3D10 | Api::D3D101 | Api::D3D11) => {
-                delta.virgl() && delta.valid == 1
-            }
-            Backend::Software | Backend::Virgl => delta.software() && delta.valid == 0,
+            Backend::Virgl => modern && delta.virgl() && delta.valid == 1 && delta.presents == 0,
+            Backend::Software => delta.software() && delta.valid == 0,
         };
         if !valid || delta.rejected != 0 {
             return Err(format!("view {i} {}", delta.label()));
         }
         counts[i] = delta.valid;
     }
-    Ok(counts)
+    Ok((counts, frames))
 }
 
 // Compare 44 separate Draw calls against the single-list view checks.
@@ -308,7 +323,10 @@ pub(super) fn compare(backend: Backend) -> bool {
             "gen6-api"
         };
         let line = match &result {
-            Ok([front, back]) => format!("{tag} {name} matched front={front} back={back}\0"),
+            Ok(([front, back], frames)) => {
+                let path = if *frames { " frames" } else { "" };
+                format!("{tag} {name} matched{path} front={front} back={back}\0")
+            }
             Err(error) => format!("{tag} {name} failed {error}\0"),
         };
         // SAFETY: the string stays live through the synchronous debug call.

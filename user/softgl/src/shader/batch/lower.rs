@@ -145,9 +145,9 @@ impl Builder {
                 Op::Math(op, d, [a, b, c], n) => {
                     self.regs[d] = self.math(op, self.regs[a], self.regs[b], self.regs[c], n)?;
                 }
-                Op::Mat(d, m, v, n, transpose) => {
+                Op::Mat(d, m, v, [outputs, n], transpose) => {
                     let mut result = [0; 4];
-                    for j in 0..n {
+                    for j in 0..outputs {
                         let row = if transpose {
                             self.regs[m + j]
                         } else {
@@ -178,7 +178,8 @@ impl Builder {
         use Kind::*;
         let mut out = [0; 4];
         match op {
-            B::Tex => {
+            B::Tex | B::Tex1D => {
+                let line = op == B::Tex1D;
                 let Kind::Input(sampler, 0) = self.nodes[a[0] as usize].kind else {
                     return None;
                 };
@@ -187,12 +188,15 @@ impl Builder {
                 }
                 // The fast path differentiates direct (including swizzled)
                 // interpolants. Transformed coordinates use the VM.
-                for k in &b[..2] {
+                for k in &b[..if line { 1 } else { 2 }] {
                     if !matches!(self.nodes[*k as usize].kind, Vary(..)) {
                         return None;
                     }
                 }
-                let base = self.push(Texture(sampler), [b[0], b[1], 0])?;
+                let base = self.push(
+                    Texture(sampler, line),
+                    [b[0], if line { b[0] } else { b[1] }, 0],
+                )?;
                 out[0] = base;
                 for i in 1..4 {
                     out[i] = self.push(Channel, [base, 0, 0])?

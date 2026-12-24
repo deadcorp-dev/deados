@@ -1,9 +1,13 @@
-//! IDirect3DDevice9 and its implicit swap chain. A device owns one
+//! IDirect3DDevice8/9 and its implicit swap chain. A device owns one
 //! back buffer and presents it to its window through GDI. Exclusive
 //! full-screen mode and additional swap chains are
 //! unsupported.
+#[cfg(target_arch = "x86")]
+pub(crate) mod v7;
+#[cfg(target_arch = "x86")]
+mod v8;
 use super::raster::{self, Vertex};
-use super::resource::{self, Image, Level, Owner, Resource};
+use super::resource::{self, Level, Resource};
 use super::*;
 use crate::Rect;
 use alloc::vec::Vec;
@@ -48,7 +52,7 @@ pub(super) struct State {
     pub(super) viewport: Viewport,
     pub(super) scissor: Rect,
     pub(super) material: Material,
-    pub(super) lights: [lighting::Slot; lighting::COUNT],
+    pub(super) lights: lighting::Lights,
     pub(super) constants: shader::PixelConstants,
     pub(super) vertex_constants: shader::VertexConstants,
 }
@@ -66,8 +70,10 @@ pub(crate) struct Device {
     lock: AtomicBool,
     d3d: *mut Direct3D,
     chain: Chain,
-    pub(super) back: Level,
-    pub(super) image: Image,
+    pub(super) api: Api,
+    report_version: u32,
+    pub(super) latency: u32,
+    pub(super) back: *mut Level,
     pub(super) params: PresentParameters,
     focus: Handle,
     behavior: u32,
@@ -75,13 +81,15 @@ pub(crate) struct Device {
     pub(super) textures: [*mut Resource; 16],
     streams: [Stream; STREAMS],
     indices: *mut Resource,
+    #[cfg(target_arch = "x86")]
+    base_index: u32,
     pub(super) shader: *mut shader::Shader<false>,
     pub(super) vertex_shader: *mut shader::Shader<true>,
     pub(super) declaration: *mut declaration::Declaration,
     pub(super) target: *mut Level,
     pub(super) depth: *mut Level,
     in_scene: bool,
-    software: bool,
+    pub(super) software: bool,
     pub(super) memory: usize,
     pub(super) managed_memory: usize,
     /// Default-pool resources with external references and live queries.
@@ -182,9 +190,9 @@ fn defaults(state: &mut State, width: u32, height: u32) {
     }
     state.transforms.fill(Matrix::IDENTITY);
     state.material = Material::default();
-    state.lights.fill(lighting::Slot::default());
-    state.vertex_constants = [[0.0; 4]; 256];
-    state.constants = [[0.0; 4]; 32];
+    state.lights = lighting::Lights::default();
+    state.vertex_constants = shader::VertexConstants::default();
+    state.constants = shader::PixelConstants::default();
     full(state, width, height);
 }
 
@@ -272,14 +280,8 @@ pub(super) unsafe fn create(
         if let Err(e) = settle(&mut p, focus) {
             return e;
         }
-        let image = match Image::new(
-            p.back_buffer_width,
-            p.back_buffer_height,
-            p.back_buffer_format,
-        ) {
-            Ok(image) => image,
-            Err(e) => return e,
-        };
+        let api = (*d3d).api;
+        let ex = api == Api::Ex;
         let mut transforms = Vec::new();
         if transforms.try_reserve_exact(512).is_err() {
             return MEMORY;
@@ -290,16 +292,27 @@ pub(super) unsafe fn create(
             return MEMORY;
         }
         this.write(Device {
-            table: DEVICE_METHODS.as_ptr(),
+            table: match api {
+                #[cfg(target_arch = "x86")]
+                Api::Eight => v8::METHODS.as_ptr(),
+                Api::Ex => DEVICE_EX_METHODS.base.as_ptr(),
+                Api::Nine => DEVICE_METHODS.as_ptr(),
+            },
             refs: AtomicU32::new(1),
             lock: AtomicBool::new(false),
             d3d,
             chain: Chain {
-                table: CHAIN_METHODS.as_ptr(),
+                table: if ex {
+                    CHAIN_EX_METHODS.base.as_ptr()
+                } else {
+                    CHAIN_METHODS.as_ptr()
+                },
                 device: this,
             },
-            back: Level::new(Owner::Device(this)),
-            image,
+            api,
+            report_version: if api.is_eight() { 8 } else { 9 },
+            latency: 3,
+            back: ptr::null_mut(),
             params: p,
             focus,
             behavior,
@@ -318,12 +331,14 @@ pub(super) unsafe fn create(
                 },
                 material: Material::default(),
                 lights: Default::default(),
-                constants: [[0.0; 4]; 32],
-                vertex_constants: [[0.0; 4]; 256],
+                constants: shader::PixelConstants::default(),
+                vertex_constants: shader::VertexConstants::default(),
             },
             textures: [ptr::null_mut(); 16],
             streams: [Stream::default(); STREAMS],
             indices: ptr::null_mut(),
+            #[cfg(target_arch = "x86")]
+            base_index: 0,
             declaration: ptr::null_mut(),
             shader: ptr::null_mut(),
             vertex_shader: ptr::null_mut(),
@@ -344,18 +359,17 @@ pub(super) unsafe fn create(
             present: Vec::new(),
             frames: Default::default(),
         });
-        (*this).target = &raw mut (*this).back;
         add_d3d(d3d);
-        let depth = match resource::auto_depth(this, &p) {
-            Ok(depth) => depth,
+        let (back, depth) = match resource::implicit(this, &p, false) {
+            Ok(pair) => pair,
             Err(e) => {
                 destroy(this);
                 return e;
             }
         };
+        attach(this, back, depth);
         let d = &mut *this;
         defaults(&mut d.state, p.back_buffer_width, p.back_buffer_height);
-        d.depth = depth;
         d.state.render[7] = u32::from(!depth.is_null());
         params.write_unaligned(p);
         out.write(this);
@@ -378,8 +392,9 @@ pub(super) unsafe extern "system" fn release(this: *mut Device) -> u32 {
 unsafe fn destroy(this: *mut Device) {
     unsafe {
         if (*this).frames.used() {
-            super::raster::frames::report();
+            super::raster::frames::report((*this).report_version, &(*this).frames);
         }
+        detach(this);
         unbind_all(this);
         let d3d = (*this).d3d;
         ptr::drop_in_place(this);
@@ -400,12 +415,35 @@ unsafe fn unbind_all(this: *mut Device) {
             Stream::clear(this, i);
         }
         resource::unbind(core::mem::replace(&mut (*this).indices, ptr::null_mut()));
-        let back = &raw mut (*this).back;
-        let target = core::mem::replace(&mut (*this).target, back);
-        resource::unbind(Level::resource(target));
-        let depth = core::mem::replace(&mut (*this).depth, ptr::null_mut());
-        if !depth.is_null() {
-            resource::unbind(Level::resource(depth));
+        #[cfg(target_arch = "x86")]
+        {
+            (*this).base_index = 0;
+        }
+    }
+}
+
+/// The swap chain and render target each own a binding. Changing render
+/// targets leaves the swap chain's back buffer available to Present.
+unsafe fn attach(this: *mut Device, back: *mut Level, depth: *mut Level) {
+    unsafe {
+        resource::bind(Level::resource(back));
+        (*this).back = back;
+        (*this).target = back;
+        (*this).depth = depth;
+    }
+}
+
+unsafe fn detach(this: *mut Device) {
+    unsafe {
+        for slot in [
+            &raw mut (*this).target,
+            &raw mut (*this).depth,
+            &raw mut (*this).back,
+        ] {
+            let level = slot.replace(ptr::null_mut());
+            if !level.is_null() {
+                resource::unbind(Level::resource(level));
+            }
         }
     }
 }
@@ -420,7 +458,11 @@ pub(super) unsafe extern "system" fn query(
     }
     unsafe {
         out.write(0);
-        if id.is_null() || !matches!(id.read_unaligned(), UNKNOWN | DEVICE) {
+        if id.is_null() {
+            return NO_INTERFACE;
+        }
+        let iid = id.read_unaligned();
+        if !(*this).api.accepts(iid, false) {
             return NO_INTERFACE;
         }
         add(this);
@@ -508,53 +550,83 @@ unsafe extern "system" fn chain_count(_: *mut Device) -> u32 {
     1
 }
 
-/// Only external references block reset. Device-only bindings are
-/// released when both new surfaces have been allocated successfully.
+unsafe extern "system" fn reset_ex(
+    this: *mut Device,
+    params: *mut PresentParameters,
+    fullscreen: *const DisplayModeEx,
+) -> i32 {
+    if !fullscreen.is_null() {
+        return INVALID;
+    }
+    unsafe { reset(this, params) }
+}
+
+/// The factory determines reset semantics even through IDirect3DDevice9.
+/// Both replacements must be ready before retiring the old bindings.
 unsafe extern "system" fn reset(this: *mut Device, params: *mut PresentParameters) -> i32 {
     if params.is_null() {
         return INVALID;
     }
     unsafe {
         let _guard = lock(this);
-        if (*this).defaults != 0 || (*this).image.locked {
-            (*this).queries_lost = true;
-            return INVALID;
+        let ex = (*this).api == Api::Ex;
+        if (!ex && (*this).defaults != 0) || (*Level::image((*this).back)).locked {
+            (*this).queries_lost = !ex;
+            return if (*this).api.is_eight() {
+                DEVICE_LOST
+            } else {
+                INVALID
+            };
         }
         let mut p = params.read_unaligned();
         if let Err(e) = settle(&mut p, (*this).focus) {
             return e;
         }
-        let image = match Image::new(
-            p.back_buffer_width,
-            p.back_buffer_height,
-            p.back_buffer_format,
-        ) {
-            Ok(image) => image,
+        let (back, depth) = match resource::implicit(this, &p, ex) {
+            Ok(pair) => pair,
             Err(e) => return e,
         };
-        // Allocate both replacements before retiring the old bindings.
-        let depth = match resource::auto_depth(this, &p) {
-            Ok(depth) => depth,
-            Err(e) => return e,
-        };
-        // Reset leaves the back buffer and depth contents undefined.
-        (*this).frames.release();
-        if !(*this).depth.is_null() {
-            (*Level::image((*this).depth)).device = 0;
+        if !resource::preserve_plane((*this).back) || !resource::preserve_plane((*this).depth) {
+            resource::unbind(Level::resource(back));
+            if !depth.is_null() {
+                resource::unbind(Level::resource(depth));
+            }
+            return DEVICE_LOST;
         }
-        unbind_all(this);
+        (*Level::image((*this).back)).surface = None;
+        detach(this);
+        if !ex {
+            unbind_all(this);
+        }
+        attach(this, back, depth);
         let d = &mut *this;
         d.in_scene = false;
-        d.samples = 0;
         d.queries_lost = false;
-        d.depth = depth;
-        d.image = image;
         d.params = p;
-        defaults(&mut d.state, p.back_buffer_width, p.back_buffer_height);
-        d.state.render[7] = u32::from(!depth.is_null());
+        if ex {
+            full(&mut d.state, p.back_buffer_width, p.back_buffer_height);
+        } else {
+            d.samples = 0;
+            defaults(&mut d.state, p.back_buffer_width, p.back_buffer_height);
+            d.state.render[7] = u32::from(!depth.is_null());
+        }
         params.write_unaligned(p);
     }
     OK
+}
+
+unsafe extern "system" fn present_ex(
+    this: *mut Device,
+    source: *const Rect,
+    dest: *const Rect,
+    window: Handle,
+    dirty: *const c_void,
+    flags: u32,
+) -> i32 {
+    if !dirty.is_null() || flags != 0 {
+        return INVALID;
+    }
+    unsafe { present_to(this, source, dest, window) }
 }
 
 unsafe extern "system" fn present(
@@ -579,7 +651,10 @@ unsafe fn present_to(
     unsafe {
         let _guard = lock(this);
         let d = &mut *this;
-        if !source.is_null() || !dest.is_null() || d.image.locked {
+        if d.api.is_eight() && d.queries_lost {
+            return DEVICE_LOST;
+        }
+        if !source.is_null() || !dest.is_null() || (*Level::image(d.back)).locked {
             return INVALID;
         }
         let window = if window != 0 {
@@ -593,7 +668,11 @@ unsafe fn present_to(
         if super::raster::frames::present(d, window as u32) {
             return OK;
         }
-        show(d, window)
+        let result = show(d, window);
+        if result == OK && d.frames.used() {
+            deados_softgl::frames::count(|s| s.presents += 1);
+        }
+        result
     }
 }
 
@@ -635,12 +714,15 @@ unsafe fn show(d: &mut Device, window: Handle) -> i32 {
     if width == 0 || height == 0 {
         return OK; // Minimized or empty: nothing is visible.
     }
-    d.image.sync();
-    let (w, h) = (d.image.width as usize, d.image.height as usize);
+    let image = unsafe { &mut *Level::image(d.back) };
+    if !image.sync() {
+        return DEVICE_LOST;
+    }
+    let (w, h) = (image.width as usize, image.height as usize);
     // X8 stores keep alpha opaque; other back buffers need a forced copy.
-    let opaque = d.image.format == FMT_X8R8G8B8 && d.params.flags & LOCKABLE_BACKBUFFER == 0;
+    let opaque = image.format == FMT_X8R8G8B8 && d.params.flags & LOCKABLE_BACKBUFFER == 0;
     let pixels: &[u32] = if width == w && height == h && opaque {
-        &d.image.pixels
+        &image.pixels
     } else {
         let count = width * height;
         if d.present.len() != count {
@@ -651,13 +733,19 @@ unsafe fn show(d: &mut Device, window: Handle) -> i32 {
             d.present.resize(count, 0);
         }
         for y in 0..height {
-            let row = &d.image.pixels[(y * h / height) * w..][..w];
+            let row = &image.pixels[(y * h / height) * w..][..w];
             for (x, out) in d.present[y * width..][..width].iter_mut().enumerate() {
                 *out = row[x * w / width] | 0xff00_0000;
             }
         }
         &d.present
     };
+    unsafe { blit(window, width, height, pixels) }
+}
+
+/// Present a nonempty width-by-height XRGB image. The caller has
+/// validated the window and provides all rows in top-down order.
+pub(crate) unsafe fn blit(window: Handle, width: usize, height: usize, pixels: &[u32]) -> i32 {
     let dc = unsafe { crate::GetDC(window) };
     if dc == 0 {
         return INVALID;
@@ -703,8 +791,9 @@ unsafe extern "system" fn back_buffer(
         if chain != 0 || index != 0 || kind != 0 {
             return INVALID;
         }
-        add(this);
-        out.write(&raw mut (*this).back);
+        let _guard = lock(this);
+        resource::surface_add((*this).back);
+        out.write((*this).back);
     }
     OK
 }
@@ -737,6 +826,25 @@ unsafe extern "system" fn set_target(this: *mut Device, index: u32, surface: *mu
             return INVALID;
         }
         let _guard = lock(this);
+        if !preserve_depth(this, surface) {
+            return DEVICE_LOST;
+        }
+        bind_target(this, surface);
+    }
+    OK
+}
+
+/// Device depth shares the outgoing color allocation. Preserve the
+/// depth image before its color can be unbound or released.
+unsafe fn preserve_depth(this: *mut Device, next: *mut Level) -> bool {
+    unsafe {
+        next == (*this).target || (*this).depth.is_null() || (*Level::image((*this).depth)).sync()
+    }
+}
+
+/// The caller holds the lock and has validated the target.
+unsafe fn bind_target(this: *mut Device, surface: *mut Level) {
+    unsafe {
         let old = core::mem::replace(&mut (*this).target, surface);
         resource::bind(Level::resource(surface));
         resource::unbind(Level::resource(old));
@@ -744,7 +852,6 @@ unsafe extern "system" fn set_target(this: *mut Device, index: u32, surface: *mu
         // Setting a render target resets the viewport and scissor rect.
         full(&mut (*this).state, image.width, image.height);
     }
-    OK
 }
 unsafe extern "system" fn get_target(this: *mut Device, index: u32, out: *mut *mut Level) -> i32 {
     if out.is_null() {
@@ -765,16 +872,28 @@ unsafe extern "system" fn get_target(this: *mut Device, index: u32, out: *mut *m
 unsafe extern "system" fn set_depth(this: *mut Device, surface: *mut Level) -> i32 {
     unsafe {
         let _guard = lock(this);
+        bind_depth(this, surface)
+    }
+}
+
+/// Validate and synchronize the old plane before changing any bindings.
+unsafe fn bind_depth(this: *mut Device, surface: *mut Level) -> i32 {
+    unsafe {
         if !surface.is_null() {
             if Level::device(surface) != this || Level::usage(surface) != USAGE_DEPTHSTENCIL {
                 return INVALID;
             }
-            // Bind first so a self-assignment cannot retire the resource.
-            resource::bind(Level::resource(surface));
         }
         // The unbound surface keeps its contents on the CPU.
-        if !(*this).depth.is_null() && (*this).depth != surface {
-            (*Level::image((*this).depth)).sync();
+        if !(*this).depth.is_null()
+            && (*this).depth != surface
+            && !(*Level::image((*this).depth)).sync()
+        {
+            return DEVICE_LOST;
+        }
+        if !surface.is_null() {
+            // Bind first so a self-assignment cannot retire the resource.
+            resource::bind(Level::resource(surface));
         }
         let old = core::mem::replace(&mut (*this).depth, surface);
         if !old.is_null() {
@@ -1087,6 +1206,14 @@ unsafe extern "system" fn get_patch_mode(_: *mut Device) -> f32 {
     0.0
 }
 unsafe extern "system" fn set_indices(this: *mut Device, indices: *mut Resource) -> i32 {
+    unsafe { bind_indices(this, indices, 0) }
+}
+
+unsafe extern "system" fn bind_indices(
+    this: *mut Device,
+    indices: *mut Resource,
+    _base: u32,
+) -> i32 {
     unsafe {
         let _guard = lock(this);
         if !indices.is_null() && ((*indices).device != this || (*indices).kind != RTYPE_INDEXBUFFER)
@@ -1095,16 +1222,32 @@ unsafe extern "system" fn set_indices(this: *mut Device, indices: *mut Resource)
         }
         resource::bind(indices);
         resource::unbind(core::mem::replace(&mut (*this).indices, indices));
+        #[cfg(target_arch = "x86")]
+        {
+            (*this).base_index = _base;
+        }
     }
     OK
 }
 
 unsafe extern "system" fn get_indices(this: *mut Device, out: *mut *mut Resource) -> i32 {
-    if out.is_null() {
+    unsafe { read_indices(this, out, ptr::null_mut()) }
+}
+
+unsafe extern "system" fn read_indices(
+    this: *mut Device,
+    out: *mut *mut Resource,
+    base: *mut u32,
+) -> i32 {
+    if out.is_null() || (unsafe { (*this).api.is_eight() } && base.is_null()) {
         return INVALID;
     }
     unsafe {
         let _guard = lock(this);
+        #[cfg(target_arch = "x86")]
+        if !base.is_null() {
+            base.write_unaligned((*this).base_index);
+        }
         let current = (*this).indices;
         if !current.is_null() {
             resource::add(current);
@@ -1184,14 +1327,23 @@ unsafe extern "system" fn draw_indexed(
     if kind == 1 {
         return INVALID;
     }
-    let Ok(first) = u32::try_from(i64::from(base) + i64::from(minimum)) else {
-        return INVALID;
-    };
     // SAFETY: both resources belong to this locked device. Verify the
     // complete index range and vertex window before passing their addresses
     // to the synchronous rasterizer, which checks each individual index.
     unsafe {
         let _guard = lock(this);
+        // D3D8 binds the unsigned base alongside the index buffer. D3D9
+        // supplies a signed base per draw.
+        let base = i64::from(base);
+        #[cfg(target_arch = "x86")]
+        let base = if (*this).api.is_eight() {
+            i64::from((*this).base_index)
+        } else {
+            base
+        };
+        let Ok(first) = u32::try_from(base + i64::from(minimum)) else {
+            return INVALID;
+        };
         let Some(indices) = (*this).indices.as_ref() else {
             return INVALID;
         };
@@ -1333,6 +1485,10 @@ unsafe extern "system" fn draw_indexed_up(
         let result = raster::draw(this, kind, count, source, 1);
         Stream::clear(this, 0);
         resource::unbind(core::mem::replace(&mut (*this).indices, ptr::null_mut()));
+        #[cfg(target_arch = "x86")]
+        {
+            (*this).base_index = 0;
+        }
         result
     }
 }
@@ -1503,12 +1659,12 @@ static DEVICE_METHODS: [Method; 119] = [
     Method(shader::create::<true> as _),
     Method(shader::set_vertex as _),
     Method(shader::get_vertex as _),
-    Method(shader::constants::<true, true> as _),
-    Method(shader::constants::<true, false> as _),
-    Method(no4 as _), // SetVertexShaderConstantI
-    Method(no4 as _), // GetVertexShaderConstantI
-    Method(no4 as _), // SetVertexShaderConstantB
-    Method(no4 as _), // GetVertexShaderConstantB
+    Method(shader::constants::<true, true, { shader::FLOAT }> as _),
+    Method(shader::constants::<true, false, { shader::FLOAT }> as _),
+    Method(shader::constants::<true, true, { shader::INTEGER }> as _),
+    Method(shader::constants::<true, false, { shader::INTEGER }> as _),
+    Method(shader::constants::<true, true, { shader::BOOLEAN }> as _),
+    Method(shader::constants::<true, false, { shader::BOOLEAN }> as _),
     Method(set_stream as _),
     Method(get_stream as _),
     Method(set_frequency as _),
@@ -1518,17 +1674,38 @@ static DEVICE_METHODS: [Method; 119] = [
     Method(shader::create::<false> as _),
     Method(shader::set_pixel as _),
     Method(shader::get_pixel as _),
-    Method(shader::constants::<false, true> as _),
-    Method(shader::constants::<false, false> as _),
-    Method(no4 as _), // SetPixelShaderConstantI
-    Method(no4 as _), // GetPixelShaderConstantI
-    Method(no4 as _), // SetPixelShaderConstantB
-    Method(no4 as _), // GetPixelShaderConstantB
+    Method(shader::constants::<false, true, { shader::FLOAT }> as _),
+    Method(shader::constants::<false, false, { shader::FLOAT }> as _),
+    Method(shader::constants::<false, true, { shader::INTEGER }> as _),
+    Method(shader::constants::<false, false, { shader::INTEGER }> as _),
+    Method(shader::constants::<false, true, { shader::BOOLEAN }> as _),
+    Method(shader::constants::<false, false, { shader::BOOLEAN }> as _),
     Method(no4 as _), // DrawRectPatch
     Method(no4 as _), // DrawTriPatch
     Method(no2 as _), // DeletePatch
     Method(queries::create as _),
 ];
+
+static DEVICE_EX_METHODS: Extended<119, 15> = Extended {
+    base: DEVICE_METHODS,
+    extra: [
+        Method(no5 as _), // SetConvolutionMonoKernel
+        Method(no9 as _), // ComposeRects
+        Method(present_ex as _),
+        Method(no2 as _), // GetGPUThreadPriority
+        Method(no2 as _), // SetGPUThreadPriority
+        Method(no2 as _), // WaitForVBlank
+        Method(no3 as _), // CheckResourceResidency
+        Method(ex::set_latency as _),
+        Method(ex::get_latency as _),
+        Method(ex::check_state as _),
+        Method(ex::create_surface::<false> as _),
+        Method(ex::create_offscreen as _),
+        Method(ex::create_surface::<true> as _),
+        Method(reset_ex as _),
+        Method(ex::device_mode as _),
+    ],
+};
 
 unsafe fn chain_device(this: *mut Chain) -> *mut Device {
     unsafe { (*this).device }
@@ -1543,7 +1720,13 @@ unsafe extern "system" fn chain_interface(
     }
     unsafe {
         out.write(0);
-        if id.is_null() || !matches!(id.read_unaligned(), UNKNOWN | SWAP_CHAIN) {
+        if id.is_null() {
+            return NO_INTERFACE;
+        }
+        let iid = id.read_unaligned();
+        if !matches!(iid, UNKNOWN | SWAP_CHAIN)
+            && !(iid == SWAP_CHAIN_EX && (*chain_device(this)).api == Api::Ex)
+        {
             return NO_INTERFACE;
         }
         add(chain_device(this));
@@ -1601,3 +1784,20 @@ static CHAIN_METHODS: [Method; 10] = [
     Method(chain_get_device as _),
     Method(chain_parameters as _),
 ];
+
+unsafe extern "system" fn chain_mode_ex(
+    _: *mut Chain,
+    out: *mut DisplayModeEx,
+    rotation: *mut u32,
+) -> i32 {
+    unsafe { ex::mode(out, rotation) }
+}
+
+static CHAIN_EX_METHODS: Extended<10, 3> = Extended {
+    base: CHAIN_METHODS,
+    extra: [
+        Method(no2 as _), // GetLastPresentCount requires presentation statistics
+        Method(no2 as _), // GetPresentStats
+        Method(chain_mode_ex as _),
+    ],
+};

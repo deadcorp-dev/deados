@@ -11,7 +11,7 @@ use deados_kernel::{
     graphics::{
         memory::{Pool, gpu::Backing},
         virtio::{
-            CHAINS, Command, Control, DISPLAY_WORDS, HEADER, REQUEST_WORDS, Registers, virgl,
+            CHAINS, Command, Control, HEADER, REPLY_WORDS, REQUEST_WORDS, Registers, Request, virgl,
         },
     },
     memory::PhysicalMemory,
@@ -22,14 +22,14 @@ const AVAIL: usize = 128;
 const USED: usize = 192;
 const REQUEST: usize = 320;
 const RESPONSE: usize = 384;
-const STRIDE: usize = 512;
+const STRIDE: usize = 1856;
 const _: () = {
     assert!(COUNT as usize * 16 <= AVAIL && AVAIL % 2 == 0);
     assert!(AVAIL + 6 + COUNT as usize * 2 <= USED && USED % 4 == 0);
     assert!(USED + 6 + COUNT as usize * 8 <= REQUEST);
     assert!(REQUEST + REQUEST_WORDS * 4 <= RESPONSE);
     assert!(2 * CHAINS <= COUNT as usize);
-    assert!(RESPONSE + DISPLAY_WORDS * 4 <= REQUEST + STRIDE);
+    assert!(RESPONSE + REPLY_WORDS * 4 <= REQUEST + STRIDE);
     assert!(REQUEST + CHAINS * STRIDE <= 4096);
 };
 
@@ -40,10 +40,21 @@ pub(super) struct Queue {
     base: u64,
     doorbell: u64,
     buffer: Pages,
-    timeout: u64,
+    hz: u64,
     control: Control,
     pub(super) profile: Profile,
     pub(super) cursor: virgl::CursorCache,
+}
+
+#[cold]
+fn report_timeout(ticket: u64, request: Request, elapsed: u64, hz: u64) {
+    use core::fmt::Write;
+    let mut serial = super::Serial::emergency();
+    let _ = write!(serial, "deados: VirtIO-GPU deadline fence={ticket:#x}");
+    if let Request::Virgl(opcode) = request {
+        let _ = write!(serial, " type={opcode:#x}");
+    }
+    let _ = writeln!(serial, " elapsed_ticks={elapsed} hz={hz}");
 }
 
 impl Queue {
@@ -53,7 +64,7 @@ impl Queue {
         registers: Registers,
         memory: &mut PhysicalMemory<'_>,
     ) -> Result<Self, &'static str> {
-        let timeout = Clock::calibrate_tsc()?;
+        let hz = Clock::calibrate_tsc()?;
         Ok(Self {
             pci,
             saved: pci.command(),
@@ -61,7 +72,7 @@ impl Queue {
             base: mapping.virtual_start(),
             doorbell: 0,
             buffer: Pool::reserve(memory, 1).ok_or("queue allocation")?,
-            timeout,
+            hz,
             control: Control::default(),
             profile: Profile::default(),
             cursor: Default::default(),
@@ -80,7 +91,7 @@ impl Queue {
             if done() {
                 return true;
             }
-            if ticks().wrapping_sub(start) >= self.timeout {
+            if ticks().wrapping_sub(start) >= self.hz {
                 break;
             }
             core::hint::spin_loop();
@@ -177,8 +188,7 @@ impl Queue {
 
     #[cfg(feature = "virgl-profile")]
     pub(super) fn report(&self) {
-        // The control timeout is one second at the PIT-calibrated TSC rate.
-        self.profile.report(self.timeout);
+        self.profile.report(self.hz);
     }
 
     pub(super) fn render(
@@ -228,7 +238,8 @@ impl Queue {
             self.profile.record(Stage::Encode, start);
         }
         let publish = draw.then(Start::now);
-        self.publish(slot, packet.physical(), n, None)?;
+        let request = Request::Virgl(words[0]);
+        self.publish(slot, packet.physical(), n, request)?;
         // Blits are serialized through flush completion. A failed
         // submission or a reset must never authorize a later cache hit.
         self.cursor = cursor;
@@ -255,8 +266,37 @@ impl Queue {
             core::slice::from_raw_parts_mut(bytes.as_mut_ptr().cast::<u32>(), bytes.len() / 4)
         };
         let n = encode(ticket, words).ok_or("frame command bounds")?;
-        self.publish(0, packet.physical(), n, None)?;
+        let request = Request::Virgl(words[0]);
+        self.publish(0, packet.physical(), n, request)?;
         self.finish().map(|_| ())
+    }
+
+    pub(super) fn compute(&mut self) -> Result<bool, &'static str> {
+        if let Some(ok) = self.control.compute() {
+            return Ok(ok);
+        }
+        let Some(at) = self.registers.capsets else {
+            return Ok(false);
+        };
+        // SAFETY: the aligned four-byte field is inside the mapped
+        // device configuration. No untrusted count sizes an allocation.
+        let count = unsafe { ((self.base + u64::from(at)) as *const u32).read_volatile() };
+        for index in 0..count.min(16) {
+            self.send(Command::CapsetInfo(index), 1, 1)?;
+            if let Some(caps) = self.control.capset() {
+                self.send(Command::VirglCaps2(caps), 1, 1)?;
+                return Ok(self.control.compute() == Some(true));
+            }
+        }
+        Ok(false)
+    }
+
+    /// Query once per queue for optional formats or mip filtering.
+    pub(super) fn formats(&mut self) -> Result<virgl::frame::Formats, &'static str> {
+        if self.control.formats().is_none() {
+            self.send(Command::VirglCaps, 1, 1)?;
+        }
+        self.control.formats().ok_or("missing virgl format masks")
     }
 
     /// On any error the caller must reset before reusing queue or backing.
@@ -300,7 +340,7 @@ impl Queue {
             slot,
             bus + (REQUEST + STRIDE * slot) as u64,
             count,
-            Some(command),
+            Request::Standard(command),
         )
     }
 
@@ -309,9 +349,9 @@ impl Queue {
         slot: usize,
         request: u64,
         count: usize,
-        command: Option<Command>,
+        kind: Request,
     ) -> Result<(), &'static str> {
-        let response = command.map_or(HEADER, Command::response_words);
+        let response = kind.command().map_or(HEADER, Command::response_words);
         let bus = self.buffer.physical();
         let base = crate::arch::physical::window::<u8>(bus);
         let ring = (self.control.available() % COUNT) as usize;
@@ -322,7 +362,7 @@ impl Queue {
             if self.register::<u8>(20).read_volatile() != 15 {
                 return Err("device lost");
             }
-            self.control.begin(slot, command, ticks())?;
+            self.control.begin(slot, kind, ticks())?;
             for (desc, address, len, flags, link) in [
                 (0, request, count, 1u16, head + 1),
                 (16, bus + (RESPONSE + STRIDE * slot) as u64, response, 2, 0),
@@ -352,10 +392,15 @@ impl Queue {
         let ring = (self.control.used() % COUNT) as usize;
         // SAFETY: the queue is pinned. Control validates the head and
         // length before the closure uses either to address a response.
-        let used = unsafe { base.add(USED + 2).cast::<u16>().read_volatile() };
-        if !self.control.ready(used, ticks(), self.timeout)? {
+        let ready = self.control.poll(
+            || unsafe { base.add(USED + 2).cast::<u16>().read_volatile() },
+            ticks,
+            self.hz,
+            |ticket, kind, age| report_timeout(ticket, kind, age, self.hz),
+        )?;
+        let Some(used) = ready else {
             return Ok(None);
-        }
+        };
         fence(Ordering::Acquire);
         let (head, len) = unsafe {
             let entry = base.add(USED + 4 + ring * 8).cast::<u32>();
@@ -390,12 +435,21 @@ impl Queue {
     }
 
     pub(super) fn finish(&mut self) -> Result<usize, &'static str> {
-        for _ in 0..50_000_000 {
-            if let Some(slot) = self.poll()? {
-                return Ok(slot);
+        // Poll throughput varies across hosts. A spin budget can detect
+        // a stopped clock but must not shorten a live fence's deadline.
+        let mut previous = ticks();
+        loop {
+            for _ in 0..50_000_000 {
+                if let Some(slot) = self.poll()? {
+                    return Ok(slot);
+                }
+                core::hint::spin_loop();
             }
-            core::hint::spin_loop();
+            let now = ticks();
+            if now == previous {
+                return Err("control clock stalled");
+            }
+            previous = now;
         }
-        Err("command timeout")
     }
 }

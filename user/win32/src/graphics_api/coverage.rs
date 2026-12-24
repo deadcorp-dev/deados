@@ -2,10 +2,8 @@
 //! standard x64 runtime uses the graphics service only on a ready driver.
 use deados_softgl::Coverage;
 
-#[cfg(target_arch = "x86_64")]
 #[path = "activity.rs"]
 mod activity;
-#[cfg(target_arch = "x86_64")]
 pub(crate) use activity::{report_batch, report_present};
 
 #[cfg(all(
@@ -17,7 +15,6 @@ mod window_cache;
 
 pub(crate) const GL: u8 = 0;
 pub(crate) const D3D9: u8 = 1;
-#[cfg(target_arch = "x86_64")]
 pub(crate) const D3D: u8 = 2;
 
 pub(crate) fn provider<const API: u8>() -> deados_softgl::CoverageSource {
@@ -45,10 +42,83 @@ pub(crate) fn provider<const API: u8>() -> deados_softgl::CoverageSource {
     source
 }
 
+/// VirGL exposes compute independently of the Gen6 rasterizer. A local
+/// source has its own completion sequence and cannot retire other paths.
+pub(crate) fn compute_words() -> Option<deados_softgl::CoverageSource> {
+    use deados_abi::graphics::COMPUTE_WORDS;
+    if crate::d3dkmt::call(COMPUTE_WORDS, &[]) != Ok(1) {
+        return None;
+    }
+    Some(deados_softgl::CoverageSource::default().with_words(virgl_words))
+}
+
+fn virgl_words(
+    base: u32,
+    operations: &[[u32; 2]; 8],
+    values: &[u32; 256],
+    second: Option<&[u32; 256]>,
+    result: &mut [u32; 256],
+) -> Option<u32> {
+    use deados_abi::{LabWordPair, LabWords, graphics::COMPUTE_WORDS};
+    let floating = operations[0][0] & 128 != 0;
+    let input = LabWordPair {
+        first: LabWords {
+            base,
+            operations: *operations,
+            values: *values,
+        },
+        second: second.copied().unwrap_or([0; 256]),
+    };
+    let src = &input as *const LabWordPair as u64;
+    let dst = result.as_mut_ptr() as u64;
+    crate::d3dkmt::call(
+        COMPUTE_WORDS,
+        &[
+            src as u32,
+            (src >> 32) as u32,
+            dst as u32,
+            (dst >> 32) as u32,
+            u32::from(second.is_some()),
+        ],
+    )
+    .ok()
+    .filter(|&v| v != 0)
+    // An overflow is a valid device completion. Discard the staged
+    // transform and replay it without retiring the compute context.
+    .filter(|_| {
+        !floating
+            || result
+                .iter()
+                .all(|&bits| bits & 0x7fff_ffff == 0 || f32::from_bits(bits).is_normal())
+    })
+}
+
+/// Distinguish a fully committed transform from a successful first tile.
+pub(crate) fn report_virgl_words(raw: bool, paired: bool, floating: bool) {
+    use core::sync::atomic::{AtomicU32, Ordering};
+    static REPORTED: AtomicU32 = AtomicU32::new(0);
+    let kind = usize::from(raw) + 2 * usize::from(paired) + 4 * usize::from(floating);
+    let labels: [&[u8]; 8] = [
+        b"VirGL compute structured\0",
+        b"VirGL compute raw\0",
+        b"VirGL compute paired structured\0",
+        b"VirGL compute paired raw\0",
+        b"VirGL compute float structured\0",
+        b"VirGL compute float raw\0",
+        b"VirGL compute float paired structured\0",
+        b"VirGL compute float paired raw\0",
+    ];
+    if REPORTED.fetch_or(1 << kind, Ordering::Relaxed) & (1 << kind) == 0 {
+        unsafe { crate::OutputDebugStringA(labels[kind].as_ptr().cast()) }
+    }
+}
+
 /// Record a word dispatch only after every tile and sequence was checked.
-#[cfg(target_arch = "x86_64")]
 pub(crate) fn report_words(_result: Option<()>, _paired: bool, _raw: bool, _floating: bool) {
-    #[cfg(any(feature = "gen6-coverage", feature = "reference-coverage"))]
+    #[cfg(all(
+        target_arch = "x86_64",
+        any(feature = "gen6-coverage", feature = "reference-coverage")
+    ))]
     let _ = tiles::report::<D3D, _>(
         _result,
         if _floating {
@@ -63,9 +133,11 @@ pub(crate) fn report_words(_result: Option<()>, _paired: bool, _raw: bool, _floa
     );
 }
 
-#[cfg(target_arch = "x86_64")]
 pub(crate) fn report_block_fetch(_completed: bool) {
-    #[cfg(any(feature = "gen6-coverage", feature = "reference-coverage"))]
+    #[cfg(all(
+        target_arch = "x86_64",
+        any(feature = "gen6-coverage", feature = "reference-coverage")
+    ))]
     let _ = tiles::report::<D3D, _>(_completed.then_some(()), 17);
 }
 

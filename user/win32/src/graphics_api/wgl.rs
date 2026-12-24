@@ -1,9 +1,15 @@
-//! One double-buffered generic window format. The drawable survives
+//! Double-buffered generic window formats. The drawable survives
 //! ReleaseDC and context deletion, and is retired by window destruction.
 use crate::{GetClientRect, GetCurrentThreadId, Handle, Rect, SetLastError, WindowFromDC};
 use alloc::vec::Vec;
 use deados_bindings::{PixelFormatDescriptor as Pfd, SrwLock};
 use deados_softgl::{Context, Surface};
+
+mod context;
+mod pixel_format;
+
+const FORMATS: i32 = 2;
+const D24S8: i32 = 2;
 
 struct Drawable {
     window: Handle,
@@ -11,6 +17,10 @@ struct Drawable {
 }
 struct Rendering {
     id: Handle,
+    // A group id outlives its first context. Exactly one member holds
+    // the object tables while the other members keep their own bindings.
+    group: Handle,
+    owner: bool,
     thread: u32,
     dc: Handle,
     window: Handle,
@@ -81,6 +91,12 @@ fn locked<T>(f: impl FnOnce(&mut Store, u32) -> T) -> T {
 }
 
 pub(super) fn command(cmd: deados_softgl::Command) {
+    grouped(|c, s| c.submit_grouped(s, cmd))
+}
+
+// A single call can submit a sequence of display lists. Hold the same
+// context and drawable through the entire sequence and its last batch.
+pub(super) fn grouped(submit: impl FnOnce(&mut Context, &mut Surface) -> bool) {
     with_store(|s, t| {
         let Some(c) = s.contexts.iter().position(|c| c.thread == t) else {
             return;
@@ -88,11 +104,12 @@ pub(super) fn command(cmd: deados_softgl::Command) {
         if s.pending.is_some_and(|p| p.owner != Some(c)) {
             s.resolve();
         }
+        s.activate(c);
         let context = &mut s.contexts[c];
         let Some(d) = s.draw.iter().position(|d| d.window == context.window) else {
             return;
         };
-        let pending = context.state.submit_grouped(&mut s.draw[d].surface, cmd);
+        let pending = submit(&mut context.state, &mut s.draw[d].surface);
         s.pending = pending.then_some(Pending {
             owner: Some(c),
             drawable: d,
@@ -137,7 +154,7 @@ pub(crate) fn remove_window(window: Handle) {
             .draw
             .iter()
             .find(|d| d.window == window)
-            .map(|d| d.surface.list_stats());
+            .map(|d| (d.surface.list_stats(), d.surface.list_device_stats()));
         s.draw.retain(|d| d.window != window);
         stats
     });
@@ -155,29 +172,32 @@ pub(crate) fn remove_window(window: Handle) {
             promotions,
             demotions,
             textures,
+            snapshots,
             failed,
+            directional,
         } = frames;
         if line.try_reserve(256).is_ok()
             && write!(
                 &mut line,
                 "Device frames presents={presents} direct={direct} submits={submits} triangles={triangles} \
                  clears={clears} reads={reads} promotions={promotions} demotions={demotions} \
-                 textures={textures} failed={failed}\0"
+                 textures={textures} failed={failed} snapshots={snapshots} directional={directional}\0"
             )
             .is_ok()
         {
             unsafe { crate::OutputDebugStringA(line.as_ptr()) }
         }
     }
-    if let Some((assembled, reused, vertices)) = stats
+    if let Some(((assembled, reused, vertices), (reads, swaps, replays))) = stats
         && assembled + reused != 0
     {
         use core::fmt::Write;
         let mut line = alloc::string::String::new();
-        if line.try_reserve(128).is_ok()
+        if line.try_reserve(256).is_ok()
             && write!(
                 &mut line,
-                "VirGL lists assembled={assembled} reused={reused} skipped_vertices={vertices}\0"
+                "VirGL lists assembled={assembled} reused={reused} skipped_vertices={vertices} \
+                 resident_reads={reads} resident_swaps={swaps} object_replays={replays}\0"
             )
             .is_ok()
         {
@@ -208,6 +228,7 @@ pub(super) fn delete_objects(f: impl FnOnce(&mut Context)) {
         {
             s.resolve();
         }
+        s.activate(c);
         f(&mut s.contexts[c].state);
     })
 }
@@ -225,15 +246,18 @@ pub(super) fn texture_update(upload: bool, f: impl FnOnce(&mut Context)) {
         {
             s.resolve();
         }
+        s.activate(c);
         f(&mut s.contexts[c].state);
     })
 }
 
 pub(super) fn current<T: Default>(f: impl FnOnce(&mut Context, &mut Surface) -> T) -> T {
     locked(|s, t| {
-        let Some(c) = s.contexts.iter_mut().find(|c| c.thread == t) else {
+        let Some(index) = s.contexts.iter().position(|c| c.thread == t) else {
             return T::default();
         };
+        s.activate(index);
+        let c = &mut s.contexts[index];
         let Some(d) = s.draw.iter_mut().find(|d| d.window == c.window) else {
             return T::default();
         };
@@ -285,7 +309,8 @@ pub unsafe extern "system" fn ChoosePixelFormat(dc: Handle, p: *const Pfd) -> i3
     {
         return fail(2000);
     }
-    1
+    // Keep the original depth-only format unless stencil is requested.
+    if p.stencil_bits != 0 { D24S8 } else { 1 }
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn DescribePixelFormat(
@@ -298,16 +323,21 @@ pub unsafe extern "system" fn DescribePixelFormat(
         return fail(6);
     }
     if out.is_null() {
-        return 1;
+        return FORMATS;
     }
-    if index != 1 {
+    if !(1..=FORMATS).contains(&index) {
         return fail(2000);
     }
     if bytes < 40 {
         return fail(87);
     }
+    unsafe { out.write_unaligned(format_descriptor(index)) };
+    FORMATS
+}
+
+fn format_descriptor(index: i32) -> Pfd {
     // PFD_DOUBLEBUFFER | DRAW_TO_WINDOW | SUPPORT_OPENGL | GENERIC_FORMAT | SWAP_COPY
-    let p = Pfd {
+    Pfd {
         size: 40,
         version: 1,
         flags: 0x465,
@@ -317,11 +347,10 @@ pub unsafe extern "system" fn DescribePixelFormat(
         green_bits: 8,
         green_shift: 8,
         blue_bits: 8,
-        depth_bits: 32,
+        depth_bits: if index == D24S8 { 24 } else { 32 },
+        stencil_bits: if index == D24S8 { 8 } else { 0 },
         ..Pfd::default()
-    };
-    unsafe { out.write_unaligned(p) };
-    1
+    }
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn GetPixelFormat(dc: Handle) -> i32 {
@@ -329,11 +358,16 @@ pub unsafe extern "system" fn GetPixelFormat(dc: Handle) -> i32 {
     if w == 0 {
         return fail(6);
     }
-    locked(|s, _| i32::from(s.draw.iter().any(|d| d.window == w)))
+    locked(|s, _| {
+        s.draw
+            .iter()
+            .find(|d| d.window == w)
+            .map_or(0, |d| if d.surface.window_stencil() { D24S8 } else { 1 })
+    })
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn SetPixelFormat(dc: Handle, index: i32, _: *const Pfd) -> i32 {
-    if index != 1 {
+    if !(1..=FORMATS).contains(&index) {
         return fail(2000);
     }
     let w = window(dc);
@@ -347,15 +381,14 @@ pub unsafe extern "system" fn SetPixelFormat(dc: Handle, index: i32, _: *const P
         if s.draw.try_reserve(1).is_err() {
             return fail(8);
         }
-        let mut surface = Surface::default();
+        let mut surface = Surface::window(index == D24S8);
         surface.set_coverage_provider(super::coverage::provider::<{ super::coverage::GL }>());
-        // Batched display lists keep their transport. Retained device
-        // frames take the triangles that would otherwise need the CPU.
-        #[cfg(all(
-            target_arch = "x86_64",
-            not(any(feature = "reference-coverage", feature = "gen6-coverage"))
-        ))]
-        super::triangles::install(&mut surface);
+        // The list transport has a float depth plane and no stencil.
+        // Packed windows use the retained frame path for lists too.
+        #[cfg(not(any(feature = "reference-coverage", feature = "gen6-coverage")))]
+        if index != D24S8 {
+            super::triangles::install(&mut surface);
+        }
         #[cfg(not(any(feature = "reference-coverage", feature = "gen6-coverage")))]
         if super::frame::available() {
             surface.enable_device(&super::frame::API);
@@ -371,10 +404,7 @@ pub unsafe extern "system" fn SwapBuffers(dc: Handle) -> i32 {
         return fail(6);
     }
     with_store(|s, _| {
-        #[cfg(all(
-            target_arch = "x86_64",
-            not(any(feature = "reference-coverage", feature = "gen6-coverage"))
-        ))]
+        #[cfg(not(any(feature = "reference-coverage", feature = "gen6-coverage")))]
         if let Some(Pending {
             owner: Some(c),
             drawable: d,
@@ -400,25 +430,38 @@ pub unsafe extern "system" fn SwapBuffers(dc: Handle) -> i32 {
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn wglCreateContext(dc: Handle) -> Handle {
+    create_context(dc, 0)
+}
+
+fn create_context(dc: Handle, share: Handle) -> Handle {
     let w = window(dc);
     if w == 0 {
         return fail(6) as Handle;
     }
     locked(|s, _| {
-        if !s.draw.iter().any(|d| d.window == w) {
+        let Some(drawable) = s.draw.iter().find(|d| d.window == w) else {
             return fail(2000) as Handle;
-        }
+        };
         let id = s.next;
+        let group = if share == 0 {
+            id
+        } else if let Some(c) = s.contexts.iter().find(|c| c.id == share) {
+            c.group
+        } else {
+            return fail(6) as Handle;
+        };
         if id == Handle::MAX || s.contexts.try_reserve(1).is_err() {
-            return fail(8) as Handle;
+            return fail(1450) as Handle;
         }
         s.next += 1;
         s.contexts.push(Rendering {
             id,
+            group,
+            owner: share == 0,
             thread: 0,
             dc: 0,
             window: 0,
-            state: Context::new(0, 0),
+            state: Context::window(0, 0, drawable.surface.window_stencil()),
             initialized: false,
         });
         id
@@ -446,20 +489,25 @@ pub unsafe extern "system" fn wglMakeCurrent(dc: Handle, id: Handle) -> i32 {
         let Some((width, height)) = dimensions else {
             return fail(6);
         };
-        let Some(c) = s.contexts.iter_mut().find(|c| c.id == id) else {
+        let Some(index) = s.contexts.iter().position(|c| c.id == id) else {
             return fail(6);
         };
-        if c.thread != 0 {
+        if s.contexts[index].thread != 0 {
             return fail(170);
         }
         let Some(d) = s.draw.iter_mut().find(|d| d.window == w) else {
             return fail(2000);
         };
+        if !s.contexts[index].state.compatible(&d.surface) {
+            return fail(2000);
+        }
         if !d.surface.resize(width, height) {
             return fail(8);
         }
+        s.activate(index);
+        let c = &mut s.contexts[index];
         if !c.initialized {
-            c.state = Context::new(width, height);
+            c.state.initial_dimensions(width, height);
             c.initialized = true
         }
         c.dc = dc;
@@ -478,8 +526,9 @@ pub unsafe extern "system" fn wglDeleteContext(id: Handle) -> i32 {
             return fail(170);
         }
         s.unbind();
+        s.retire(i);
         s.contexts.swap_remove(i);
-        // Release the device copies of the context's textures.
+        // Submit queued work before retiring device copies of unreferenced textures.
         deados_softgl::flush_device();
         1
     })
@@ -511,7 +560,10 @@ pub unsafe extern "system" fn wglGetProcAddress(name: *const u8) -> usize {
         return fail(6) as usize;
     }
     let key = unsafe { core::ffi::CStr::from_ptr(name.cast()) }.to_bytes();
-    super::programmable::address(key).unwrap_or_else(|| fail(127) as usize)
+    context::address(key)
+        .or_else(|| pixel_format::address(key))
+        .or_else(|| super::programmable::address(key))
+        .unwrap_or_else(|| fail(127) as usize)
 }
 
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]

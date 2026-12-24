@@ -2,8 +2,8 @@
 //! the nearest fragment across lists wins exactly when it also passes against
 //! the drawable. All other state combinations use immediate rasterization.
 use super::{Surface, Vertex};
-use crate::{CULL, Command, Context, DEPTH, LIGHT0, LIGHTING, NORMALIZE, state::DITHER};
-use crate::{ListTexture, LitGroup, display_list::Plan, state::TEXTURE};
+use crate::{CULL, Command, Context, DEPTH, LIGHTING, NORMALIZE, state::DITHER};
+use crate::{ListTexture, LitGroup, display_list::Plan};
 mod buffers;
 mod lighting;
 use alloc::vec::Vec;
@@ -39,6 +39,9 @@ pub(super) struct Batch {
     assembled: u64,
     reused: u64,
     skipped_vertices: u64,
+    resident_reads: u64,
+    resident_swaps: u64,
+    object_replays: u64,
 }
 
 impl Batch {
@@ -224,11 +227,15 @@ impl Batch {
         let Some(submit) = self.submit else {
             return false;
         };
-        self.with_projected(c, |v, t, groups, buffer, out| {
+        let mut resident = false;
+        let accepted = self.with_projected(c, |v, t, groups, buffer, out| {
+            resident = buffer.is_some();
             submit(v, size, t, groups, buffer, out)
         }) && self.samples[self.samples.len() / 2..]
             .iter()
-            .all(|&z| z <= 1f32.to_bits())
+            .all(|&z| z <= 1f32.to_bits());
+        self.resident_reads += u64::from(accepted && resident);
+        accepted
     }
 }
 
@@ -259,10 +266,13 @@ impl Surface {
             return false;
         }
         let size = [self.width, self.height];
+        let mut resident = false;
         let accepted = self.batch.with_projected(c, |v, t, groups, buffer, _| {
+            resident = buffer.is_some();
             submit(v, size, t, groups, buffer)
         });
         if accepted {
+            self.batch.resident_swaps += u64::from(resident);
             self.batch.presented = Some(sampler);
         }
         accepted
@@ -288,7 +298,7 @@ impl Surface {
     pub fn finish_independent_swap(&mut self) {
         assert!(self.independent_swap());
         let mut replay = Context::new(self.width, self.height);
-        replay.flags |= CULL | DEPTH | LIGHT0 | LIGHTING | NORMALIZE;
+        replay.flags |= CULL | DEPTH | LIGHTING | NORMALIZE;
         self.finish_list_batch(&mut replay);
     }
 
@@ -343,6 +353,16 @@ impl Surface {
         )
     }
 
+    /// A cache hit skips assembly even when the device later rejects the
+    /// draw. Count successful handle submissions and CPU replays separately.
+    pub fn list_device_stats(&self) -> (u64, u64, u64) {
+        (
+            self.batch.resident_reads,
+            self.batch.resident_swaps,
+            self.batch.object_replays,
+        )
+    }
+
     pub(crate) fn reused_list(&self) -> bool {
         self.batch.cached != 0
     }
@@ -365,8 +385,21 @@ impl Surface {
             || c.primitive != 0
             || c.programs.active().is_some()
             || c.queries.samples_active()
-            || c.flags & !(CULL | DEPTH | LIGHT0 | LIGHTING | NORMALIZE | DITHER | TEXTURE) != 0
-            || c.flags & TEXTURE != 0 && c.textures.list_texture(&[]).is_none()
+            || c.flags
+                & !(CULL
+                    | DEPTH
+                    | LIGHTING
+                    | NORMALIZE
+                    | DITHER
+                    | crate::state::MULTISAMPLE
+                    | crate::state::SAMPLE_COVERAGE
+                    | crate::state::SAMPLE_MASK
+                    | crate::state::ALPHA_TO_COVERAGE
+                    | crate::state::ALPHA_TO_ONE)
+                != 0
+            || c.textures.fixed_mask() > 1
+            || c.legacy.generate[0] != 0
+            || c.textures.fixed_mask() == 1 && c.textures.list_texture(&[]).is_none()
             || c.flags & DEPTH == 0
             || !c.state.depth_mask
             || c.state.depth_func != 0x201
@@ -402,7 +435,9 @@ impl Surface {
                 .map(|g| (g, plan))
         });
         if b.collecting {
-            if b.textured != (c.flags & TEXTURE != 0) || group.is_some() != !b.groups.is_empty() {
+            if b.textured != (c.textures.fixed_mask() != 0)
+                || group.is_some() != !b.groups.is_empty()
+            {
                 return false;
             }
             if let Some((group, plan)) = group {
@@ -413,7 +448,7 @@ impl Surface {
             }
             return true;
         }
-        b.textured = c.flags & TEXTURE != 0;
+        b.textured = c.textures.fixed_mask() != 0;
         if b.textured
             && (b.uv.try_reserve_exact(b.limit).is_err()
                 || b.coords
@@ -494,6 +529,7 @@ impl Surface {
                 }
             }
         } else if !self.batch.groups.is_empty() {
+            self.batch.object_replays += 1;
             self.batch.materialize();
             self.replay_objects(c);
         } else {

@@ -5,6 +5,10 @@ use core::ops::Range;
 
 pub(super) struct Declaration {
     pub name: String,
+    pub instance: Option<String>,
+    pub array: usize,
+    pub stride: usize,
+    pub binding: Option<usize>,
     pub layout: (bool, bool),
     pub bytes: usize,
     pub globals: Range<usize>,
@@ -17,6 +21,10 @@ pub(super) struct Field {
 }
 
 impl Field {
+    fn stride(self, ty: u32) -> usize {
+        16 * if self.row { width(ty) } else { cols(ty) }
+    }
+
     pub(super) fn place(v: Value, row: bool, end: &mut usize) -> Result<Self> {
         // std140 arrays and each row/column of a matrix have a vec4
         // stride. A standalone vec3 can share its last word with a scalar.
@@ -27,21 +35,27 @@ impl Field {
             4 * v.width().next_power_of_two()
         };
         let offset = end.next_multiple_of(alignment);
-        *end = offset + if padded { 16 * v.size() } else { 4 * v.width() };
+        let field = Self {
+            offset,
+            row: row && cols(v.ty) > 1,
+        };
+        *end = offset
+            + if padded {
+                field.stride(v.ty) * v.array.max(1)
+            } else {
+                4 * v.width()
+            };
         if *end > BLOCK_BYTES {
             return Err("uniform block size limit");
         }
-        Ok(Self {
-            offset,
-            row: row && cols(v.ty) > 1,
-        })
+        Ok(field)
     }
 
     fn upload(self, u: &Uniform, bytes: &[u8], dst: &mut [V]) -> Option<()> {
         let n = width(u.ty);
         let columns = cols(u.ty);
         for (reg, out) in dst.iter_mut().enumerate() {
-            let base = self.offset + (reg / columns) * columns * 16;
+            let base = self.offset + (reg / columns) * self.stride(u.ty);
             let col = reg % columns;
             let mut value = [0.; 4];
             for (row, v) in value[..n].iter_mut().enumerate() {
@@ -53,7 +67,6 @@ impl Field {
                     };
                 let bits = u32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?);
                 *v = match u.ty {
-                    INT => bits as i32 as f32,
                     BOOL => u32::from(bits != 0) as f32,
                     _ => f32::from_bits(bits),
                 };
@@ -71,6 +84,15 @@ pub(super) struct Block {
     members: Range<usize>,
     referenced: [bool; 2],
     binding: usize,
+    array: usize,
+    instanced: bool,
+    register_offset: usize,
+}
+
+impl Block {
+    fn matches(&self, name: &str) -> bool {
+        self.name == name || self.name.strip_suffix("[0]") == Some(name)
+    }
 }
 
 pub(super) fn link(stages: [&Code; 2], uniforms: &mut Vec<Uniform>) -> Result<Vec<Block>> {
@@ -79,8 +101,16 @@ pub(super) fn link(stages: [&Code; 2], uniforms: &mut Vec<Uniform>) -> Result<Ve
         for decl in &code.blocks {
             let fields = &code.globals[decl.globals.clone()];
             let used = fields.iter().any(|g| g.used);
-            if let Some(b) = blocks.iter_mut().find(|b| b.name == decl.name) {
+            let count = decl.array.max(1);
+            if let Some(i) = blocks.iter().position(|b| b.matches(&decl.name)) {
+                let b = &blocks[i];
                 if b.layout != decl.layout
+                    || b.instanced != decl.instance.is_some()
+                    || b.array != decl.array
+                    || blocks[i..i + count]
+                        .iter()
+                        .enumerate()
+                        .any(|(j, b)| b.binding != decl.binding.map_or(0, |base| base + j))
                     || b.bytes != decl.bytes
                     || b.members.len() != fields.len()
                 {
@@ -97,7 +127,9 @@ pub(super) fn link(stages: [&Code; 2], uniforms: &mut Vec<Uniform>) -> Result<Ve
                     }
                     u.regs[stage] = Some(g.val.at);
                 }
-                b.referenced[stage] = used;
+                for b in &mut blocks[i..i + count] {
+                    b.referenced[stage] = used;
+                }
                 continue;
             }
             let start = uniforms.len();
@@ -125,14 +157,26 @@ pub(super) fn link(stages: [&Code; 2], uniforms: &mut Vec<Uniform>) -> Result<Ve
             }
             let mut referenced = [false; 2];
             referenced[stage] = used;
-            blocks.push(Block {
-                name: decl.name.clone(),
-                layout: decl.layout,
-                bytes: decl.bytes,
-                members: start..uniforms.len(),
-                referenced,
-                binding: 0,
-            });
+            // The first instance owns the reflected member indices. Each
+            // array element has its own mutable buffer binding and storage.
+            for i in 0..count {
+                let name = if decl.array == 0 {
+                    decl.name.clone()
+                } else {
+                    alloc::format!("{}[{i}]", decl.name)
+                };
+                blocks.push(Block {
+                    name,
+                    layout: decl.layout,
+                    bytes: decl.bytes,
+                    members: start..uniforms.len(),
+                    referenced,
+                    binding: decl.binding.map_or(0, |base| base + i),
+                    array: decl.array,
+                    instanced: decl.instance.is_some(),
+                    register_offset: decl.stride * i,
+                });
+            }
         }
     }
     Ok(blocks)
@@ -150,6 +194,7 @@ impl Executable {
                 for (&at, stage) in u.regs.iter().zip(&self.stages) {
                     if let Some(at) = at {
                         let mut machine = stage.state.borrow_mut();
+                        let at = at + block.register_offset;
                         let dst = machine.r.get_mut(at..at + u.count * cols(u.ty))?;
                         field.upload(u, bytes, dst)?;
                     }
@@ -162,11 +207,15 @@ impl Executable {
 
 impl Programs {
     pub fn block_index(&mut self, id: u32, name: &str) -> Gl<u32> {
+        let p = self.program(id)?;
+        if p.linked && p.compute.is_some() {
+            return Ok(u32::MAX);
+        }
         Ok(self
             .executable(id)?
             .blocks
             .iter()
-            .position(|b| b.name == name)
+            .position(|b| b.matches(name))
             .map_or(u32::MAX, |i| i as u32))
     }
     pub fn bind_block(&mut self, id: u32, index: u32, binding: u32) -> Gl<()> {
@@ -223,7 +272,7 @@ impl Programs {
     }
 
     pub fn uniform_index(&mut self, id: u32, name: &str) -> Gl<u32> {
-        let uniforms = &self.executable(id)?.uniforms;
+        let uniforms = self.program(id)?.uniforms()?;
         Ok(uniforms
             .iter()
             .position(|u| u.name == name || u.name.strip_suffix("[0]") == Some(name))
@@ -232,8 +281,8 @@ impl Programs {
 
     pub fn uniform_info(&mut self, id: u32, index: u32, key: u32) -> Gl<i32> {
         let u = self
-            .executable(id)?
-            .uniforms
+            .program(id)?
+            .uniforms()?
             .get(index as usize)
             .ok_or(INVALID_VALUE)?;
         Ok(match key {
@@ -242,9 +291,9 @@ impl Programs {
             0x8a39 => u.name.len() as i32 + 1,
             0x8a3a => u.field.map_or(-1, |(i, _)| i as i32),
             0x8a3b => u.field.map_or(-1, |(_, f)| f.offset as i32),
-            0x8a3c => u.field.map_or(-1, |_| {
+            0x8a3c => u.field.map_or(-1, |(_, f)| {
                 if u.name.ends_with("[0]") {
-                    16 * cols(u.ty) as i32
+                    f.stride(u.ty) as i32
                 } else {
                     0
                 }

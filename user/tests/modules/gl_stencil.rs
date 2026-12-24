@@ -89,7 +89,7 @@ pub(super) unsafe fn verify(check: &mut impl FnMut(&str, bool)) {
         );
         check(
             "ds_types",
-            attached(ST, 0x8211) == 0x8c17 && attached(0x8d00, 0x8211) == 0x8c17,
+            attached(ST, 0x8211) == 0x1405 && attached(0x8d00, 0x8211) == 0x8c17,
         );
         glViewport(0, 0, 64, 64);
         glDisable(0xb44);
@@ -226,7 +226,7 @@ pub(super) unsafe fn verify(check: &mut impl FnMut(&str, bool)) {
         );
         check(
             "ds_float_types",
-            attached(0x8d00, 0x8211) == 0x1406 && attached(ST, 0x8211) == 0x1406,
+            attached(0x8d00, 0x8211) == 0x1406 && attached(ST, 0x8211) == 0x1405,
         );
         glStencilFuncSeparate(0x402, 0x207, 123, 255);
         check("ds_invalid_face", glGetError() == 0x500 && get(0xb97) == 0);
@@ -251,7 +251,7 @@ pub(super) unsafe fn verify(check: &mut impl FnMut(&str, bool)) {
                 && get(0xd56) == 0
                 && glGetError() == 0,
         );
-        check("ds_s8_type", attached(ST, 0x8211) == 0x8c17);
+        check("ds_s8_type", attached(ST, 0x8211) == 0x1405);
         glDeleteFramebuffers(2, frames.as_ptr());
         glDeleteRenderbuffers(4, rb.as_ptr());
         check(

@@ -149,6 +149,20 @@ fn packed(fvf: u32) -> Result<[VertexElement; MAX + 1], i32> {
     Ok(elements)
 }
 
+#[cfg(target_arch = "x86")]
+pub(super) fn legacy_format(fvf: u32) -> Option<Format> {
+    // D3DFVF_LVERTEX reserves one DWORD where the later FVF has PSIZE.
+    // The fixed-function fetch skips that word. Weighted and XYZW
+    // positions do not have a supported D3D7 transform here.
+    if !matches!(fvf & 0xf00f, 2 | 4) {
+        return None;
+    }
+    packed(fvf)
+        .and_then(LayoutData::parse)
+        .ok()
+        .map(|d| d.format)
+}
+
 impl LayoutData {
     fn parse(elements: [VertexElement; MAX + 1]) -> Result<Self, i32> {
         let mut format = Format::default();

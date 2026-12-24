@@ -21,7 +21,7 @@ enum Kind {
     One,
     Input(u16, u8),
     Vary(u8, u8),
-    Texture(u16),
+    Texture(u16, bool),
     Channel,
     Select,
     Test(Builtin),
@@ -168,12 +168,7 @@ fn map1(a: &Row, f: impl Fn(F4) -> F4) -> Row {
 }
 #[inline]
 fn map2(a: &Row, b: &Row, f: impl Fn(F4, F4) -> F4) -> Row {
-    [
-        f(a[0], b[0]),
-        f(a[1], b[1]),
-        f(a[2], b[2]),
-        f(a[3], b[3]),
-    ]
+    [f(a[0], b[0]), f(a[1], b[1]), f(a[2], b[2]), f(a[3], b[3])]
 }
 #[inline]
 fn map3(a: &Row, b: &Row, c: &Row, f: impl Fn(F4, F4, F4) -> F4) -> Row {
@@ -244,11 +239,14 @@ impl Runner<'_> {
                     let fz = F4::splat(z);
                     [0, 1, 2, 3].map(|g| (w0[g] * fx + w1[g] * fy + w2[g] * fz) * scale[g])
                 }
-                Texture(unit) => {
+                Texture(unit, line) => {
                     let u = r[a];
-                    let v = r[b];
-                    let Some(tex) = textures.sampler_at(self.params.r[unit as usize][0] as usize)
-                    else {
+                    let v = if line { splat_row(0.5) } else { r[b] };
+                    let binding = crate::texture::TextureUnit {
+                        unit: self.params.r[unit as usize][0] as usize,
+                        line,
+                    };
+                    let Some(tex) = textures.sampler_at(binding) else {
                         let zero = splat_row(0.);
                         r[d] = zero;
                         r[d + 1] = zero;
@@ -262,7 +260,11 @@ impl Runner<'_> {
                     }
                     let [w, h] = tex.size();
                     let du = tri.gradient(&scale, &u, plan[a].kind);
-                    let dv = tri.gradient(&scale, &v, plan[b].kind);
+                    let dv = if line {
+                        [splat_row(0.); 2]
+                    } else {
+                        tri.gradient(&scale, &v, plan[b].kind)
+                    };
                     let ua = row_array(&u);
                     let va = row_array(&v);
                     let dux = row_array(&du[0]);

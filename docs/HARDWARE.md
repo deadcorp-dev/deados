@@ -792,17 +792,19 @@ activation the guest can reclaim the queue page and color buffer only
 after confirmed reset. See the [guest checks](audits/graphics.md#virtio-gpu-2d-scanout).
 
 **VirtIO-GPU with VirGL** adds triangle rendering for selected OpenGL and
-x64 Direct3D 10, 10.1 and 11 draws. Eligible OpenGL display lists and
+Direct3D 10, 10.1 and 11 draws on x86 and x64. Eligible [OpenGL display
+lists](audits/ioquake3.md#immutable-textures-and-display-lists) and
 windowed DXGI swaps share the direct scanout and cursor paths. Direct3D
 can retain color and depth across submissions and blit the fenced color
 to an unobstructed client. DXGI can leave [unrelated desktop damage](audits/d3d11.md#disjoint-desktop-damage)
 queued while presenting. WGL still needs a clean desktop at `EndPaint`.
 Other fixed-function OpenGL triangles, such as vertex arrays in games,
-and GLSL triangles that reduce to a fixed combine use [retained device frames](../user/CONTRACTS.md#graphics-kernel-and-gdi32-thunks):
-the host keeps color and depth between swaps, and each swap reads
-color back once. The frame interface is device independent: the
-EliteBook's [Intel render engine](#gen6-retained-frames) serves the
-same streams.
+and GLSL triangles that reduce to a fixed combine use [retained device
+frames](../user/CONTRACTS.md#graphics-kernel-and-gdi32-thunks). The host
+keeps color and depth between swaps. Eligible frames can reach the
+display directly. Other swaps read color back for GDI presentation.
+The EliteBook's [Intel render engine](#gen6-retained-frames) uses
+the same frame interface.
 Use QEMU's [GL backend](https://www.qemu.org/docs/master/system/devices/virtio/virtio-gpu.html)
 with matching SDL and OpenGL modules and virglrenderer. The following
 launches a live guest from the repo root in Linux or Debian WSL.
@@ -827,6 +829,14 @@ geometry can be in flight. Each slot has a command packet, a descriptor
 chain and separate color and depth targets. The second slot adds
 128 KiB of guest command storage and 1 MiB of guest color backing.
 Its depth target stays on the host.
+
+[Retained frame presentation](audits/d3d11.md#large-retained-windows)
+drains those slots before copying the client color. Clients up to
+512 by 512 use the second color target. A larger client uses a separate
+BGRA image and guest backing reserved on first use. Both dimensions are
+bounded by the screen and 2,048 pixels. This costs 3 MiB of guest RAM
+on a 1,024 by 768 desktop and at most 16 MiB. The driver keeps the
+backing through device reset.
 
 On an idle queue the driver submits a registered draw and its blit
 together. An overlapping frame renders offscreen. The scheduler checks each
@@ -878,17 +888,21 @@ resource changes and shutdown still drain outstanding work.
 
 The desktop updates glyph pixels outside the client with separate
 2D transfers on each side so their bounds cannot cross a corner.
-These transfers remain synchronous. A staged paint still requires
-a 21-pixel clearance at both endpoints to avoid a restore. Shutdown
+These transfers remain synchronous. While a [new paint is staged](audits/graphics.md#cursor-movement-during-a-staged-paint)
+for the same owner, window and region, the cursor keeps using the
+previously published color. Without a published frame a staged paint
+requires 21-pixel clearance at both endpoints to avoid a restore. Shutdown
 reports retained input, input barriers, cursor requests, submissions,
 retirements, waits, vertex uploads and pixels copied to erase old glyphs.
 
 The driver keeps vertex and index buffers across frames. WGL can
 register immutable object geometry and submit its process-owned handle
-with updated matrices and lighting.
-SoftGL compiles eligible lists and reuses their registered draw ranges
-on subsequent frames. At window destruction WGL reports list assembly,
-reuse and the number of vertices skipped. Textures can also stay
+with updated matrices and lighting. The vertex shader evaluates
+[up to eight directional lights](audits/ioquake3.md#directional-lights-on-resident-geometry)
+for eligible lists. SoftGL compiles these lists and reuses their
+registered draw ranges on subsequent frames. At window destruction
+WGL reports list assembly, reuse, skipped vertices, successful
+resident readbacks, accepted swaps and object replays. Textures can also stay
 registered across filter and wrap changes. WGL saves the sampler
 used for each successful swap so switching textures before a full
 clear can skip color and depth readback. An untextured swap of lit
@@ -924,6 +938,68 @@ frames, checks cursor ordering and verifies distinct colors in the
 two targets. If a probe or
 scanout attachment fails, the driver
 resets the device and starts a fresh 2D queue.
+
+The driver gives each fenced [VirGL submission](audits/graphics.md#virgl-submission-deadlines)
+two seconds. Resource, transfer, scanout and other control requests
+keep their one-second deadlines. Before reporting a timeout the driver
+checks the used ring again. A timeout alone never releases the packet
+or permits reuse of its descriptor chain.
+
+Direct3D 11, Direct3D 12 and [OpenGL compute](audits/ioquake3.md#opengl-compute-dispatch)
+can submit [buffer transforms](audits/d3d11.md#virgl2-compute-dispatch)
+on x64 and x86. The CPU maps [three-dimensional Direct3D 12 grids](audits/d3d12.md#three-dimensional-compute-on-virgl2)
+to the same linear packets. The driver queries the VirGL2 capset on demand.
+It needs shader storage, memory barriers and a work group with 256
+threads along X. Each dispatch uses a compute sub-context and a private
+4 KiB buffer. Every result must carry the current completion sequence.
+The driver accepts integer chains and [binary32 addition and multiplication](audits/d3d11.md#virgl2-floating-point-compute).
+When the capability is absent the runtime keeps the CPU path.
+
+The first optional format or mipmapped texture request queries the
+VirGL v1 capabilities. When texture LOD queries are available, the
+[frame shader](audits/d3d12.md#virgl-mip-filtering) can interpolate
+between two explicitly selected levels for direct samples and color
+modulation. This includes [OpenGL sampler objects](audits/ioquake3.md#sampler-objects)
+with a signed LOD bias. The shader clamps the biased level to the
+[sampler limits](audits/d3d11.md#sampler-lod-limits) before selecting
+the two levels. It uses the [same spatial filter for both samples](audits/d3d11.md#device-minification-and-magnification)
+even when the lower level is zero. Native VirGL filters receive the limits
+in sampler state.
+The Gen6 backend bounds both limits by the last uploaded mip and encodes
+them in the sampler's U4.6 fields.
+The [sampler border](audits/d3d11.md#sampler-border-colors) uses four
+linear RGBA components on VirGL. The Gen6 backend accepts only zero.
+Clients check this before recording a draw. Gen6 also rejects a
+nonzero border during stream validation before touching the engine.
+[Mirror-once addressing](audits/d3d11.md#mirror-once-addressing)
+uses the Gen6 normalized sampler and a coordinate limit in the VirGL
+fragment shader. Only VirGL supports the linear GL_CLAMP limit.
+The [fragment color product](audits/d3d11.md#fragment-color-products)
+uses the four texture coordinate components for a second perspective
+RGBA input. It accepts no texture, sampler state or fog. VirGL multiplies
+both inputs in the fragment shader before blending.
+[Two-texture draws](audits/d3d11.md#two-texture-draws) use STRQ as
+two UV pairs. With fog disabled, the fog word holds the second handle.
+Both handles must belong to the submitting process. VirGL and
+[Gen6](audits/d3d11.md#independent-samplers-on-gen6) can bind
+[independent samplers](audits/d3d11.md#independent-samplers) with
+separate wrap modes, mirror-once axes, filters, biases and mip limits.
+VirGL also accepts [different border colors](audits/d3d11.md#independent-addressing-on-two-textures).
+Gen6 requires transparent black on both units. Older streams use
+the same settings for both units.
+[Encoded color textures](audits/d3d11.md#virgl-srgb-sampling) require
+R8G8B8A8_SRGB. [BC4 and BC5 sampling](audits/d3d11.md#virgl-bc4-and-bc5-sampling)
+in Direct3D 10, 10.1, 11 and [Direct3D 12](audits/d3d12.md#bc4-and-bc5-textures)
+shares the [OpenGL RGTC](audits/ioquake3.md#rgtc-textures) decoder.
+After CPU decoding the device samples R16G16_UNORM for unsigned data
+and R32G32_FLOAT for signed data. The [D3D10 through D3D11](audits/d3d11.md#virgl-r16-and-r32-sampling)
+and [D3D12](audits/d3d12.md#r16-and-r32-textures) texture paths also
+use those samplers for one or two UNORM16 or binary16 channels and
+for single-channel binary32. Both [Direct3D 10 and 11](audits/d3d11.md#virgl-packed-and-rgba16-sampling)
+and [Direct3D 12](audits/d3d12.md#packed-and-rgba16-textures) can upload
+R16G16B16A16_UNORM, R16G16B16A16_FLOAT, R10G10B10A2_UNORM and
+R11G11B10_FLOAT unchanged. A missing sampler format keeps only the
+draws that require it in software.
 The existing compositor handles occlusion, scaling and the cursor. The
 [provider contract](../user/CONTRACTS.md#graphics-kernel-and-gdi32-thunks)
 and [VirGL verification](audits/graphics.md#virgl-display-lists) describe
@@ -1094,6 +1170,15 @@ and each texture adds its mip chain. Reads and writes of a plane go
 through a linear copy sized for the largest plane used so far. The
 backend clears the ARB_MODE swizzle bit, so the render engine does not
 swizzle bit 6 of Y-tiled addresses.
+
+The [untextured product program](audits/d3d11.md#fragment-color-products)
+interpolates eight components with PLN and multiplies the two sets of
+four before the render target write. It issues no sampler requests.
+The [two-texture programs](audits/d3d11.md#two-texture-draws) use
+[samplers zero and one](audits/d3d11.md#independent-samplers-on-gen6)
+with binding table entries one and two. The render target occupies
+entry zero. The page-aligned program allocation is 28 KiB.
+Physical Gen6 validation of these programs is pending.
 
 The render ring stays enabled only while frames use it. A submission
 takes the ring. Before any desktop copy or tile render, the display

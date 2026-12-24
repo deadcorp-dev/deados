@@ -1,10 +1,21 @@
-//! Fixed TGSI transform and directional light. No shader code, register
+//! Fixed TGSI transform and directional lights. No shader code, register
 //! numbers, resource IDs or device addresses come from the client.
 use super::{ONE, Readback, SIDE, Stream, TRIANGLE_VERTICES};
-use deados_abi::graphics::{TRIANGLE_GROUP_WORDS as WORDS, TRIANGLE_GROUPS};
-const _: () = assert!(WORDS == 41);
+use deados_abi::graphics::{
+    TRIANGLE_GROUP_WORDS as WORDS, TRIANGLE_GROUPS, TRIANGLE_MULTI_WORDS as MULTI,
+};
+// No two supported table sizes coincide. The encoded count was checked
+// before capture, so the complete slice identifies its record layout.
+const _: () = assert!(WORDS == 41 && MULTI == 97 && TRIANGLE_GROUPS == 8);
 const SHADER: u32 = 64;
 const CULL_BACK: u32 = 65;
+const MULTI_SHADER: u32 = 70;
+
+pub(super) fn stride(groups: &[u32]) -> Option<usize> {
+    [WORDS, MULTI].into_iter().find(|&n| {
+        !groups.is_empty() && groups.len() % n == 0 && groups.len() <= TRIANGLE_GROUPS * n
+    })
+}
 
 #[derive(Clone, Copy)]
 pub struct Lighting<'a> {
@@ -30,11 +41,11 @@ pub(super) fn valid_vertices(vertices: &[u32]) -> bool {
 }
 
 pub fn valid_groups(count: usize, groups: &[u32]) -> bool {
-    if groups.is_empty() || groups.len() % WORDS != 0 || groups.len() > TRIANGLE_GROUPS * WORDS {
+    let Some(width) = stride(groups) else {
         return false;
-    }
+    };
     let mut start = 0;
-    for group in groups.chunks_exact(WORDS) {
+    for group in groups.chunks_exact(width) {
         let end = group[0] as usize;
         if end <= start
             || end > count
@@ -42,6 +53,9 @@ pub fn valid_groups(count: usize, groups: &[u32]) -> bool {
             || !group[1..].iter().all(finite)
             || group[36] != ONE
             || group[40] != 0
+            || group[WORDS..]
+                .chunks_exact(8)
+                .any(|p| p[3] != 0 || p[7] != 0)
         {
             return false;
         }
@@ -75,16 +89,22 @@ impl Stream<'_> {
                 0,
             ],
         )?;
-        self.shader(
-            SHADER,
-            0,
-            b"VERT
+        // The two programs share transformation and normalization. Only
+        // saturate the final sum, since individual products may be negative.
+        macro_rules! vertex_shader {
+            ($last:literal, $temp:literal, $shade:expr) => {
+                concat!(
+                    "VERT
 DCL IN[0..2]
 DCL OUT[0], POSITION
 DCL OUT[1], GENERIC[0]
 DCL OUT[2], GENERIC[1]
-DCL CONST[0..9]
-DCL TEMP[0..2]
+DCL CONST[0..",
+                    $last,
+                    "]
+DCL TEMP[0..",
+                    $temp,
+                    "]
 IMM[0] FLT32 {1.0e-30, 0.0, 0.0, 1.0}
 DP4 TEMP[0].x, IN[0], CONST[0]
 DP4 TEMP[0].y, IN[0], CONST[1]
@@ -101,10 +121,51 @@ RSQ TEMP[2].x, TEMP[2].xxxx
 MUL TEMP[1].xyz, TEMP[1], TEMP[2].xxxx
 DP3 TEMP[2].x, TEMP[1], CONST[7]
 MAX TEMP[2].x, TEMP[2].xxxx, IMM[0].yyyy
-MAD_SAT OUT[1], TEMP[2].xxxx, CONST[9], CONST[8]
-MOV OUT[2], IN[2]
+",
+                    $shade,
+                    "MOV OUT[2], IN[2]
 END
-\0",
+\0"
+                )
+                .as_bytes()
+            };
+        }
+        macro_rules! add_light {
+            ($direction:literal, $color:literal, $op:literal) => {
+                concat!(
+                    "DP3 TEMP[2].x, TEMP[1], CONST[",
+                    $direction,
+                    "]\n",
+                    "MAX TEMP[2].x, TEMP[2].xxxx, IMM[0].yyyy\n",
+                    $op,
+                    ", TEMP[2].xxxx, CONST[",
+                    $color,
+                    "], TEMP[3]\n"
+                )
+            };
+        }
+        self.shader(
+            SHADER,
+            0,
+            vertex_shader!(9, 2, "MAD_SAT OUT[1], TEMP[2].xxxx, CONST[9], CONST[8]\n"),
+        )?;
+        self.shader(
+            MULTI_SHADER,
+            0,
+            vertex_shader!(
+                23,
+                3,
+                concat!(
+                    "MAD TEMP[3], TEMP[2].xxxx, CONST[9], CONST[8]\n",
+                    add_light!(10, 11, "MAD TEMP[3]"),
+                    add_light!(12, 13, "MAD TEMP[3]"),
+                    add_light!(14, 15, "MAD TEMP[3]"),
+                    add_light!(16, 17, "MAD TEMP[3]"),
+                    add_light!(18, 19, "MAD TEMP[3]"),
+                    add_light!(20, 21, "MAD TEMP[3]"),
+                    add_light!(22, 23, "MAD_SAT OUT[1]")
+                )
+            ),
         )
     }
 
@@ -119,13 +180,15 @@ END
         indices: Option<u32>,
         unique: u32,
     ) -> Option<()> {
+        let width = stride(light.groups)?;
+        let shader = if width == WORDS { SHADER } else { MULTI_SHADER };
         self.packet(2, 2, &[CULL_BACK])?;
-        self.packet(31, 0, &[SHADER, 0])?;
+        self.packet(31, 0, &[shader, 0])?;
         self.viewport(light.rect.width, light.rect.height)?;
         let mut start = 0;
-        for g in light.groups.chunks_exact(WORDS) {
+        for g in light.groups.chunks_exact(width) {
             // SET_CONSTANT_BUFFER, vertex stage, slot zero.
-            self.put(&[12 | (((WORDS + 1) as u32) << 16), 0, 0])?;
+            self.put(&[12 | (((width + 1) as u32) << 16), 0, 0])?;
             self.put(&g[1..])?;
             // Bind the first index explicitly. Some hosts draw from
             // the start of the bound range for every indexed draw.

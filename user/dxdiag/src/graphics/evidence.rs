@@ -12,6 +12,8 @@ pub struct Activity {
     pub rejected: u64,
     pub presents: u64,
     batches: [u64; 2],
+    // Retained surfaces use a different transport on both Intel and VirGL.
+    frames: [u64; 4],
 }
 
 impl Activity {
@@ -36,6 +38,7 @@ impl Activity {
                 presents: counter(5),
                 // Older runtimes return MAX for unknown indices.
                 batches: [counter(3), counter(4)],
+                frames: [counter(6), counter(7), counter(8), counter(9)],
             })
         }
     }
@@ -50,6 +53,29 @@ impl Activity {
             end.batches[1].checked_sub(self.batches[1])?,
         ];
         let presents = end.presents.checked_sub(self.presents)?;
+        let mut frames = [0; 4];
+        for (i, value) in frames.iter_mut().enumerate() {
+            *value = end.frames[i].checked_sub(self.frames[i])?;
+        }
+        if frames != [0; 4] {
+            // Do not label a mixed interval as a single device path.
+            if self.reference()
+                || self.frames.contains(&u64::MAX)
+                || (valid, rejected, presents) != (0, 0, 0)
+                || (self.valid, self.rejected) != (end.valid, end.rejected)
+            {
+                return None;
+            }
+            let [_, valid, presents, rejected] = frames;
+            return Some(Self {
+                mode: 4,
+                frames,
+                valid,
+                presents,
+                rejected,
+                batches: end.batches,
+            });
+        }
         if valid != 0 || rejected != 0 || presents != 0 {
             // A VirGL readback is a batch. Never fold Intel tiles into that count.
             if self.mode != 0 || self.batches.contains(&u64::MAX) {
@@ -57,6 +83,7 @@ impl Activity {
             }
             return Some(Self {
                 mode: 3,
+                frames,
                 presents,
                 valid,
                 rejected,
@@ -64,6 +91,7 @@ impl Activity {
             });
         }
         Some(Self {
+            frames,
             batches: end.batches,
             mode: self.mode,
             presents,
@@ -80,6 +108,10 @@ impl Activity {
         self.mode == 3
     }
 
+    pub fn frame_submits(self) -> Option<u64> {
+        (self.mode == 4).then_some(self.frames[0])
+    }
+
     pub fn reference(self) -> bool {
         self.mode == 2
     }
@@ -90,6 +122,13 @@ impl Activity {
         }
         if self.reference() {
             return "CPU reference";
+        }
+        if let Some(submits) = self.frame_submits() {
+            return match (submits, rejected) {
+                (0, _) => "No device frame submissions",
+                (_, 0) => "Device frames",
+                _ => "Device frames with rejections",
+            };
         }
         if self.virgl() {
             if self.presents != 0 {
@@ -119,6 +158,10 @@ impl Activity {
         match (self.mode, self.valid, self.rejected) {
             (0, ..) => "Software renderer".into(),
             (2, ..) => "CPU reference".into(),
+            (4, n, r) => format!(
+                "Device frames: {} submits, {n} readbacks, {} presents, {r} rejected",
+                self.frames[0], self.presents
+            ),
             (3, n, r) if self.presents != 0 => format!(
                 "VirGL: {} presents, {n} readbacks, {r} rejected",
                 self.presents

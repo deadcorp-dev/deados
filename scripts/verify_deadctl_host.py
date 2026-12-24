@@ -481,6 +481,23 @@ def check_compare():
     fallback = b"".join(views(name, 0) for name in expected)
     require(lab_gpu.api_report(results, paired=True) == expected)
     require(lab_gpu.api_report(fallback, standard=True) == dict.fromkeys(expected, 0))
+    modern = ("d3d10", "d3d101", "d3d11")
+    retained = b"".join(views(name, 44) if name in modern else
+                        views(name, 1).replace(b"matched", b"matched frames") for name in expected)
+    require(lab_gpu.api_report(retained, paired=True) ==
+            {name: 88 if name in modern else 2 for name in expected})
+    virgl = retained.replace(b"gen6-api", b"virgl-api").replace(b"=44", b"=1")
+    require(lab_gpu.api_report(virgl, virgl=True) == dict.fromkeys(expected, 2))
+    for invalid in [virgl.replace(b"frames front=1", b"front=0", 1),
+                    virgl.replace(b"frames front=1", b"front=1", 1),
+                    virgl.replace(b"d3d11 matched", b"d3d11 matched frames"),
+                    virgl.replace(b"gl31 matched frames front=1 back=1", b"gl31 matched frames front=1 back=0"),
+                    virgl.replace(b"45", b"46", 1)]:
+        try:
+            lab_gpu.api_report(invalid, virgl=True)
+        except ValueError:
+            continue
+        raise RuntimeError("Accepted invalid VirGL frame comparison")
     for invalid in [fallback, reference, paths + results, results + results,
                     results.replace(views("d3d11", 44), b""),
                     results.replace(b"45", b"46", 1), results.replace(b"front=88", b"front=44"),

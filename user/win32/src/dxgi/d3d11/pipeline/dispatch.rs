@@ -70,6 +70,15 @@ pub(in super::super) unsafe extern "system" fn set_srv<const STAGE: usize>(
             }
             slot.set(v);
         }
+        // Keep the original texture pinned through a possible software replay.
+        if STAGE == 0
+            && (*ctx)
+                .batch
+                .sampled_slots()
+                .any(|(slot, _)| (start..start + n).contains(&slot))
+        {
+            resolve_draws(ctx);
+        }
         let state = &mut (*ctx).state;
         let slots: &mut [_] = match STAGE {
             0 => &mut state.ps_srv.slots,
@@ -174,6 +183,62 @@ pub(in super::super) unsafe extern "system" fn get_uav(
     }
 }
 
+// Both D3D11 and D3D12 dispatch through this optional path. map_words
+// stages writes until the entire grid succeeds, so a failed submission
+// can replay the original dispatch without observing a partial output.
+pub(super) fn try_words(
+    program: &Compute,
+    device: &mut deados_softgl::CoverageSource,
+    groups: [u32; 3],
+    constants: &[&[u32]],
+    inputs: [&[u32]; INPUTS],
+    output: &mut [u32],
+) -> Option<()> {
+    let mut virgl = if device.accepts_words() {
+        None
+    } else {
+        crate::graphics_api::coverage::compute_words()
+    };
+    let use_virgl = virgl.is_some();
+    let device = virgl.as_mut().unwrap_or(device);
+    if device.accepts_words() {
+        let mut attempted = false;
+        let mut paired = false;
+        let mut floating = false;
+        let mapped = program.map_words(
+            groups,
+            constants,
+            inputs,
+            output,
+            |base, ops, values, second, result| {
+                paired |= second.is_some();
+                floating |= ops[0][0] & 128 != 0;
+                attempted = true;
+                device.words(base, ops, values, second, result)
+            },
+        );
+        if attempted {
+            crate::graphics_api::coverage::report_words(
+                mapped,
+                paired,
+                program.output == Some(0),
+                floating,
+            );
+            if mapped.is_some() {
+                if use_virgl {
+                    crate::graphics_api::coverage::report_virgl_words(
+                        program.output == Some(0),
+                        paired,
+                        floating,
+                    );
+                }
+                return mapped;
+            }
+        }
+    }
+    None
+}
+
 unsafe fn run(
     state: &Pipeline,
     device: &mut deados_softgl::CoverageSource,
@@ -238,33 +303,17 @@ unsafe fn run(
         }
         let (words, len) = dst.as_ref()?.words(program.output?)?;
         let output = core::slice::from_raw_parts_mut(words, len);
-        if device.accepts_words() {
-            let mut attempted = false;
-            let mut paired = false;
-            let mut floating = false;
-            let mapped = program.map_words(
-                groups,
-                &constants,
-                inputs,
-                output,
-                |base, ops, values, second, result| {
-                    paired |= second.is_some();
-                    floating |= ops[0][0] & 128 != 0;
-                    attempted = true;
-                    device.words(base, ops, values, second, result)
-                },
-            );
-            if attempted {
-                crate::graphics_api::coverage::report_words(
-                    mapped,
-                    paired,
-                    program.output == Some(0),
-                    floating,
-                );
-                if mapped.is_some() {
-                    return mapped;
-                }
-            }
+        if try_words(
+            program,
+            device,
+            [groups[0], groups[1], 1],
+            &constants,
+            inputs,
+            output,
+        )
+        .is_some()
+        {
+            return Some(());
         }
         let mut blocks: [image::Block; INPUTS] = core::array::from_fn(|_| image::Block::default());
         let mut remaining = 4096;
@@ -273,12 +322,13 @@ unsafe fn run(
                 return [0.; 4];
             };
             if let program::TextureRead::Load(at) = query
+                && source.kind != program::TextureKind::Volume
                 && word_fetch(source.desc.format)
                 && let Some(pixel) = blocks[slot].read(device, &mut remaining, source, at)
             {
                 return fragment::unpack(pixel, source.desc.format);
             }
-            fragment::read_texture(source, &state.samplers[5], query)
+            fragment::read_texture(source, |i| state.samplers[5][i].sampler(), query)
         })
     }
 }

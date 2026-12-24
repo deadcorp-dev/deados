@@ -1,4 +1,4 @@
-//! Shared x64 D3D10/11 provider. D3D11 devices allow concurrent resource
+//! Shared x86 and x64 D3D10/11 provider. D3D11 devices allow concurrent resource
 //! creation. The caller serializes commands on each immediate context.
 use super::{Guid, INVALID, Method, NO_INTERFACE, This, UNKNOWN, UNSUPPORTED};
 use crate::{Handle, guid};
@@ -12,9 +12,13 @@ use core::{
 mod adapter;
 use adapter::{DxgiDevice, device_query};
 mod pipeline;
+pub(super) use pipeline::draw12;
 mod program;
 use pipeline::*;
 mod resource;
+pub(super) use resource::packed::Color8;
+pub(super) use resource::unorm::{MAX16, MAX24, quantize};
+pub(super) use resource::{Compression, flat_color_bytes};
 mod swap;
 mod tables;
 use resource::*;

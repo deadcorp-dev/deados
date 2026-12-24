@@ -701,7 +701,12 @@ pub struct WifiJoin {
     pub pass_len: u32,
 }
 impl WifiJoin {
-    pub const EMPTY: Self = Self { ssid: [0; 32], ssid_len: 0, pass: [0; 64], pass_len: 0 };
+    pub const EMPTY: Self = Self {
+        ssid: [0; 32],
+        ssid_len: 0,
+        pass: [0; 64],
+        pass_len: 0,
+    };
 }
 const _: () = {
     assert!(core::mem::size_of::<WifiJoin>() == 104);
@@ -1738,12 +1743,36 @@ pub mod graphics {
     pub const DISCARD_TRIANGLES: u64 = 37;
     // Stage an optional last packet and publish to an unobstructed client.
     pub const PRESENT_TARGET: u64 = 38;
+    // Private synchronous word transforms. Query availability with no
+    // arguments. Submit a LabWordPair pointer, output pointer (both as
+    // low/high DWORDs), and whether the second input is used. Success
+    // writes 256 DWORDs and returns a nonzero completion sequence.
+    pub const COMPUTE_WORDS: u64 = 50;
     pub const TRIANGLE_SIDE: usize = 512;
     pub const TRIANGLE_VERTICES: usize = 3072;
     // Optional lit group table: exclusive vertex end and ten vec4s
     // (MVP rows, normal rows, light, ambient product, diffuse).
     pub const TRIANGLE_GROUPS: usize = 8;
     pub const TRIANGLE_GROUP_WORDS: usize = 41;
+    // Bit 31 of the group count extends each record with seven more
+    // direction / diffuse vec4 pairs. Unused pairs are zero.
+    pub const TRIANGLE_MULTI_LIGHT: u32 = 1 << 31;
+    pub const TRIANGLE_LIGHTS: usize = 8;
+    pub const TRIANGLE_MULTI_WORDS: usize = TRIANGLE_GROUP_WORDS + 8 * (TRIANGLE_LIGHTS - 1);
+
+    pub fn triangle_group_words(encoded: usize) -> Option<usize> {
+        let count = encoded & !(TRIANGLE_MULTI_LIGHT as usize);
+        if count > TRIANGLE_GROUPS || count == 0 && encoded != 0 {
+            return None;
+        }
+        let stride = if encoded == count {
+            TRIANGLE_GROUP_WORDS
+        } else {
+            TRIANGLE_MULTI_WORDS
+        };
+        Some(count * stride)
+    }
+
     // The optional UV and RGBA8 pointer pairs precede the dimensions and
     // sampler flags. With mip filtering the image pointer addresses an
     // array of u64 pixel pointers ordered from level zero down to 1x1.
@@ -1764,14 +1793,102 @@ pub mod graphics {
     /// depth on the device between submissions. Handles belong to the
     /// calling process. Each call returns an NTSTATUS on failure.
     pub mod frame {
-        /// No words. Returns the largest surface and texture side, or zero.
+        /// No words returns the largest surface and texture side, or zero.
+        /// [COLOR_BORDER] returns one for programmable sampler borders.
         pub const LIMITS: u64 = 39;
+        pub const COLOR_BORDER: u32 = 1;
+        /// LIMITS [ADDRESS_MODES] returns the supported coordinate limits.
+        pub const ADDRESS_MODES: u32 = 2;
+        /// LIMITS [COLOR_PRODUCT] returns one for COMBINE_PRODUCT.
+        pub const COLOR_PRODUCT: u32 = 3;
+        /// LIMITS [TEXTURE_PAIR] returns one for two-view sums and products.
+        pub const TEXTURE_PAIR: u32 = 4;
+        /// LIMITS [FILTER_PRECISION] returns one for FILTER_UNORM8.
+        pub const FILTER_PRECISION: u32 = 5;
+        /// LIMITS [SAMPLER_PAIR] returns one for SEPARATE_SAMPLERS.
+        pub const SAMPLER_PAIR: u32 = 6;
+        /// LIMITS [TINTED_PAIR] adds both color-modulated two-view products.
+        pub const TINTED_PAIR: u32 = 7;
+        /// LIMITS [COLOR_COPY] supports copies between retained color planes.
+        pub const COLOR_COPY: u32 = 8;
+        /// LIMITS [MIP_PAIR] allows MIP_NEAREST in SEPARATE_SAMPLERS.
+        pub const MIP_PAIR: u32 = 9;
+        /// LIMITS [FILTERED_PAIR] adds MIP_LINEAR and per-unit LOD limits.
+        pub const FILTERED_PAIR: u32 = 10;
+        /// LIMITS [DIRECTIONAL_LIGHTS] returns one for TRIANGLES_LIT.
+        pub const DIRECTIONAL_LIGHTS: u32 = 11;
+        /// LIMITS [FLOAT_LIGHTING] adds unquantized TRIANGLES_LIT colors.
+        pub const FLOAT_LIGHTING: u32 = 12;
+        pub const MIRROR_ONCE: u32 = 1;
+        pub const LEGACY_CLAMP: u32 = 2;
+        /// ADDRESS_MODES bit for per-unit limits and distinct border
+        /// colors with SEPARATE_SAMPLERS.
+        pub const PAIR_ADDRESS: u32 = 4;
         /// [width, height] -> surface handle. Contents start undefined.
+        /// Append DEPTH16 or DEPTH24_STENCIL8 for fixed-point storage.
+        /// Packed words hold stencil in the low byte, then 24 depth bits.
         pub const CREATE_SURFACE: u64 = 40;
+        pub const DEPTH16: u32 = 16;
+        pub const DEPTH24_STENCIL8: u32 = 24;
+
+        #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+        pub enum DepthFormat {
+            #[default]
+            Float32,
+            Unorm16,
+            Unorm24Stencil8,
+        }
+
+        impl DepthFormat {
+            pub const fn bytes(self) -> u32 {
+                match self {
+                    Self::Float32 | Self::Unorm24Stencil8 => 4,
+                    Self::Unorm16 => 2,
+                }
+            }
+        }
+
         pub const RELEASE_SURFACE: u64 = 41;
         /// [width, height, levels] -> texture handle. RGBA8, GL row order.
+        /// Append the format selector for other encodings. An unsupported
+        /// format returns failure before a handle is allocated.
         pub const CREATE_TEXTURE: u64 = 42;
-        /// [handle, level, lo, hi]. One complete level of tightly packed rows.
+        pub const SRGB: u32 = 1;
+        pub const RG16_UNORM: u32 = 2;
+        pub const RG32_FLOAT: u32 = 3;
+        pub const RGBA16_UNORM: u32 = 4;
+        pub const RGBA16_FLOAT: u32 = 5;
+        pub const RGB10A2_UNORM: u32 = 6;
+        pub const RG11B10_FLOAT: u32 = 7;
+
+        #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+        pub enum TextureFormat {
+            #[default]
+            Rgba8,
+            Srgba8,
+            Rg16Unorm,
+            Rg32Float,
+            Rgba16Unorm,
+            Rgba16Float,
+            Rgb10a2Unorm,
+            Rg11b10Float,
+        }
+
+        impl TextureFormat {
+            pub const fn rgba8(srgb: bool) -> Self {
+                if srgb { Self::Srgba8 } else { Self::Rgba8 }
+            }
+
+            pub const fn words(self) -> u32 {
+                match self {
+                    Self::Rg32Float | Self::Rgba16Unorm | Self::Rgba16Float => 2,
+                    _ => 1,
+                }
+            }
+        }
+
+        /// [handle, level, lo, hi, words]. One complete level of tightly
+        /// packed little-endian rows. Legacy requests omit the word count.
         pub const UPLOAD_TEXTURE: u64 = 43;
         pub const RELEASE_TEXTURE: u64 = 44;
         /// [surface, lo, hi, words]. Executes one stream of commands. A
@@ -1779,7 +1896,9 @@ pub mod graphics {
         /// stream is rejected before any command reaches the device.
         pub const SUBMIT: u64 = 45;
         /// [surface, plane, lo, hi, bytes]. Whole plane, top row first.
-        /// Color is BGRA8 with opaque alpha, depth is binary32.
+        /// Color is BGRA8 including stored alpha, depth uses the chosen
+        /// format with tightly packed little-endian rows.
+        /// X8 drawables initialize alpha to one and mask alpha writes.
         pub const READ: u64 = 46;
         pub const WRITE: u64 = 47;
         /// [surface, window]. Copies color to the window's unobstructed
@@ -1787,6 +1906,11 @@ pub mod graphics {
         /// the caller to read and present this frame; Unsupported means
         /// the display never presents frames.
         pub const PRESENT: u64 = 48;
+        /// [source, x, y, width, height, destination, dx, dy] copies between
+        /// distinct color surfaces, returning zero. Omit the last three words
+        /// to create an immutable single-level texture and return its handle.
+        /// Coordinates are top-down. Both rectangles must fit completely.
+        pub const COPY_COLOR: u64 = 49;
 
         pub const COLOR: u32 = 0;
         pub const DEPTH: u32 = 1;
@@ -1797,21 +1921,115 @@ pub mod graphics {
         /// Each command is one header word, `op | payload_words << 8`,
         /// followed by its payload.
         pub const STATE: u32 = 1;
-        /// Payload: buffers (1 color, 2 depth), RGBA binary32, depth
-        /// binary64 low and high word. Clears the whole surface.
+        /// Payload: buffers (1 color, 2 depth, 4 stencil with the value
+        /// in bits 8..15), RGBA binary32, depth binary64 low and high
+        /// word. Clears the selected planes of the whole surface.
         pub const CLEAR: u32 = 2;
-        /// Payload: whole triangles of VERTEX_WORDS each. Position is clip
-        /// XYZW for a viewport covering the surface with y = -1 at the top
-        /// row and z = -1 at depth zero, then RGBA8 with red in the low
-        /// byte, then texture STRQ as binary32. Two-dimensional sampling
-        /// ignores R; with FOG it is the fog factor, clamped to [0, 1]
-        /// per fragment, where 1 keeps the color and 0 is the fog color.
+        /// Whole triangles of three vertices with VERTEX_WORDS per vertex.
+        /// Each vertex starts with clip XYZW for a full-surface viewport
+        /// with y = -1 at the top row and z = -1 at depth zero. RGBA8
+        /// with red in the low byte and binary32 texture STRQ follow.
+        /// Two-dimensional sampling ignores R. With FOG it is the fog
+        /// factor, clamped to [0, 1] per fragment, where 1 keeps the
+        /// color and 0 is the fog color.
         pub const TRIANGLES: u32 = 3;
         pub const VERTEX_WORDS: usize = 9;
+        /// Same position and STRQ as TRIANGLES, with four binary32
+        /// components in [0, 1] instead of one packed color word.
+        pub const TRIANGLES_F32: u32 = 4;
+        pub const FLOAT_VERTEX_WORDS: usize = 12;
+        /// Twenty binary32 vectors of four components, then whole triangles
+        /// in FLOAT_VERTEX_WORDS layout with normal XYZ and zero replacing
+        /// RGBA. The first three vectors transform the normal by dot product.
+        /// Vector 0.w enables normalization (0 or 1). Vector 3 is base RGBA.
+        /// Eight pairs follow, each a direction towards a light and its
+        /// diffuse RGB contribution. Unused sources are zero. Clamp and
+        /// round the resulting color to UNORM8 before interpolation unless
+        /// vector 1.w is 1 instead of 0 (requires FLOAT_LIGHTING).
+        pub const TRIANGLES_LIT: u32 = 5;
+        pub const DIRECTIONAL_WORDS: usize = 20 * 4;
+
+        /// Bound normal, matrix and lighting inputs by magnitude 2^16
+        /// without touching the kernel's floating point state.
+        pub const fn lighting_value(bits: u32) -> bool {
+            bits & 0x7fff_ffff <= 0x4780_0000
+        }
+
+        #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+        pub enum VertexColor {
+            #[default]
+            Unorm8,
+            Float32,
+        }
+
+        impl VertexColor {
+            pub const fn words(self) -> usize {
+                match self {
+                    Self::Unorm8 => VERTEX_WORDS,
+                    Self::Float32 => FLOAT_VERTEX_WORDS,
+                }
+            }
+
+            pub const fn opcode(self) -> u32 {
+                match self {
+                    Self::Unorm8 => TRIANGLES,
+                    Self::Float32 => TRIANGLES_F32,
+                }
+            }
+        }
+
         pub const MAX_PAYLOAD: usize = (1 << 24) - 1;
 
         /// STATE payload. Word 0 holds these flags.
-        pub const STATE_WORDS: usize = 14;
+        /// The original fourteen words omit stencil and disable it.
+        pub const BASE_STATE_WORDS: usize = 14;
+        /// Seventeen words include stencil and default to transparent black.
+        pub const BORDER_COLOR: usize = BASE_STATE_WORDS + 3;
+        /// Append four finite linear RGBA binary32 values for WRAP_BORDER.
+        pub const STATE_WORDS: usize = BORDER_COLOR + 4;
+        /// Optional word for SEPARATE_SAMPLERS. Each half contains
+        /// the upper 16 bits of the corresponding sampler in word 8.
+        /// Omit when both ranges are unrestricted and borders shared.
+        pub const PAIR_LIMITS: usize = STATE_WORDS;
+        /// SECOND_BORDER appends four RGBA binary32 values after
+        /// PAIR_LIMITS, including when that limits word is zero.
+        pub const SECOND_BORDER_COLOR: usize = PAIR_LIMITS + 1;
+        pub const MAX_STATE_WORDS: usize = SECOND_BORDER_COLOR + 4;
+
+        /// Shortest full STATE payload for the requested sampler data.
+        pub const fn state_words(flags: u32, limits: u32) -> usize {
+            if flags & SECOND_BORDER != 0 {
+                MAX_STATE_WORDS
+            } else if limits != 0 {
+                PAIR_LIMITS + 1
+            } else {
+                STATE_WORDS
+            }
+        }
+
+        /// Clockwise then counterclockwise in top-down pixel space.
+        /// Both words are zero for no stencil test. Otherwise bit 0
+        /// enables each face. Compare uses the same codes as depth.
+        pub const STENCIL_CW: usize = BASE_STATE_WORDS;
+        pub const STENCIL_CCW: usize = STENCIL_CW + 1;
+        /// Low byte for clockwise, next byte for counterclockwise.
+        pub const STENCIL_REFS: usize = STENCIL_CW + 2;
+        /// Operations: keep, zero, replace, saturating increment and
+        /// decrement, wrapping increment and decrement, invert.
+        pub const fn stencil_face(
+            compare: u32,
+            [fail, zfail, pass]: [u32; 3],
+            read: u8,
+            write: u8,
+        ) -> u32 {
+            1 | (compare & 7) << 1
+                | (fail & 7) << 4
+                | (pass & 7) << 7
+                | (zfail & 7) << 10
+                | (read as u32) << 13
+                | (write as u32) << 21
+        }
+
         pub const DEPTH_TEST: u32 = 1;
         pub const DEPTH_WRITE: u32 = 2;
         /// NEVER, LESS, EQUAL, LEQUAL, GREATER, NOTEQUAL, GEQUAL, ALWAYS.
@@ -1826,7 +2044,28 @@ pub mod graphics {
         pub const COMBINE_SHIFT: u32 = 16;
         /// Blend RGB toward the fog color after combining. Alpha is kept.
         pub const FOG: u32 = 1 << 20;
-        pub const FLAGS_MASK: u32 = (1 << 21) - 1;
+        /// Limit the projected coordinate after measuring its footprint.
+        /// With WRAP_MIRROR restrict to [-1, 1] for a single reflection.
+        /// With linear WRAP_BORDER restrict to [0, 1] for GL_CLAMP.
+        pub const LIMIT_S: u32 = 1 << 21;
+        pub const LIMIT_T: u32 = 1 << 22;
+        /// Round base-level bilinear weights to 1/256 and the filtered
+        /// texel to normalized bytes before fixed-function combination.
+        pub const FILTER_UNORM8: u32 = 1 << 23;
+        /// Word 8 holds the first sampler in bits 0..15 and the second
+        /// in bits 16..31. Each has its own wrap, spatial filters and
+        /// signed bias. MIP_PAIR permits nearest-level selection per
+        /// unit. FILTERED_PAIR also permits linear mip interpolation
+        /// and the optional PAIR_LIMITS word. Without either feature
+        /// both mip fields must be zero.
+        /// The units share a border unless SECOND_BORDER is set.
+        pub const SEPARATE_SAMPLERS: u32 = 1 << 24;
+        /// PAIR_ADDRESS keeps LIMIT_S/T for the first lookup. Each
+        /// axis of the second lookup uses the same rules independently.
+        pub const SECOND_LIMIT_S: u32 = 1 << 25;
+        pub const SECOND_LIMIT_T: u32 = 1 << 26;
+        pub const SECOND_BORDER: u32 = 1 << 27;
+        pub const FLAGS_MASK: u32 = (1 << 28) - 1;
         /// Word 1: source and destination RGB, source and destination
         /// alpha factors in four bits each, then RGB and alpha equations
         /// in three bits each.
@@ -1863,19 +2102,57 @@ pub mod graphics {
         pub const COMBINE_BLEND: u32 = 6;
         /// Fragment RGB with fragment alpha * texel alpha.
         pub const COMBINE_MODULATE_ALPHA: u32 = 7;
-        pub const COMBINES: u32 = 8;
+        /// Multiply the two perspective-interpolated RGBA vectors. The
+        /// second occupies STRQ, so there is no texture or fog factor.
+        pub const COMBINE_PRODUCT: u32 = 8;
+        /// Sample two views. Unless SEPARATE_SAMPLERS is set,
+        /// both units share a base-level sampler. STRQ holds
+        /// (u0, v0, u1, v1), with perspective interpolation but no TXP.
+        /// STATE word 13 holds the second texture handle instead of fog.
+        pub const COMBINE_TEXTURE_ADD: u32 = 9;
+        pub const COMBINE_TEXTURE_MUL: u32 = 10;
+        /// Saturated RGB sum with multiplied alpha, before tests and blending.
+        pub const COMBINE_TEXTURE_ADD_RGB: u32 = 11;
+        /// (First sample * interpolated RGBA) * second sample.
+        pub const COMBINE_MODULATE_TEXTURE: u32 = 12;
+        /// (First sample * second sample) * interpolated RGBA.
+        pub const COMBINE_TEXTURE_MUL_COLOR: u32 = 13;
+        pub const SECOND_TEXTURE: usize = 13;
+        pub const COMBINES: u32 = 14;
+        pub const fn tinted_pair(combine: u32) -> bool {
+            matches!(
+                combine,
+                COMBINE_MODULATE_TEXTURE | COMBINE_TEXTURE_MUL_COLOR
+            )
+        }
+        pub const fn texture_pair(combine: u32) -> bool {
+            matches!(
+                combine,
+                COMBINE_TEXTURE_ADD | COMBINE_TEXTURE_MUL | COMBINE_TEXTURE_ADD_RGB
+            ) || tinted_pair(combine)
+        }
+        pub const fn samples_texture(combine: u32) -> bool {
+            combine != COMBINE_COLOR && combine != COMBINE_PRODUCT
+        }
         // Word 2 alpha reference, 3 scissor left | top << 16, 4 scissor
         // right | bottom << 16 (exclusive, top-down rows), 5 offset factor,
         // 6 offset units, 7 texture handle or zero, 8 sampler, 9..13 blend
-        // color, 13 fog color as RGB8 with red in the low byte and the top
-        // byte zero. Every binary32 must be finite.
+        // color, 13 second texture for a pair or fog color as RGB8 with
+        // red in the low byte and the top byte zero. Every binary32 must be finite.
         /// Sampler word: wrap S and T in two bits each, then linear
         /// minification, linear magnification, the mip mode and a signed
-        /// LOD bias in sixteenths.
+        /// LOD bias in sixteenths. The last two bytes hold unsigned
+        /// minimum and maximum LODs in sixteenths, relative to the
+        /// uploaded view. Store max + 1 so zero keeps the full range.
         pub const WRAP_REPEAT: u32 = 0;
         pub const WRAP_EDGE: u32 = 1;
-        /// Transparent black outside the image.
+        /// Use the sampler border color outside the image.
         pub const WRAP_BORDER: u32 = 2;
+        /// Repeat the image with every other period reflected.
+        pub const WRAP_MIRROR: u32 = 3;
+        pub const fn uses_border(sampler: u32) -> bool {
+            sampler & 3 == WRAP_BORDER || sampler >> 2 & 3 == WRAP_BORDER
+        }
         pub const MIN_LINEAR: u32 = 1 << 4;
         pub const MAG_LINEAR: u32 = 1 << 5;
         pub const MIP_SHIFT: u32 = 6;
@@ -1883,7 +2160,31 @@ pub mod graphics {
         pub const MIP_NEAREST: u32 = 1;
         pub const MIP_LINEAR: u32 = 2;
         pub const LOD_BIAS_SHIFT: u32 = 8;
-        pub const SAMPLER_MASK: u32 = (1 << 16) - 1;
+        pub const LOD_MIN_SHIFT: u32 = 16;
+        pub const LOD_MAX_SHIFT: u32 = 24;
+        pub const LAST_LOD: u32 = (MAX_LEVELS - 1) * 16;
+        const _: () = assert!(LAST_LOD < 255);
+
+        pub const fn lod_min(sampler: u32) -> u32 {
+            (sampler >> LOD_MIN_SHIFT) & 255
+        }
+
+        pub const fn lod_max(sampler: u32) -> u32 {
+            match sampler >> LOD_MAX_SHIFT {
+                0 => LAST_LOD,
+                n => n - 1,
+            }
+        }
+
+        pub const fn valid_sampler(word: u32) -> bool {
+            match word >> MIP_SHIFT & 3 {
+                MIP_NONE => word >> LOD_MIN_SHIFT == 0,
+                MIP_NEAREST | MIP_LINEAR => {
+                    lod_min(word) <= lod_max(word) && lod_max(word) <= LAST_LOD
+                }
+                _ => false,
+            }
+        }
 
         /// LOD bias of a sampler word, in sixteenths.
         pub const fn lod_bias(sampler: u32) -> i32 {

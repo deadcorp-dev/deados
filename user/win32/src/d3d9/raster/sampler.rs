@@ -1,4 +1,4 @@
-//! Texture filtering shared by fixed-function and ps_2_0 draws.
+//! Texture filtering shared by fixed-function and programmable draws.
 use super::{INVALID, Image, Resource, Screen, TEXTURE_FILTER, channel, floor, unpack};
 use deados_softgl::{CoverageSource, Shaded};
 
@@ -26,7 +26,7 @@ impl Sampler {
             return Err(TEXTURE_FILTER);
         }
         let bias = f32::from_bits(state[8]);
-        if !matches!(state[1], 1..=4) || !matches!(state[2], 1..=4) || !bias.is_finite() {
+        if !matches!(state[1], 1..=5) || !matches!(state[2], 1..=5) || !bias.is_finite() {
             return Err(INVALID);
         }
         Ok(Self {
@@ -40,45 +40,60 @@ impl Sampler {
         })
     }
 
-    /// The frame sampler word and level count for a texture whose last
-    /// level is `last`, or None when the device cannot reproduce this
-    /// sampler: mirror and border addressing, sRGB decoding or a maximum
-    /// mip level.
-    pub(super) fn device(&self, last: u32) -> Option<(u32, u32)> {
+    // The HAL ignores MAXMIPLEVEL with D3DTEXF_NONE. A managed
+    // texture can still have levels excluded by SetLOD.
+    fn first_level(&self, last: u32, managed: u32) -> (bool, u32) {
+        if self.mip == 0 || last == 0 {
+            (false, managed)
+        } else {
+            (true, self.first.min(last).max(managed))
+        }
+    }
+
+    /// The frame sampler and level count for a texture whose last
+    /// level is `last`. Managed LOD also applies with mip filtering off.
+    pub(super) fn device(
+        &self,
+        last: u32,
+        managed: u32,
+        api: &deados_softgl::FrameApi,
+    ) -> Option<(deados_softgl::frames::FrameSampler, u32)> {
         use deados_abi::graphics::frame as f;
-        let wrap = |a: u32| match a {
-            1 => Some(f::WRAP_REPEAT),
-            3 => Some(f::WRAP_EDGE),
-            _ => None,
-        };
-        let mip = if last == 0 { 0 } else { self.mip };
-        if self.decode || (last != 0 && self.first != 0) {
+        let (mip, first) = self.first_level(last, managed);
+        // D3D9 switches spatial filters relative to the first level.
+        // Device samplers can switch at the original base level instead.
+        if first != 0 && self.linear[0] != self.linear[1] {
             return None;
         }
-        let bias = ((self.bias * 16.0) as i32).clamp(-128, 127);
-        let word = wrap(self.address[0])?
-            | wrap(self.address[1])? << 2
-            | if self.linear[0] { f::MIN_LINEAR } else { 0 }
+        let (mode, lod) = if !mip && first == 0 {
+            (f::MIP_NONE, 0)
+        } else {
+            // With mip filtering off, pin both bounds to the managed level.
+            let (bias, max) = if mip { (self.bias, last) } else { (0., first) };
+            let mode = if self.mip == 2 {
+                f::MIP_LINEAR
+            } else {
+                f::MIP_NEAREST
+            };
+            let lod = deados_softgl::frames::sampler_lod(bias, first as f32, max as f32, last)?;
+            (mode, lod)
+        };
+        let filter = if self.linear[0] { f::MIN_LINEAR } else { 0 }
             | if self.linear[1] { f::MAG_LINEAR } else { 0 }
-            | match mip {
-                1 => f::MIP_NEAREST,
-                2 => f::MIP_LINEAR,
-                _ => f::MIP_NONE,
-            } << f::MIP_SHIFT
-            | (bias as u32 & 0xff) << f::LOD_BIAS_SHIFT;
-        Some((word, if mip == 0 { 1 } else { last + 1 }))
+            | mode << f::MIP_SHIFT
+            | lod;
+        let sampler = crate::graphics_api::frame::d3d_sampler(api, self.address, filter, || {
+            // D3DCOLOR has blue in the low byte. The frame sampler
+            // takes linear RGBA, including for encoded textures.
+            let [b, g, r, a] = super::color::unpack(self.border, false);
+            [r, g, b, a]
+        })?;
+        Some((sampler, if mode == f::MIP_NONE { 1 } else { last + 1 }))
     }
 
     pub(super) fn select(&self, texture: &Resource, rho2: f32) -> Selection {
         let last = texture.last();
-        let mip = self.mip != 0 && last != 0;
-        // The HAL ignores MAXMIPLEVEL with D3DTEXF_NONE. A managed
-        // texture can still have levels excluded by SetLOD.
-        let first = if mip {
-            self.first.min(last).max(texture.lod)
-        } else {
-            texture.lod
-        };
+        let (mip, first) = self.first_level(last, texture.lod);
         let mut level = first;
         let mut fraction = 0.;
         let minifying = if mip {
@@ -122,6 +137,7 @@ fn wrap_axis(mode: u32, i: i32, n: i32) -> Option<usize> {
             if m >= n { n2 - 1 - m } else { m }
         }
         3 => i.clamp(0, n - 1),
+        5 => i.max(-1 - i).min(n - 1),
         _ => return (0..n).contains(&i).then_some(i as usize),
     };
     Some(idx as usize)
@@ -231,39 +247,32 @@ impl Selection {
         let read = |level| {
             let image = texture.image_at(level);
             let (s, t) = (u * image.width as f32, v * image.height as f32);
-            if !self.linear {
-                return super::color::unpack(
-                    fetch(image, sampler, floor(s), floor(t)),
+            // The Windows HAL decodes only stored texels. The border is
+            // already linear, even if it matches an encoded texel exactly.
+            let w = image.width as i32;
+            let h = image.height as i32;
+            let tap = |x, y| match (x, y) {
+                (Some(x), Some(y)) => super::color::unpack(
+                    image.pixels[y * image.width as usize + x] | Image::fill(image.format),
                     sampler.decode,
+                ),
+                _ => super::color::unpack(sampler.border, false),
+            };
+            if !self.linear {
+                return tap(
+                    wrap_axis(sampler.address[0], floor(s), w),
+                    wrap_axis(sampler.address[1], floor(t), h),
                 );
             }
             let ([x, y, r, b], [fx, fy]) = taps(s, t);
-            let w = image.width as i32;
-            let h = image.height as i32;
             let lx = wrap_axis(sampler.address[0], x, w);
             let rx = wrap_axis(sampler.address[0], r, w);
             let ty = wrap_axis(sampler.address[1], y, h);
             let by = wrap_axis(sampler.address[1], b, h);
-            let fill = Image::fill(image.format);
-            let stride = image.width as usize;
-            let pixels = &image.pixels;
-            let decode = sampler.decode;
-            let c00 = super::color::unpack(
-                read_word(pixels, stride, fill, sampler.border, lx, ty),
-                decode,
-            );
-            let c10 = super::color::unpack(
-                read_word(pixels, stride, fill, sampler.border, rx, ty),
-                decode,
-            );
-            let c01 = super::color::unpack(
-                read_word(pixels, stride, fill, sampler.border, lx, by),
-                decode,
-            );
-            let c11 = super::color::unpack(
-                read_word(pixels, stride, fill, sampler.border, rx, by),
-                decode,
-            );
+            let c00 = tap(lx, ty);
+            let c10 = tap(rx, ty);
+            let c01 = tap(lx, by);
+            let c11 = tap(rx, by);
             let tfx = fx as f32 * (1.0 / 256.0);
             let tfy = fy as f32 * (1.0 / 256.0);
             mix(mix(c00, c10, tfx), mix(c01, c11, tfx), tfy)
@@ -299,6 +308,11 @@ impl Selection {
         index: usize,
         precise: bool,
     ) -> Option<Shaded> {
+        // This coverage path decodes after fetching and cannot
+        // distinguish stored sRGB texels from linear border taps.
+        if sampler.decode && sampler.address.contains(&4) {
+            return None;
+        }
         if self.linear && (self.fraction != 0. || precise) {
             return None;
         }

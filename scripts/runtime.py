@@ -8,8 +8,8 @@ import struct
 import subprocess
 
 ROOT = Path(__file__).resolve().parents[1]
-# Each machine gets the same provider set from the same sources. The i386 set
-# is what a 32-bit process loads from SysWOW64.
+# Both machines share provider sources. The i386 set is what a 32-bit
+# process loads from SysWOW64.
 MACHINES = {
     "x64": {"target": "x86_64-pc-windows-msvc", "coff": 0x8664, "output": "target/user",
             "build": "target/runtime-build", "runtime": 0x180000000,
@@ -24,7 +24,11 @@ AMD64_ONLY = {"RtlAddGrowableFunctionTable", "RtlGrowFunctionTable", "RtlDeleteG
               "RtlAddFunctionTable", "RtlDeleteFunctionTable", "RtlLookupFunctionEntry", "RtlVirtualUnwind", "RtlUnwindEx", "__C_specific_handler"}
 # The owned msvcrt.dll implements AMD64 scope handling only.
 X86_ABSENT = {"msvcrt.dll"}
+# The legacy Direct3D 8 runtime is a WoW64 provider on x64 Windows.
+X86_ONLY = {"d3d8.dll": ["Direct3DCreate8"]}
 PROVIDER_ORDINALS = {
+    # Windows 10.0.26300 WoW64 export table.
+    ("d3d8.dll", "Direct3DCreate8"): 5,
     # WSOCK32 forwards these MSWSOCK functions on Windows build 26100.
     ("wsock32.dll", "AcceptEx"): 1141,
     ("wsock32.dll", "GetAcceptExSockaddrs"): 1142,
@@ -150,6 +154,7 @@ PROVIDER_ORDINALS.update({
 def provider_exports(root, machine):
     exports = json.loads((root / "user/runtime/exports.json").read_text(encoding="utf-8"))
     if machine == "x86":
+        exports.update(X86_ONLY)
         return {library: [name for name in names if name not in AMD64_ONLY]
                 for library, names in exports.items() if library not in X86_ABSENT}
     return exports

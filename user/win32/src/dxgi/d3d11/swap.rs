@@ -1,33 +1,5 @@
 use super::*;
-use alloc::vec::Vec;
-
-const RGBA: u32 = 28;
-const SWAP: Guid = guid(0x310d36a0_d2e7_4c0a_aa04_6a9d23b8886a);
-const SUBOBJECT: Guid = guid(0x3d3e0379_f9de_4d58_bb6c_18d62992f1a6);
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub(in crate::dxgi) struct ChainDesc {
-    width: u32,
-    height: u32,
-    refresh: [u32; 2],
-    format: u32,
-    scan: u32,
-    scaling: u32,
-    samples: u32,
-    quality: u32,
-    usage: u32,
-    count: u32,
-    window: Handle,
-    windowed: i32,
-    effect: u32,
-    flags: u32,
-}
-const _: () = {
-    assert!(size_of::<ChainDesc>() == 72);
-    assert!(core::mem::offset_of!(ChainDesc, window) == 48);
-    assert!(core::mem::offset_of!(ChainDesc, flags) == 64);
-};
+use crate::dxgi::window::{ChainDesc, RGBA, SUBOBJECT, SWAP, client, present_pixels};
 
 #[repr(C)]
 pub(in crate::dxgi) struct Chain {
@@ -53,22 +25,6 @@ impl Interface for Chain {
             dealloc(this.cast(), Layout::new::<Self>());
         }
     }
-}
-
-fn client(window: Handle) -> Option<(u32, u32)> {
-    let mut r = crate::Rect {
-        left: 0,
-        top: 0,
-        right: 0,
-        bottom: 0,
-    };
-    if unsafe { crate::GetClientRect(window, &mut r) } == 0 {
-        return None;
-    }
-    Some((
-        r.right.saturating_sub(r.left).clamp(0, 8192) as u32,
-        r.bottom.saturating_sub(r.top).clamp(0, 8192) as u32,
-    ))
 }
 
 unsafe fn back_buffer(d: *mut Device, sd: &mut ChainDesc) -> Result<*mut Resource, i32> {
@@ -212,6 +168,13 @@ pub(super) unsafe extern "system" fn resize(
     }
     unsafe {
         let old = (*c).back;
+        // An internal copy pin must not look like a live application view.
+        // Preserve the old pixels in case allocation of the replacement fails.
+        let ctx = &raw mut (*(*c).device).context;
+        if !(*ctx).batch.resolve_copy(old) {
+            fault(ctx);
+            return reason((*c).device);
+        }
         if (*old).busy() {
             return INVALID;
         }
@@ -261,41 +224,11 @@ pub(super) unsafe extern "system" fn present(c: *mut Chain, interval: u32, flags
             return hr;
         }
     }
-    let (w, h) = (w as usize, h as usize);
-    let (sw, sh) = (sd.width as usize, sd.height as usize);
-    // Bound each GDI transfer to 4 MiB. Discard swaps ignore source alpha.
-    let rows = h.min((4 << 20) / (4 * w));
-    let mut band = Vec::new();
-    if band.try_reserve_exact(rows * w).is_err() {
-        return MEMORY;
-    }
-    band.resize(rows * w, 0u32);
-    let dc = unsafe { crate::GetDC(sd.window) };
-    if dc == 0 {
-        return INVALID;
-    }
-    let mut status = 0;
-    for y in (0..h).step_by(rows) {
-        let n = rows.min(h - y);
-        let src = unsafe { (*(*c).back).pixels() };
-        for row in 0..n {
-            let offset = ((y + row) * sh / h) * sw;
-            for x in 0..w {
-                let p = src[offset + x * sw / w];
-                band[row * w + x] = if sd.format == RGBA {
-                    0xff000000 | (p & 0xff00) | ((p & 0xff) << 16) | ((p >> 16) & 0xff)
-                } else {
-                    p | 0xff000000
-                };
-            }
-        }
-        if unsafe { crate::dib(dc, 0, y as i32, w, n, &band) } == 0 {
-            status = INVALID;
-            break;
-        }
-    }
-    unsafe {
-        crate::ReleaseDC(sd.window, dc);
-    }
-    status
+    present_pixels(
+        sd.window,
+        (w, h),
+        (sd.width, sd.height),
+        sd.format,
+        unsafe { (*(*c).back).pixels() },
+    )
 }

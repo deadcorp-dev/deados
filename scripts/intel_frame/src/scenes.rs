@@ -1,7 +1,9 @@
 //! Fixed-function scenes drawn twice through SoftGL: on the CPU, and with
 //! the drawable promoted to the Gen6 device. The pixels are compared.
 use crate::{API, png};
-use deados_softgl::{Command, Command::*, Context, Fixed, Surface, flush_device, frame_stats};
+use deados_softgl::{
+    Command, Command::*, Context, Fixed, SamplerValue, Surface, flush_device, frame_stats,
+};
 use std::time::Instant;
 
 const TEXTURE_2D: u32 = 0x0de1;
@@ -107,7 +109,11 @@ impl Gl<'_> {
         self.fixed(Fixed::Parameter(TEXTURE_2D, 0x2803, wrap));
     }
     fn env(&mut self, mode: u32) {
-        self.fixed(Fixed::Environment(0x2300, 0x2200, mode));
+        self.fixed(Fixed::Environment(
+            0x2300,
+            0x2200,
+            SamplerValue::Integer(mode as i32),
+        ));
     }
 }
 

@@ -21,7 +21,7 @@ static REJECTED: AtomicU64 = AtomicU64::new(0);
 #[cfg(not(any(feature = "gen6-coverage", feature = "reference-coverage")))]
 pub(super) fn available() -> bool {
     use deados_abi::graphics as op;
-    crate::d3dkmt::call(op::TILE_VERSION, &[]) == Ok(op::TILE_V1)
+    cfg!(target_arch = "x86_64") && crate::d3dkmt::call(op::TILE_VERSION, &[]) == Ok(op::TILE_V1)
 }
 
 /// Private runtime diagnostic. No external records or caller-owned pointers.
@@ -38,11 +38,12 @@ pub extern "system" fn DeadosGraphicsCounter(index: u32) -> u64 {
         2 => REJECTED.load(Ordering::Relaxed),
         3 | 4 => BATCHES[(index - 3) as usize].load(Ordering::Relaxed),
         5 => PRESENTS.load(Ordering::Relaxed),
+        6..=9 => super::super::frame::counters::get(index - 6),
         _ => u64::MAX,
     }
 }
 
-#[cfg(not(feature = "reference-coverage"))]
+#[cfg(all(target_arch = "x86_64", not(feature = "reference-coverage")))]
 pub(super) mod hardware {
     use super::*;
 

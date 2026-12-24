@@ -13,7 +13,7 @@ fn stage(p: &mut Programs, t: u32, src: &str) -> u32 {
     );
     id
 }
-fn link(p: &mut Programs, v: &str, f: &str) -> u32 {
+pub(super) fn link(p: &mut Programs, v: &str, f: &str) -> u32 {
     let id = p.create(None).unwrap();
     for (t, s) in [(0x8b31, v), (0x8b30, f)] {
         let shader = stage(p, t, s);
@@ -24,7 +24,208 @@ fn link(p: &mut Programs, v: &str, f: &str) -> u32 {
     p.link(id).unwrap();
     id
 }
+mod bindings;
 mod blocks;
+mod locations;
+mod matrices;
+
+#[test]
+fn batch_depth_test_uses_the_attached_row_and_precision() {
+    use crate::{Command::*, Context, Surface};
+    let mut c = Context::new(8, 8);
+    let mut s = Surface::default();
+    assert!(s.resize(8, 8));
+    let mut f = 0;
+    c.gen_framebuffers(1, |_, name| f = name);
+    c.bind_framebuffer(0x8d40, f);
+    for (point, format) in [(0x8ce0, 0x8058), (0x8d00, 0x81a5)] {
+        let mut r = 0;
+        c.gen_renderbuffers(1, |_, name| r = name);
+        c.bind_renderbuffer(0x8d41, r);
+        c.renderbuffer_storage(0x8d41, format, 8, 8);
+        c.framebuffer_renderbuffer(0x8d40, point, 0x8d41, r);
+    }
+    let id = link(
+        &mut c.programs,
+        "attribute vec3 pos; void main(){gl_Position=vec4(pos,1.0);}",
+        "uniform vec4 tint; void main(){gl_FragColor=tint;}",
+    );
+    c.programs.select(id).unwrap();
+    assert!(c.programs.active().unwrap().runner().is_some());
+    let tint = c.programs.location(id, "tint", true).unwrap();
+    c.submit(&mut s, Enable(0xb71, true));
+    c.submit(&mut s, Clear(0x4100));
+    c.enable_attrib(2, true);
+    let mut draw = |top: f32, z: f32, color: [f32; 4]| {
+        let quad = [-1., -1., z, 1., -1., z, 1., top, z, -1., top, z];
+        c.attrib_pointer(2, 3, 0x1406, false, 0, quad.as_ptr().cast());
+        c.programs
+            .uniform(tint, 1, 0x8b52, false, |i| color[i])
+            .unwrap();
+        // SAFETY: quad supplies four tightly packed vec3 attributes.
+        unsafe { c.draw(&mut s, 6, 0, 4, None) };
+        assert_eq!(c.take_error(), 0);
+    };
+    draw(0., -0.5, [1., 0., 0., 1.]);
+    draw(1., 0.5, [0., 1., 0., 1.]);
+    // The third quad is slightly nearer in float but ties the first in D16.
+    draw(0., -0.500001, [0., 0., 1., 1.]);
+    c.read_surface(&mut s, |p| {
+        assert_eq!(p.rgba(3, 6), [0, 255, 0, 255]);
+        assert_eq!(p.rgba(3, 1), [255, 0, 0, 255]);
+        assert!((p.depth_at(3, 1) - 0.25).abs() < 0.00001);
+        assert!((p.depth_at(3, 6) - 0.75).abs() < 0.00001);
+    });
+}
+
+#[test]
+fn explicit_fetch_checks_sampler_types_and_reads_base_relative_levels() {
+    let (mut c, mut s) = target();
+    c.bind_texture(0xde1, 8);
+    c.image(0xde1, 1, 0x8058, [4, 2], 0, |_, _| [255, 0, 0, 255]);
+    c.image(0xde1, 2, 0x8058, [2, 1], 0, |x, _| {
+        [0, 255 * x as u8, 0, 255]
+    });
+    c.parameter(0xde1, 0x813c, 1);
+    c.parameter(0xde1, 0x813d, 2);
+    c.active_texture(0x84c1);
+    c.bind_texture(0x9100, 4);
+    c.multisample_image(0x9100, 2, 0x8058, [3, 5], true);
+    let p = &mut c.programs;
+    let id = link(
+        p,
+        "#version 150\nvoid main(){gl_Position=vec4(0.);}",
+        "#version 150 core\nuniform sampler2D a; uniform sampler2DMS b; uniform ivec2 offset;
+         out vec4 result; void main(){
+            ivec2 size=textureSize(b);
+            ivec2 coords=ivec2(0.9,0.9)+offset;
+            result=vec4(texelFetch(a,coords,1).g,float(textureSize(a,1).x),vec2(size));}",
+    );
+    p.select(id).unwrap();
+    p.validate(id).unwrap();
+    assert_eq!(p.query(id, false, 0x8b83), Ok(0));
+    unsafe { c.draw(&mut s, 4, 0, 3, None) };
+    assert_eq!(c.take_error(), INVALID_OPERATION);
+    let p = &mut c.programs;
+    let b = p.location(id, "b", true).unwrap();
+    let offset = p.location(id, "offset", true).unwrap();
+    p.uniform(b, 1, 0x1404, false, |_| 1.).unwrap();
+    p.uniform(offset, 1, 0x8b53, false, |i| [1., 0.][i])
+        .unwrap();
+    p.validate(id).unwrap();
+    assert_eq!(p.query(id, false, 0x8b83), Ok(1));
+    let value =
+        p.active()
+            .unwrap()
+            .fragment((&c.textures, &c.buffers), [0.; 4], true, None, |_| {
+                Default::default()
+            });
+    assert_eq!(value, Some(([1., 2., 3., 5.], 0.)));
+    assert!(c.textures.fetch_level(0, [0, 0], -1).is_none());
+    assert!(c.textures.fetch_multisample(1, [0, 0], 2).is_none());
+    assert!(c.textures.fetch_multisample(1, [-1, 0], 0).is_none());
+    assert!(c.textures.fetch_multisample(1, [3, 0], 1).is_none());
+}
+
+#[test]
+fn line_sampler_versions_dimensions_and_base_relative_reads() {
+    let (mut c, _) = target();
+    let line = 0xde0;
+    c.bind_texture(line, 8);
+    c.image(line, 1, 0x8058, [4, 1], 0, |_, _| [255, 0, 0, 255]);
+    c.image(line, 2, 0x8058, [2, 1], 0, |x, _| {
+        [0, 255 * x as u8, 0, 255]
+    });
+    c.parameter(line, 0x813c, 1);
+    c.parameter(line, 0x813d, 2);
+    c.bind_texture(0xde1, 5);
+    c.image(0xde1, 0, 0x8058, [1, 1], 0, |_, _| [0, 0, 255, 255]);
+    let p = &mut c.programs;
+    let legacy = link(
+        p,
+        "#version 120\nvoid main(){gl_Position=vec4(0.);}",
+        "#version 120\nuniform sampler1D strip; void main(){gl_FragColor=texture1D(strip,0.5);}",
+    );
+    p.select(legacy).unwrap();
+    let value =
+        p.active()
+            .unwrap()
+            .fragment((&c.textures, &c.buffers), [0.; 4], true, None, |_| {
+                Default::default()
+            });
+    assert_eq!(value, Some(([1., 0., 0., 1.], 0.)));
+    let id = link(
+        p,
+        "#version 130\nvoid main(){gl_Position=vec4(0.);}",
+        "#version 130\nuniform sampler1D a; uniform sampler2D b;
+         out vec4 result; void main(){result=vec4(texelFetch(a,1,1).g,float(textureSize(a,1)),
+            float(textureSize(a,0)),texture(b,vec2(0.)).b);}",
+    );
+    p.select(id).unwrap();
+    p.validate(id).unwrap();
+    assert_eq!(p.query(id, false, 0x8b83), Ok(0));
+    let unit = p.location(id, "b", true).unwrap();
+    p.uniform(unit, 1, 0x1404, false, |_| 3.).unwrap();
+    c.bind_texture_unit(3, 5);
+    let p = &mut c.programs;
+    p.validate(id).unwrap();
+    assert_eq!(p.query(id, false, 0x8b83), Ok(1));
+    let value =
+        p.active()
+            .unwrap()
+            .fragment((&c.textures, &c.buffers), [0.; 4], true, None, |_| {
+                Default::default()
+            });
+    assert_eq!(value, Some(([1., 2., 4., 1.], 0.)));
+    for expr in [
+        "texture(a,vec2(0.))",
+        "texture2D(a,vec2(0.))",
+        "texelFetch(a,ivec2(0),0)",
+        "texelFetch(a,0.0,0)",
+        "vec4(textureSize(a))",
+    ] {
+        let shader = p.create(Some(0x8b30)).unwrap();
+        p.source(
+            shader,
+            alloc::format!("#version 130\nuniform sampler1D a;out vec4 c;void main(){{c={expr};}}")
+                .into_bytes(),
+        )
+        .unwrap();
+        p.compile(shader).unwrap();
+        assert_eq!(p.query(shader, true, 0x8b81), Ok(0), "{expr}");
+    }
+}
+
+#[test]
+fn sample_fetch_rejects_filtered_and_mistyped_operands() {
+    let mut p = Programs::default();
+    for (version, expr) in [
+        ("140", "texelFetch(s, ivec2(0), 0)"),
+        ("150", "texture(s, vec2(0.0))"),
+        ("150", "texelFetch(s, vec2(0.0), 0)"),
+        ("150", "texelFetch(s, ivec2(0), 0.0)"),
+        ("150", "vec4(textureSize(s, 0))"),
+        ("150", "texelFetch(s, ivec2(0))"),
+    ] {
+        let id = p.create(Some(0x8b30)).unwrap();
+        p.source(
+            id,
+            alloc::format!(
+                "#version {version}\nuniform sampler2DMS s;out vec4 c;void main(){{c={expr};}}"
+            )
+            .into_bytes(),
+        )
+        .unwrap();
+        p.compile(id).unwrap();
+        assert_eq!(p.query(id, true, 0x8b81), Ok(0), "{expr}");
+    }
+    stage(
+        &mut p,
+        0x8b30,
+        "#version 140\n#extension GL_ARB_texture_multisample : require\nuniform sampler2DMS s;
+        out vec4 c;void main(){c=texelFetch(s,ivec2(0),0);}",
+    );
+}
 
 #[test]
 fn shadow_lookups_check_sampler_type_version_and_projection() {
@@ -45,10 +246,12 @@ fn shadow_lookups_check_sampler_type_version_and_projection() {
             source,
         );
         p.select(id).unwrap();
-        let value = p
-            .active()
-            .unwrap()
-            .fragment(&c.textures, [0.; 4], true, None, |_| Default::default());
+        let value =
+            p.active()
+                .unwrap()
+                .fragment((&c.textures, &c.buffers), [0.; 4], true, None, |_| {
+                    Default::default()
+                });
         assert_eq!(value, Some(([0.5, 0.5, 0.5, 1.], 0.)));
     }
     let id = link(
@@ -57,10 +260,12 @@ fn shadow_lookups_check_sampler_type_version_and_projection() {
         "#version 140\nuniform sampler2DShadow z;out vec4 color;void main(){color=vec4(texture(z,vec3(0.5)),textureProj(z,vec4(1.,1.,1.,2.)),texture(z,vec3(0.25,0.5,0.5)),1.);}",
     );
     p.select(id).unwrap();
-    let value = p
-        .active()
-        .unwrap()
-        .fragment(&c.textures, [0.; 4], true, None, |_| Default::default());
+    let value =
+        p.active()
+            .unwrap()
+            .fragment((&c.textures, &c.buffers), [0.; 4], true, None, |_| {
+                Default::default()
+            });
     assert_eq!(value, Some(([0.5, 0.5, 0., 1.], 0.)));
     for expr in [
         "shadow2D(z,vec2(0.))",
@@ -105,7 +310,8 @@ fn texture_readbacks_feed_the_fragment_program() {
     let tiles = coverage
         .sample_inputs(program.sample_inputs(), |source, (unit, k, _)| {
             assert_eq!(k, 0);
-            let color = match unit {
+            assert!(!unit.line);
+            let color = match unit.unit {
                 0 => 0xffff0000,
                 3 => 0x0000ff00,
                 _ => panic!(),
@@ -115,7 +321,7 @@ fn texture_readbacks_feed_the_fragment_program() {
         .unwrap();
     // With no texture objects bound, re-sampling would yield black.
     let color = program.fragment(
-        &Default::default(),
+        (&Default::default(), &Default::default()),
         [0.; 4],
         true,
         Some((&tiles, 0, 0)),
@@ -201,10 +407,12 @@ fn preprocessor_integer_conditions_and_transpose() {
         #endif"#,
     );
     p.select(id).unwrap();
-    let value = p
-        .active()
-        .unwrap()
-        .fragment(&c.textures, [0.; 4], true, None, |_| Default::default());
+    let value =
+        p.active()
+            .unwrap()
+            .fragment((&c.textures, &c.buffers), [0.; 4], true, None, |_| {
+                Default::default()
+            });
     assert_eq!(value, Some(([0.25, 0.75, 0.5, 1.], 0.)));
     let shader = p.create(Some(0x8b30)).unwrap();
     for src in [
@@ -432,8 +640,6 @@ fn visibility_tracks_depth_and_masks_and_resets_each_draw() {
     c.begin_query(target, id);
     c.begin_query(target, next);
     assert_eq!(c.take_error(), INVALID_OPERATION);
-    c.delete_queries(1, |_| id);
-    assert_eq!(c.take_error(), INVALID_OPERATION);
     assert_eq!(c.query_info(target, 0x8865), Some(id));
     assert_eq!(c.query_result(id, 0x8866), None);
     assert_eq!(c.take_error(), INVALID_OPERATION);
@@ -544,6 +750,22 @@ fn versioned_shader_inputs_and_outputs() {
         ),
         (0x8b31, "#version 140\nvoid main(){gl_InstanceID=0;}"),
         (0x8b31, "#version 140\nvoid main(){gl_VertexID=0;}"),
+        (
+            0x8b31,
+            "#version 150\nvoid main(){gl_Position=vec4(float(gl_DrawIDARB));}",
+        ),
+        (
+            0x8b31,
+            "#version 150\n#extension GL_ARB_shader_draw_parameters : enable\nvoid main(){gl_BaseInstanceARB=1;}",
+        ),
+        (
+            0x8b31,
+            "#version 150\n#extension GL_ARB_shader_draw_parameters : require\n#extension GL_ARB_shader_draw_parameters : disable\nvoid main(){gl_Position=vec4(float(gl_BaseVertexARB));}",
+        ),
+        (
+            0x8b30,
+            "#version 150\n#extension GL_ARB_shader_draw_parameters : require\nout vec4 a; void main(){a=vec4(float(gl_DrawIDARB));}",
+        ),
         (
             0x8b30,
             "#version 140\nout vec4 a; out vec4 a; void main(){a=vec4(0.);}",
@@ -750,4 +972,54 @@ fn varying_shader_consumes_returned_samples_and_retires_stale_color() {
         assert_eq!(s.coverage_stats(), (1, 7));
         assert_eq!(c.take_error(), 0);
     }
+}
+
+#[test]
+fn same_image_uses_independent_sampler_objects_in_one_fragment() {
+    use crate::SamplerValue::Integer;
+    let (mut c, _) = target();
+    let mut ids = [0; 2];
+    c.gen_samplers(2, |i, id| ids[i] = id);
+    for (unit, id) in ids.into_iter().enumerate() {
+        c.active_texture(0x84c0 + unit as u32);
+        c.bind_texture(0xde1, 7);
+        c.bind_sampler(unit as u32, id);
+        c.sampler_parameter(id, 0x2801, Integer(0x2600));
+    }
+    c.sampler_parameter(ids[1], 0x2802, Integer(0x812f));
+    c.image(0xde1, 0, 4, [2, 1], 0, |x, _| {
+        if x == 0 {
+            [255, 0, 0, 255]
+        } else {
+            [0, 255, 0, 255]
+        }
+    });
+    let p = &mut c.programs;
+    let id = link(
+        p,
+        "void main(){gl_Position=vec4(0.);}",
+        "uniform sampler2D a,b;
+         void main(){ vec2 uv=vec2(1.25,0.5);
+            gl_FragColor=vec4(texture2D(a,uv).rg,texture2D(b,uv).rg); }",
+    );
+    p.select(id).unwrap();
+    let b = p.location(id, "b", true).unwrap();
+    p.uniform(b, 1, 0x1404, false, |_| 1.).unwrap();
+    let read = |c: &crate::Context| {
+        c.programs
+            .active()
+            .unwrap()
+            .fragment((&c.textures, &c.buffers), [0.; 4], true, None, |_| {
+                Default::default()
+            })
+            .unwrap()
+            .0
+    };
+    assert_eq!(read(&c), [1., 0., 0., 1.]);
+    c.bind_sampler(0, ids[1]);
+    c.bind_sampler(1, ids[0]);
+    assert_eq!(read(&c), [0., 1., 1., 0.]);
+    c.delete_sampler(ids[0]);
+    assert_eq!(read(&c), [0., 1., 0., 0.]);
+    assert_eq!(c.take_error(), 0);
 }

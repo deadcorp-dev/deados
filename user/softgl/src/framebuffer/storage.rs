@@ -5,8 +5,10 @@ pub(super) struct Renderbuffer {
     pub name: u32,
     pub bound: bool,
     pub deleted: bool,
+    pub(super) parked: usize,
     pub(super) format: u32,
     size: [usize; 2],
+    samples: usize,
     color: Vec<[u8; 4]>,
     pub(super) depth: Vec<f32>,
     pub(super) stencil: Vec<u8>,
@@ -26,11 +28,13 @@ impl Renderbuffer {
             _ => 0,
         }
     }
-    fn color_bits(&self) -> [u32; 4] {
+    fn color_channels(&self) -> u32 {
         match self.format {
-            0x8051 | 0x1907 => [8, 8, 8, 0],
-            0x8058 | 0x1908 | 0x8c43 => [8; 4],
-            _ => [0; 4],
+            0x8229 | 0x1903 => 1,
+            0x822b | 0x8227 => 2,
+            0x8051 | 0x1907 => 3,
+            0x8058 | 0x1908 | 0x8c43 => 4,
+            _ => 0,
         }
     }
 }
@@ -71,13 +75,16 @@ impl Context {
             if target != RB {
                 return Err(INVALID_ENUM);
             }
-            c.targets.renderbuffer = if name == 0 {
+            let binding = if name == 0 {
                 None
             } else {
                 let i = c.targets.buffer_index(name).ok_or(INVALID_OPERATION)?;
                 c.targets.buffers[i].bound = true;
                 Some(i)
             };
+            if let Some(old) = core::mem::replace(&mut c.targets.renderbuffer, binding) {
+                c.release_attachment(Attachment::Renderbuffer(old));
+            }
             Ok(())
         })
     }
@@ -106,21 +113,36 @@ impl Context {
         })
     }
     pub fn renderbuffer_storage(&mut self, target: u32, format: u32, w: i32, h: i32) {
+        self.renderbuffer_storage_multisample(target, 0, format, w, h);
+    }
+
+    pub fn renderbuffer_storage_multisample(
+        &mut self,
+        target: u32,
+        samples: i32,
+        format: u32,
+        w: i32,
+        h: i32,
+    ) {
         self.fb_op(|c| {
             if target != RB {
                 return Err(INVALID_ENUM);
             }
             let index = c.targets.renderbuffer.ok_or(INVALID_OPERATION)?;
             let size = [w as usize, h as usize];
-            if size.iter().any(|&v| v > MAX_SIZE) {
+            if size.iter().any(|&v| v > MAX_SIZE) || !(0..=MAX_SAMPLES).contains(&samples) {
                 return Err(INVALID_VALUE);
             }
-            let n = size[0] * size[1];
+            let samples = storage_samples(samples);
+            let n = size[0] * size[1] * samples.max(1);
             // Build the replacement before releasing the previous attachment.
             let mut b = Renderbuffer {
                 format,
                 size,
+                samples,
                 name: c.targets.buffers[index].name,
+                parked: c.targets.buffers[index].parked,
+                deleted: c.targets.buffers[index].deleted,
                 bound: true,
                 ..Default::default()
             };
@@ -132,9 +154,10 @@ impl Context {
             if b.depth_bits() != 0 {
                 b.depth.try_reserve_exact(n).map_err(|_| OUT_OF_MEMORY)?;
                 b.depth.resize(n, 1.);
-            } else if b.color_bits()[0] != 0 {
+            } else if b.color_channels() != 0 {
                 b.color.try_reserve_exact(n).map_err(|_| OUT_OF_MEMORY)?;
-                b.color.resize(n, [0; 4]);
+                let alpha = if b.color_channels() == 4 { 0 } else { 255 };
+                b.color.resize(n, [0, 0, 0, alpha]);
             } else if b.stencil_bits() == 0 {
                 return Err(INVALID_ENUM);
             }
@@ -152,10 +175,16 @@ impl Context {
                 0x8d42 => b.size[0] as u32,
                 0x8d43 => b.size[1] as u32,
                 0x8d44 => b.format,
-                0x8d50..=0x8d53 => b.color_bits()[(pname - 0x8d50) as usize],
+                0x8d50..=0x8d53 => {
+                    if pname - 0x8d50 < b.color_channels() {
+                        8
+                    } else {
+                        0
+                    }
+                }
                 0x8d54 => b.depth_bits(),
                 0x8d55 => b.stencil_bits(),
-                0x8cab => 0,
+                0x8cab => b.samples as u32,
                 _ => return Err(INVALID_ENUM),
             };
             Ok(Some(value as i32))
@@ -191,25 +220,39 @@ impl Context {
         }
     }
 
-    pub(super) fn bits(&self, image: Attachment, key: u32) -> u32 {
+    fn color_channels(&self, image: Attachment) -> u32 {
         match image {
             Attachment::Empty => 0,
+            Attachment::Texture { serial, level, .. } => self
+                .textures
+                .attached(serial, level)
+                .map_or(0, |im| im.color_channels()),
+            Attachment::Renderbuffer(i) => self.targets.buffers[i].color_channels(),
+        }
+    }
+
+    pub(super) fn bits(&self, image: Attachment, key: u32) -> u32 {
+        if (0x8212..=0x8215).contains(&key) {
+            return if key - 0x8212 < self.color_channels(image) {
+                8
+            } else {
+                0
+            };
+        }
+        match image {
+            Attachment::Empty => 0,
+            Attachment::Texture { serial, level, .. } if key == 0x8217 => self
+                .textures
+                .attached(serial, level)
+                .map_or(0, |im| im.stencil_bits()),
             Attachment::Texture { serial, level, .. } if key == 0x8216 => self
                 .textures
                 .attached(serial, level)
                 .map_or(0, |im| im.depth_bits()),
-            Attachment::Texture { serial, level, .. } => match self
-                .textures
-                .attached(serial, level)
-                .and_then(|im| im.color_alpha())
-            {
-                Some(alpha) if key < 0x8215 || key == 0x8215 && alpha => 8,
-                _ => 0,
-            },
+            Attachment::Texture { .. } => 0,
             Attachment::Renderbuffer(i) => {
                 let b = &self.targets.buffers[i];
                 match key {
-                    0x8212..=0x8215 => b.color_bits()[(key - 0x8212) as usize],
                     0x8216 => b.depth_bits(),
                     0x8217 => b.stencil_bits(),
                     _ => 0,
@@ -227,7 +270,9 @@ impl Context {
         else {
             return match key {
                 0x8212..=0x8214 => 8,
+                0x8216 if self.window_stencil => 24,
                 0x8216 => 32,
+                0x8217 if self.window_stencil => 8,
                 _ => 0,
             };
         };
@@ -250,6 +295,31 @@ impl Context {
                 .map_or([0; 2], |im| im.size),
             Attachment::Renderbuffer(i) => self.targets.buffers[i].size,
         }
+    }
+
+    fn image_samples(&self, image: Attachment) -> (usize, bool) {
+        match image {
+            Attachment::Renderbuffer(i) => (self.targets.buffers[i].samples, true),
+            Attachment::Texture { serial, level, .. } => self
+                .textures
+                .attached(serial, level)
+                .map_or((0, true), |im| (im.samples, im.fixed_locations)),
+            Attachment::Empty => (0, true),
+        }
+    }
+
+    pub(super) fn frame_samples(&self, f: &Frame) -> usize {
+        f.images()
+            .find(|&a| a != Attachment::Empty)
+            .map_or(0, |a| self.image_samples(a).0)
+    }
+
+    pub(crate) fn draw_samples(&self) -> usize {
+        self.targets
+            .frames
+            .iter()
+            .find(|f| f.name == self.targets.draw)
+            .map_or(0, |f| self.frame_samples(f))
     }
 
     pub(super) fn status(&self, f: &Frame) -> u32 {
@@ -286,6 +356,15 @@ impl Context {
         if read != 0 && f.color(read) == Attachment::Empty {
             return 0x8cdc;
         }
+        let mut layouts = f
+            .images()
+            .filter(|a| *a != Attachment::Empty)
+            .map(|a| self.image_samples(a));
+        if let Some(first) = layouts.next()
+            && layouts.any(|layout| layout != first)
+        {
+            return 0x8d56; // GL_FRAMEBUFFER_INCOMPLETE_MULTISAMPLE
+        }
         COMPLETE
     }
     pub fn framebuffer_status(&mut self, target: u32) -> u32 {
@@ -297,6 +376,14 @@ impl Context {
                 .find(|f| f.name == name)
                 .map_or(COMPLETE, |f| c.status(f)))
         })
+    }
+
+    pub(crate) fn read_srgb(&self) -> bool {
+        self.targets
+            .frames
+            .iter()
+            .find(|f| f.name == self.targets.read)
+            .is_some_and(|f| self.srgb_attachment(f.color(self.state.read)))
     }
 
     fn color_storage(&mut self, image: Attachment) -> Option<&mut Vec<[u8; 4]>> {
@@ -324,23 +411,34 @@ impl Context {
             self.targets.draw
         };
         if name == 0 {
-            if matches!(access, Access::ReadStencil | Access::ReadPacked) {
+            if !window.window_stencil()
+                && matches!(access, Access::ReadStencil | Access::ReadPacked)
+            {
                 return self.error(INVALID_OPERATION);
             }
             if access == Access::ReadColor && self.state.read == 0 {
                 return self.error(INVALID_OPERATION);
             }
             // Device planes return to the CPU before anyone observes them.
-            match access {
+            let ready = match access {
                 Access::Draw => window.device_demote(),
-                Access::ReadDepth => window.device_read([false, true]),
+                Access::ReadDepth | Access::ReadPacked | Access::ReadStencil => {
+                    window.device_read([false, true])
+                }
                 _ => window.device_read([true, false]),
+            };
+            if !ready {
+                return self.error(INVALID_OPERATION);
             }
             return op(self, window);
         }
         let f = self.targets.frames.iter().find(|f| f.name == name).unwrap();
         if self.status(f) != COMPLETE {
             return self.error(INVALID_FRAMEBUFFER_OPERATION);
+        }
+        let samples = self.frame_samples(f);
+        if samples != 0 && access != Access::Draw {
+            return self.error(INVALID_OPERATION);
         }
         if access == Access::ReadColor && self.state.read == 0 {
             return self.error(INVALID_OPERATION);
@@ -364,9 +462,10 @@ impl Context {
                     let [w, h] = self.image_size(a);
                     [current[0].min(w), current[1].min(h)]
                 });
-        self.with_images(colors, depth, f.stencil, size, |c, s| {
-            if access == Access::Draw {
-                s.with_window_coverage(window, |target| op(c, target));
+        self.with_images(colors, depth, f.stencil, size, samples, |c, s| {
+            // The device tile contract currently evaluates pixel centers.
+            if access == Access::Draw && samples == 0 {
+                s.with_window_backend(window, c, op);
             } else {
                 op(c, s);
             }
@@ -379,6 +478,7 @@ impl Context {
         depth: Attachment,
         stencil: Attachment,
         size: [usize; 2],
+        samples: usize,
         op: impl FnOnce(&mut Context, &mut Surface),
     ) {
         // A single image can be attached at multiple points. Such writes
@@ -388,12 +488,23 @@ impl Context {
                 colors[i] = Attachment::Empty;
             }
         }
+        // A rendered texture may own a device-only copy. Resolve each
+        // attachment before moving any storage out of its owner.
+        for color in colors {
+            if let Attachment::Texture { serial, level, .. } = color
+                && let Some(image) = self.textures.attached_mut(serial, level)
+                && let Err(code) = image.resolve_copy()
+            {
+                return self.error(code);
+            }
+        }
         let mut target = Surface::attachment(
             size,
+            samples,
             colors.map(|a| {
                 (
                     self.image_size(a),
-                    self.bits(a, 0x8215) != 0,
+                    self.color_channels(a),
                     self.flags & crate::state::FRAMEBUFFER_SRGB != 0 && self.srgb_attachment(a),
                 )
             }),
@@ -407,8 +518,13 @@ impl Context {
                     s.swap_color(i, pixels);
                 }
             }
-            if let Attachment::Renderbuffer(i) = stencil {
-                s.swap_stencil(&mut c.targets.buffers[i].stencil);
+            match stencil {
+                Attachment::Texture { serial, level, .. } => {
+                    let image = c.textures.attached_mut(serial, level).unwrap();
+                    s.swap_stencil(&mut image.stencil);
+                }
+                Attachment::Renderbuffer(i) => s.swap_stencil(&mut c.targets.buffers[i].stencil),
+                Attachment::Empty => {}
             }
             match depth {
                 Attachment::Texture { serial, level, .. } => {

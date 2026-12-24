@@ -1,20 +1,25 @@
 //! Private scratch for one VirGL context. Only an idle renderer
 //! may expose readback bytes. Reset precedes return of all device loans.
 use super::profile::{Stage, Start};
-use super::{Pages, PhysicalMemory, Queue, Region, Serial};
+use super::{Error, Pages, PhysicalMemory, Queue, Region, Serial};
 use core::fmt::Write;
 use deados_kernel::graphics::{
     memory::{Pool, gpu::Backing},
     present::CursorMask,
     virtio::frames::{Action, Frame, Frames, Presentation},
-    virtio::virgl::{self, Op, PACKET, PLANE, Readback, Resource::*, TEXTURE_BYTES, Texture},
+    virtio::virgl::{
+        self, Op, PACKET, PLANE, Readback, Resource::*, Snapshot, TEXTURE_BYTES, Texture,
+    },
 };
 
 // Private CPU pages: vertex/UV streams, captured image and the exact
 // contents of the resident texture. No hash or client pointer is trusted.
-use deados_abi::graphics::{TRIANGLE_GROUP_WORDS, TRIANGLE_GROUPS, TRIANGLE_VERTICES};
+use deados_abi::graphics::{
+    TRIANGLE_GROUP_WORDS, TRIANGLE_GROUPS, TRIANGLE_MULTI_WORDS, TRIANGLE_VERTICES,
+    triangle_group_words,
+};
 const STREAMS: usize =
-    (TRIANGLE_VERTICES * 40 + TRIANGLE_GROUPS * TRIANGLE_GROUP_WORDS * 4).next_multiple_of(4096);
+    (TRIANGLE_VERTICES * 40 + TRIANGLE_GROUPS * TRIANGLE_MULTI_WORDS * 4).next_multiple_of(4096);
 const INPUT: usize = (STREAMS + (1 + virgl::SLOTS) * TEXTURE_BYTES).next_multiple_of(4096);
 
 struct GeometryPages(Pages);
@@ -55,6 +60,7 @@ pub(super) struct Renderer {
     packets: [Pages; 2],
     geometry: virgl::Geometry<GeometryPages>,
     output: Pages,
+    snapshot: Option<(Snapshot, Pages)>,
     input: Pages,
     draws: u64,
     read_bytes: u64,
@@ -69,7 +75,7 @@ pub(super) struct Renderer {
     image_draws: u64,
     captured_pixels: u64,
     sampled_bytes: u64,
-    groups: usize,
+    group_words: usize,
     buffer: Option<(u32, u32)>,
     resident: [Option<Texture>; virgl::SLOTS],
     // Most recently used slot first. Each slot has a fixed view and resource ID.
@@ -118,6 +124,7 @@ impl Renderer {
             geometry: virgl::Geometry::new(GeometryPages(mirror)),
             input,
             output,
+            snapshot: None,
             draws: 0,
             read_bytes: 0,
             presents: 0,
@@ -131,7 +138,7 @@ impl Renderer {
             image_draws: 0,
             captured_pixels: 0,
             sampled_bytes: 0,
-            groups: 0,
+            group_words: 0,
             buffer: None,
             resident: [None; virgl::SLOTS],
             order: core::array::from_fn(|i| i),
@@ -149,7 +156,11 @@ impl Renderer {
         }
         Pool::release(memory, self.input);
         Pool::release(memory, self.output);
-        let bytes = 2 * PACKET + INPUT + 3 * PLANE + virgl::GEOMETRY_BYTES;
+        let mut bytes = 2 * PACKET + INPUT + 3 * PLANE + virgl::GEOMETRY_BYTES;
+        if let Some((extent, pages)) = self.snapshot {
+            bytes += extent.bytes().next_multiple_of(4096);
+            Pool::release(memory, pages);
+        }
         assert_eq!(
             memory.statistics().free_pages - before,
             bytes / 4096,
@@ -485,10 +496,7 @@ impl Renderer {
         buffer: Option<(u32, u32)>,
         image: Option<(u32, u32)>,
     ) -> Option<(&mut [u8], &mut [u8], &mut [u8], &mut [u8])> {
-        if groups > TRIANGLE_GROUPS {
-            return None;
-        }
-        self.groups = groups;
+        self.group_words = triangle_group_words(groups)?;
         if count == 0 || count % 3 != 0 || count > deados_abi::graphics::TRIANGLE_VERTICES {
             return None;
         }
@@ -511,7 +519,7 @@ impl Renderer {
         Some((
             vertices,
             uv,
-            &mut rest[..groups * TRIANGLE_GROUP_WORDS * 4],
+            &mut rest[..self.group_words * 4],
             &mut images[..if image.is_some() {
                 0
             } else {
@@ -524,11 +532,10 @@ impl Renderer {
         input: &Pages,
         count: usize,
         textured: bool,
-        groups: usize,
+        group_words: usize,
     ) -> Option<(&[u32], &[u32])> {
         let n = count.checked_mul(if textured { 40 } else { 32 })?;
-        let data =
-            input.as_ref()[..STREAMS].get(..n.checked_add(groups * TRIANGLE_GROUP_WORDS * 4)?)?;
+        let data = input.as_ref()[..STREAMS].get(..n.checked_add(group_words * 4)?)?;
         // SAFETY: private page-aligned storage containing complete words.
         let words: &[u32] =
             unsafe { core::slice::from_raw_parts(data.as_ptr().cast(), data.len() / 4) };
@@ -537,10 +544,10 @@ impl Renderer {
 
     pub(super) fn valid(&self, count: usize) -> bool {
         if self.buffer.is_some() {
-            return Self::words(&self.input, 0, false, self.groups)
+            return Self::words(&self.input, 0, false, self.group_words)
                 .is_some_and(|(_, groups)| virgl::valid_groups(count, groups));
         }
-        Self::words(&self.input, count, self.texture.is_some(), self.groups).is_some_and(
+        Self::words(&self.input, count, self.texture.is_some(), self.group_words).is_some_and(
             |(words, groups)| {
                 let (vertices, uv) = words.split_at(count * 8);
                 virgl::valid_uv(uv)
@@ -642,7 +649,7 @@ impl Renderer {
                 .transpose()?
         };
         let n = if self.buffer.is_some() { 0 } else { count };
-        let (words, groups) = Self::words(&self.input, n, self.texture.is_some(), self.groups)
+        let (words, groups) = Self::words(&self.input, n, self.texture.is_some(), self.group_words)
             .ok_or("vertex count")?;
         let lighting = (!groups.is_empty()).then_some(virgl::Lighting { groups, rect });
         if let Some((owner, id)) = self.buffer {
@@ -917,7 +924,7 @@ impl Renderer {
         );
         self.geometry.stats = Default::default();
         self.buffer = None;
-        self.groups = 0;
+        self.group_words = 0;
         self.front = 0;
         self.submitted = 0;
         self.retired = 0;
@@ -987,6 +994,56 @@ impl Renderer {
         Ok(())
     }
 
+    /// Reserve once, on the first frame that cannot use the secondary
+    /// draw target. The screen extent is fixed for the device lifetime.
+    pub(super) fn reserve_snapshot(
+        &self,
+        memory: &mut PhysicalMemory<'_>,
+        dst: Region,
+        screen: Region,
+    ) -> Result<Option<(Snapshot, Pages)>, Error> {
+        if Snapshot::resource(dst) == SecondColor || self.snapshot.is_some() {
+            return Ok(None);
+        }
+        let extent = Snapshot::for_screen(screen);
+        let pages = Pool::reserve(memory, extent.bytes().div_ceil(4096)).ok_or(Error::NoMemory)?;
+        Ok(Some((extent, pages)))
+    }
+
+    /// Both presentation slots and any cursor work have drained. A
+    /// synchronous copy owns slot one until the front changes or restores.
+    pub(super) fn publish_frame(
+        &mut self,
+        queue: &mut Queue,
+        slot: usize,
+        dst: Region,
+        screen: Region,
+        mask: Option<CursorMask>,
+        snapshot: Option<(Snapshot, Pages)>,
+    ) -> Result<(), &'static str> {
+        if let Some((extent, pages)) = snapshot {
+            let address = pages.physical();
+            // Keep the loan through reset even on a partial attachment.
+            self.snapshot = Some((extent, pages));
+            for command in extent.create(address).ok_or("snapshot backing")? {
+                queue.render_words(&mut self.packets[0], |ticket, words| {
+                    command.encode(ticket, words)
+                })?;
+            }
+        }
+        let start = Start::now();
+        queue.render(
+            Op::PublishFrame(slot, dst, screen, mask.as_ref()),
+            &mut self.packets,
+        )?;
+        queue.profile.record(Stage::SwapBlit, start);
+        Self::flush_swap(queue, dst, screen)?;
+        self.front = 1;
+        self.masked += u64::from(mask.is_some());
+        self.presents += 1;
+        Ok(())
+    }
+
     fn flush_swap(queue: &mut Queue, dst: Region, screen: Region) -> Result<(), &'static str> {
         let start = Start::now();
         queue.send(super::Command::Flush(dst), screen.width, screen.height)?;
@@ -1021,7 +1078,11 @@ impl Renderer {
         let front = self.front;
         m.queue.submit(&mut self.frames, front, |motion| {
             // Select the source only after the last frame has retired.
-            let source = if front == 0 { Color } else { SecondColor };
+            let source = if front == 0 {
+                Color
+            } else {
+                motion.secondary_color()
+            };
             let uploads = queue.cursor.uploads;
             queue.submit_render(front, Op::MoveCursor(source, motion), &mut self.packets)?;
             m.start = Start::now();
@@ -1135,6 +1196,21 @@ impl Renderer {
         dst: Region,
         staged: Option<usize>,
     ) -> Result<&[u8], &'static str> {
+        if staged.is_none() && self.front == 1 && Snapshot::resource(dst) == FrameColor {
+            let (extent, pages) = self.snapshot.as_mut().ok_or("missing frame snapshot")?;
+            let (command, bytes) = extent.read(dst).ok_or("snapshot bounds")?;
+            let clear = Start::now();
+            pages.as_mut()[..bytes].fill(0);
+            queue.profile.record(Stage::Clear, clear);
+            let start = Start::now();
+            queue.render_words(&mut self.packets[0], |ticket, words| {
+                command.encode(ticket, words)
+            })?;
+            queue.profile.record(Stage::RestoreRead, start);
+            self.restores += 1;
+            self.read_bytes += bytes as u64;
+            return Ok(&Pages::as_ref(pages)[..bytes]);
+        }
         let rect = Readback::new(dst.width, dst.height).ok_or("client bounds")?;
         let slot = if let Some(count) = staged {
             self.submit(queue, count, rect, None)?;
@@ -1194,6 +1270,15 @@ impl Renderer {
             self.motion.covered
         );
         self.drop_images(queue)?;
+        if self.snapshot.is_some() {
+            for op in [
+                Op::Unlink(FrameColor),
+                Op::Detach(FrameColor),
+                Op::Free(FrameColor),
+            ] {
+                queue.render(op, &mut self.packets)?;
+            }
+        }
         for op in [
             Op::CursorSurface(false),
             Op::Scanout(false),

@@ -3,7 +3,9 @@
 mod program;
 use super::child::{Child, Interface};
 use super::*;
-pub(super) use program::{PixelConstants, Program, Read, Semantic, VertexConstants};
+pub(super) use program::{
+    Modulation, PixelConstants, Program, Read, Semantic, Tint, VertexConstants, linked,
+};
 
 pub(super) type Shader<const VERTEX: bool> = Child<Program<VERTEX>>;
 
@@ -126,29 +128,55 @@ pub(super) unsafe extern "system" fn get_pixel(
     }
 }
 
-pub(super) unsafe extern "system" fn constants<const VERTEX: bool, const SET: bool>(
+pub(super) const FLOAT: u8 = 0;
+pub(super) const INTEGER: u8 = 1;
+pub(super) const BOOLEAN: u8 = 2;
+
+// All six register files use DWORD-aligned arguments. The count is in
+// registers, with one BOOL or four numeric components per register.
+pub(super) unsafe extern "system" fn constants<
+    const VERTEX: bool,
+    const SET: bool,
+    const KIND: u8,
+>(
     device: *mut Device,
     first: u32,
-    data: *mut [f32; 4],
+    data: *mut u32,
     count: u32,
 ) -> i32 {
-    let limit = Program::<VERTEX>::LIMIT as u32;
+    let limit = if KIND == FLOAT {
+        Program::<VERTEX>::LIMIT as u32
+    } else {
+        16
+    };
     if first > limit || count > limit - first || data.is_null() {
         return INVALID;
     }
+    // SAFETY: the caller supplies count registers. The range was checked
+    // against this stage and file before taking a pointer into device state.
     unsafe {
         let _guard = device::lock(device);
-        let local = if VERTEX {
-            (*device).state.vertex_constants.as_mut_ptr()
+        let (base, stride) = if VERTEX {
+            bank::<_, KIND>(&mut (*device).state.vertex_constants)
         } else {
-            (*device).state.constants.as_mut_ptr()
-        }
-        .add(first as usize);
+            bank::<_, KIND>(&mut (*device).state.constants)
+        };
+        let local = base.add(first as usize * stride);
+        let words = count as usize * stride;
         if SET {
-            ptr::copy_nonoverlapping(data, local, count as usize);
+            ptr::copy_nonoverlapping(data, local, words);
         } else {
-            ptr::copy_nonoverlapping(local, data, count as usize);
+            ptr::copy_nonoverlapping(local, data, words);
         }
     }
     OK
+}
+
+fn bank<const N: usize, const KIND: u8>(c: &mut program::Constants<N>) -> (*mut u32, usize) {
+    match KIND {
+        FLOAT => (c.float.as_mut_ptr().cast(), 4),
+        INTEGER => (c.integer.as_mut_ptr().cast(), 4),
+        BOOLEAN => (c.boolean.as_mut_ptr().cast(), 1),
+        _ => unreachable!(),
+    }
 }

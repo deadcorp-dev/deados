@@ -10,6 +10,15 @@ pub enum PixelOp {
     Mul,
 }
 
+impl PixelOp {
+    fn code(self) -> u32 {
+        match self {
+            Self::Add => 128,
+            Self::Mul => 184,
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Selection {
     channel: u8,
@@ -59,6 +68,22 @@ impl PixelExpr {
             first: Some(pc),
             ..Self::constant([0.; 4])
         }
+    }
+
+    /// Recognize a single RGBA operation on two unmodified samples.
+    /// Masked writes can select different channels or operations per lane.
+    pub fn sample_pair(&self) -> Option<(usize, usize, PixelOp)> {
+        if self.count != 1 || self.prefix != 0 || self.select != Self::sample(0).select {
+            return None;
+        }
+        let first = self.first?;
+        let second = self.second?;
+        [PixelOp::Add, PixelOp::Mul].into_iter().find_map(|op| {
+            self.ops
+                .iter()
+                .all(|lane| lane[0] == [op.code() | 512, 0])
+                .then_some((first, second, op))
+        })
     }
 
     /// Four two-bit source components, low component first. Permute
@@ -122,10 +147,7 @@ impl PixelExpr {
             return None;
         }
         // The private word ABI uses bit 7 for floats, bit 9 for column B.
-        let kind = match op {
-            PixelOp::Add => 128,
-            PixelOp::Mul => 184,
-        };
+        let kind = op.code();
         if let Some(pc) = rhs.first {
             if let Some(prev) = self.second {
                 // A later reference to the original sample cannot use a
@@ -330,6 +352,35 @@ impl CoverageSource {
 mod tests {
     use super::*;
     use core::sync::atomic::{AtomicU32, Ordering};
+
+    #[test]
+    fn only_a_uniform_operation_on_unmodified_samples_can_use_the_pair_program() {
+        use PixelOp::{Add, Mul};
+        let a = PixelExpr::sample(3);
+        let b = PixelExpr::sample(8);
+        let sum = a.binary(Add, b).unwrap();
+        let product = b.binary(Mul, a).unwrap();
+        assert!(matches!(sum.sample_pair(), Some((3, 8, Add))));
+        assert!(matches!(product.sample_pair(), Some((8, 3, Mul))));
+        assert!(
+            a.binary(Mul, b)
+                .unwrap()
+                .masked(Some(sum), 7)
+                .unwrap()
+                .sample_pair()
+                .is_none()
+        );
+        assert!(sum.swizzle(0xc6).sample_pair().is_none());
+        assert!(
+            a.binary(Add, b.negated().unwrap())
+                .unwrap()
+                .sample_pair()
+                .is_none()
+        );
+        let scaled = a.binary(Mul, PixelExpr::constant([0.5; 4])).unwrap();
+        assert!(scaled.sample_pair().is_none());
+        assert!(scaled.binary(Add, b).unwrap().sample_pair().is_none());
+    }
 
     #[test]
     fn pixel_chain_requires_an_accumulator_and_at_most_two_sources() {

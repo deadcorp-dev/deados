@@ -8,6 +8,31 @@ use super::{
     RGBA16_UNORM, float, unorm,
 };
 
+impl super::packed::Color8 {
+    // BC1 through BC3 have already been expanded into RGBA8 by the
+    // time we upload a shader view. Keep the transfer function separate
+    // so the device can decode each sample before filtering.
+    pub(in crate::dxgi) fn sampled(format: u32) -> Option<(Self, bool)> {
+        let color = match format {
+            29 | 71 | 72 | 74 | 75 | 77 | 78 => Self::Rgba,
+            91 => Self::Bgra,
+            _ => Self::view(format)?,
+        };
+        Some((color, srgb(format)))
+    }
+
+    pub(in crate::dxgi) fn view(format: u32) -> Option<Self> {
+        match format {
+            R8_UNORM => Some(Self::Red),
+            RG8_UNORM => Some(Self::Rg),
+            A8_UNORM => Some(Self::Alpha),
+            28 => Some(Self::Rgba),
+            BGRA => Some(Self::Bgra),
+            _ => None,
+        }
+    }
+}
+
 // The two-word storage layout is shared. Only a typed view selects how
 // to interpret those words when sampling, writing or averaging pixels.
 #[derive(Clone, Copy)]
@@ -49,6 +74,10 @@ impl Rgba16 {
 
 pub(super) fn depth_format(format: u32) -> bool {
     matches!(format, D16 | D24S8 | D32)
+}
+
+pub(super) fn volume_format(format: u32) -> bool {
+    renderable(format) && !depth_format(format) && linear_format(format) != D24S8
 }
 
 pub(super) fn renderable(format: u32) -> bool {

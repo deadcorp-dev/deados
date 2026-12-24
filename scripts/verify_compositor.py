@@ -1,5 +1,6 @@
-"""Measure a diskless 1024x768 desktop ISO with QEMU on Linux or WSL."""
+"""Measure a 1024x768 desktop ISO with QEMU on Linux, WSL or Windows."""
 import argparse
+from contextlib import ExitStack
 import difflib
 import json
 import os
@@ -8,6 +9,7 @@ import re
 import socket
 import statistics
 import subprocess
+import sys
 import tempfile
 import time
 
@@ -244,7 +246,16 @@ def draw_capture(path, name):
     return path.with_name(f"{path.stem}-{name}.png")
 
 
-def graphics(vm, stream, directory, mesh=False, reference=None, program="gl", capture_path=None, frames=None, coverage=None, virgl=False):
+def check_virgl_draw(log, vertices):
+    draw = re.search(r"VirGL application draw vertices=(\d+) color and depth fenced", log)
+    if not draw or int(draw[1]) != vertices:
+        raise RuntimeError(f"Unexpected first VirGL draw: {draw}")
+    print("Verified fenced VirGL readback, vertices", int(draw[1]))
+
+
+def graphics(vm, stream, directory, mesh=False, reference=None, program="gl", capture_path=None,
+             frames=None, coverage=None, virgl=False, readback_only=False, gl_arch="x64",
+             require_compute=False):
     """Launch a graphics probe on the guest desktop."""
     serial = directory / "serial.log"
     screen = directory / "triangle.ppm"
@@ -271,11 +282,14 @@ def graphics(vm, stream, directory, mesh=False, reference=None, program="gl", ca
         input_command(f"sendkey {name} 75")
 
     def launch(arguments, program="triangle"):
-        key("meta_l-r")
-        time.sleep(1.7)
+        # Under host load, Windows TCG can take longer than a quarter
+        # second to deliver the release for a 75 ms guest keypress.
+        delay = .55 if os.name == "nt" else .25
+        input_command("sendkey meta_l-r 75", delay)
+        time.sleep(4 if os.name == "nt" else 1.7)
         path = "spc ctrl-a c shift-semicolon backslash " + " ".join(program) + " dot e x e"
         for name in (path + " " + arguments + " ret").split():
-            key(name)
+            input_command(f"sendkey {name} 75", delay)
 
     wait("compositor present pid=", 300)
     time.sleep(2)
@@ -342,7 +356,7 @@ def graphics(vm, stream, directory, mesh=False, reference=None, program="gl", ca
                 raise RuntimeError("Unexpected VirGL target continuation")
         if mode == "virgl":
             api_report(events, virgl=True)
-            print("Verified six VirGL batches, six software profiles and process cleanup")
+            print("Verified six VirGL batches, twelve retained color readbacks and process cleanup")
         elif mode == "standard":
             api_report(events, standard=True)
             lab = "lab dimensions" if program == "paired" else "lab refusal"
@@ -406,8 +420,185 @@ def graphics(vm, stream, directory, mesh=False, reference=None, program="gl", ca
         launch("", program)
         pid = wait(r'debug A pid=(\d+) "\w+=[01]\\n"', 60)[1]
         displayed = False
-        if program == "d3d":
-            input_command("mouse_move -320 -200")
+
+        def wait_for_poses(captures=None):
+            # A full software-rendered sequence can take several minutes
+            # under TCG. Bound the wait for each pose independently.
+            if captures:
+                captures.mkdir()
+            for i, marker in enumerate(line for line in expected if line.startswith("pose_")):
+                event = wait(rf'debug A pid={pid} "{marker}\\n"|desktop process exited pid={pid} ',
+                             timeout=30, interval=.01 if captures else .2)
+                if marker not in event[0]:
+                    if captures:
+                        raise RuntimeError(f"Missed cube pose {i}")
+                    break  # The result comparison will report the failed case.
+                if captures:
+                    time.sleep(.025)
+                    path = captures.resolve() / f"{i:02d}.png"
+                    request(stream, "screendump", filename=str(path), format="png")
+
+        def presented(rows, anchor):
+            stride = 1024 * 3
+            try:
+                data = desktop_rgb(screen)
+            except RuntimeError:
+                return False
+            # Anchor on a nonuniform row. A solid strip elsewhere on
+            # the desktop must not hide a second, complete match.
+            hit = data.find(rows[anchor])
+            while hit >= 0:
+                start = hit - anchor * stride
+                if (start >= 0 and start % 3 == 0 and start % stride <= stride - len(rows[0])
+                        and all(data.startswith(row, start + y * stride)
+                                for y, row in enumerate(rows))):
+                    return True
+                hit = data.find(rows[anchor], hit + 1)
+            return False
+
+        blend = program == "d3d" and "om11_present=1" in expected
+        sampled = blend and "tex11_present=1" in expected
+        resized = blend and "large11_present=1" in expected
+        twelve = program == "d12" and "twelve_present=1" in expected
+        twelve_draw = twelve and "twelve_draw_present=1" in expected
+        twelve_sample = twelve_draw and "twelve_sample_present=1" in expected
+        twelve_depth = twelve_sample and "twelve_depth_present=1" in expected
+        large_twelve = twelve_depth and "twelve_large_present=1" in expected
+        if virgl and program == "d12" and not twelve:
+            raise RuntimeError("The VirGL Direct3D 12 comparison requires the flip-chain probe")
+        one = program == "d1"
+        two = program == "d2"
+        three = program == "d3"
+        legacy = one or two or three or program == "d7"
+        seven = program == "d7"
+        eight = program == "d8"
+        ex = program == "d9" and "ex_present=1" in expected
+        large_ex = ex and "ex_large_present=1" in expected
+        nine = program == "d9" and not ex
+        if virgl and nine and "nine_535=1" not in expected:
+            raise RuntimeError("The VirGL Direct3D 9 comparison requires the two-stage or Ex probe")
+        large_gl = program == "gl" and "large_present=1" in expected
+        sampler_gl = program == "gl" and "mip_last_only=1" in expected
+        split_gl = program == "gl" and any(
+            key in expected for key in (
+                "stencil_colors=1", "blend_window=1", "storage_names=1", "compute_colors=1", "replay_colors=1", "pixel_colors=1",
+                "texture_colors=1", "list_colors=1", "interleaved_colors=1", "location_colors=1",
+                "binding_colors=1", "multi_colors=1", "immediate_colors=1", "transform_colors=1",
+                "lighting_colors=1", "bitmap_colors=1", "rectangle_colors=1", "copy_colors=1", "line_colors=1", "texbuffer_colors=1", "intattrib_colors=1",
+            )
+        )
+        capture_present = (twelve or ex or eight or legacy or split_gl or sampler_gl or large_gl) and not virgl
+        if capture_present or large_gl:
+            marker = ("large_present=1" if large_gl else "twelve_depth_present=1" if twelve_depth
+                      else "twelve_sample_present=1" if twelve_sample
+                      else "twelve_draw_present=1" if twelve_draw else "twelve_present=1" if twelve
+                      else "present=1" if split_gl or sampler_gl else "one_present=1" if one
+                      else "two_present=1" if two
+                      else "three_present=1" if three
+                      else "seven_present=1" if seven
+                      else "eight_present=1" if eight else "ex_present=1")
+            # The D3D12 depth frame follows the texture and mip tests.
+            # TCG may need several minutes to reach it under load.
+            event = wait(rf'debug A pid={pid} "{marker}\\n"|desktop process exited pid={pid} ',
+                         300 if large_twelve else 60)
+            if marker in event[0] and large_gl:
+                # Erase inside the client, then move off the left edge so
+                # that the VGA capture can compare every pixel.
+                input_command("mouse_move -200 10")
+                input_command("mouse_move -450 0")
+            if marker in event[0] and capture_present:
+                if twelve_depth:
+                    # Near red hides green except for the blue depth-clear
+                    # rectangle. The last draw writes only the blue channel.
+                    red, blue, mix, purple, light = (
+                        bytes.fromhex(c) for c in ("ff0000", "0000ff", "807f00", "ff00ff", "807fff")
+                    )
+                    rows = ([red * 48 + mix * 32] * 16
+                            + [red * 16 + blue * 16 + red * 16 + mix * 32] * 32
+                            + [purple * 48 + light * 32] * 16)
+                elif twelve_sample:
+                    # Two adjacent 2x2 textures. The last upload changes
+                    # the red and blue blocks in the first column.
+                    rows = []
+                    for colors in (("ff0000", "00ff00", "00ffff", "ffffff"),
+                                   ("0000ff", "ffff00", "ff00ff", "000000")):
+                        rows.extend([b"".join(bytes.fromhex(c) * 20 for c in colors)] * 32)
+                elif twelve_draw:
+                    blue, red, green = (bytes.fromhex(c) for c in ("0000ff", "ff0000", "00ff00"))
+                    # Top-left triangle covers pixel centers above the
+                    # diagonal from (64,8) to (16,40), inside the scissor.
+                    def sample(x, y):
+                        if not (20 <= x < 60 and 12 <= y < 37):
+                            return blue
+                        return red if (x + .5 - 16) / 48 + (y + .5 - 8) / 32 < 1 else green
+
+                    rows = [b"".join(sample(x, y) for x in range(80)) for y in range(64)]
+                elif twelve:
+                    blue, green = bytes.fromhex("0000ff"), bytes.fromhex("00ff00")
+                    rows = [blue * 80] * 64
+                    rows[8:40] = [blue * 16 + green * 48 + blue * 16] * 32
+                elif large_gl:
+                    red, blue = bytes.fromhex("ff0000"), bytes.fromhex("0000ff")
+                    rows = [red * 400 + blue * 401] * 300 + [blue * 801] * 301
+                elif sampler_gl:
+                    # GL draws from the bottom. Check all four bands in
+                    # scanout order, including the fractional LOD limits.
+                    def strips(colors):
+                        return b"".join(bytes.fromhex(c) * 16 for c in colors.split())
+                    rows = ([strips("00ff00 ff0000 008080 00bf40")] * 8 +
+                            [strips("0000ff 00ff00 000000 0000ff")] * 24 +
+                            [strips("ff0000 00ff00 808000 00ff00")] * 24 +
+                            [strips("0040bf 00bf40 00ff00 0000ff")] * 8)
+                    if "mixed_nearest=1" in expected:
+                        rows[32:40] = [strips("00e000 2d7e40 00e000 2d7e40")] * 8
+                        rows[48:56] = [strips("3ca800 00e000 00a840 3ca800")] * 8
+                    if "color_filtered=1" in expected:
+                        rows[24:32] = [strips("208048 b03264 208048 884024")] * 8
+                    if "once_gradient=1" in expected:
+                        rows[16:20] = [strips("884024 588932 10b024 884024")] * 4
+                        rows[20:24] = [strips("00e000 00e000 3ca800 0000ff")] * 4
+                elif split_gl:
+                    rows = [bytes.fromhex("ff0000") * 32 + bytes.fromhex("00ff00") * 32] * 64
+                else:
+                    background = bytes.fromhex("102f58")
+                    foreground = bytes.fromhex("e83416")
+                    rows = [background * 80] * 64
+                    rows[8:32] = [background * 8 + foreground * 32 + background * 40] * 24
+
+                def check_rows():
+                    for _ in range(12):
+                        request(stream, "screendump", filename=str(screen))
+                        if presented(rows, 8):
+                            return True
+                        time.sleep(.075)
+                    return False
+
+                displayed = check_rows()
+                if split_gl and "list_eight_swap=1" in expected and displayed:
+                    # The eight-light frame stays visible for 100 ms before
+                    # the probe continues with its normal and point tests.
+                    marker = "list_eight_swap=1"
+                    event = wait(rf'debug A pid={pid} "{marker}\\n"|desktop process exited pid={pid} ',
+                                 60, interval=.01)
+                    rows = [bytes.fromhex("cc0000") * 32 + bytes.fromhex("009900") * 32] * 64
+                    displayed = marker in event[0] and check_rows()
+                    if displayed:
+                        print("Verified all 64x64 displayed pixels with eight directional lights")
+                if (large_ex or large_twelve) and displayed:
+                    input_command("mouse_move -440 0")
+                    marker = "ex_large_present=1" if large_ex else "twelve_large_present=1"
+                    event = wait(rf'debug A pid={pid} "{marker}\\n"|desktop process exited pid={pid} ', 60)
+                    if large_ex:
+                        rows = [background * 536] * 520
+                        rows[8:32] = [background * 8 + foreground * 32 + background * 496] * 24
+                    else:
+                        blue, green = bytes.fromhex("0000ff"), bytes.fromhex("00ff00")
+                        rows = [blue * 640] * 360
+                        rows[8:40] = [blue * 16 + green * 48 + blue * 576] * 32
+                    displayed = marker in event[0] and check_rows()
+        if program == "d3d" and not readback_only:
+            # At (192,184) the pointer covers the corner of the blend window.
+            input_command("mouse_move 320 -200" if blend else "mouse_move -320 -200")
             # The SDK probe briefly holds its window open after Present.
             # Check the final screen independently of the staging readback.
             patch = ((0xcc4411, 0x2277cc), (0x990044, 0x660033))
@@ -418,24 +609,6 @@ def graphics(vm, stream, directory, mesh=False, reference=None, program="gl", ca
                     row[3:5] = patch[y - 5]
                 rows.append(b"".join(pixel.to_bytes(3, "big") for pixel in row))
 
-            def presented(anchor):
-                stride = 1024 * 3
-                try:
-                    data = desktop_rgb(screen)
-                except RuntimeError:
-                    return False
-                # Anchor on a nonuniform row. A solid strip elsewhere on
-                # the desktop must not hide a second, complete match.
-                hit = data.find(rows[anchor])
-                while hit >= 0:
-                    start = hit - anchor * stride
-                    if (start >= 0 and start % 3 == 0 and start % stride <= stride - len(rows[0])
-                            and all(data.startswith(row, start + y * stride)
-                                    for y, row in enumerate(rows))):
-                        return True
-                    hit = data.find(rows[anchor], hit + 1)
-                return False
-
             def capture_screen():
                 if virgl:
                     from verify_deadboot import gl_screenshot
@@ -444,16 +617,43 @@ def graphics(vm, stream, directory, mesh=False, reference=None, program="gl", ca
                     request(stream, "screendump", filename=str(screen))
 
             def check_frame(label):
-                event = wait(rf'debug A pid={pid} "{label}=1\\n"|desktop process exited pid={pid} ', 60)
+                # The resized suite runs the complete draw sequence for
+                # each API. Under TCG even the next small frame can take
+                # over a minute after checking the preceding large one.
+                timeout = 300 if resized else 60
+                event = wait(rf'debug A pid={pid} "{label}=1\\n"|desktop process exited pid={pid} ', timeout)
                 if f"{label}=1" in event[0]:
                     for _ in range(12):
                         capture_screen()
-                        if presented({"present": 5, "address_present": 18}.get(label, 10)):
+                        if presented(rows, {"present": 5, "address_present": 18}.get(label, 10)):
                             return True
                         time.sleep(.075)
                 return False
 
-            displayed = check_frame("present")
+            if blend:
+                # The white half-height strip is blended over the surviving
+                # red and green samples of the two depth-tested draws.
+                upper = bytes.fromhex("c080bf") * 32 + bytes.fromhex("80c0bf") * 32
+                lower = bytes.fromhex("80007f") * 32 + bytes.fromhex("00807f") * 32
+                for api in ("10", "101", "11"):
+                    if sampled:
+                        rows = [lower] * 48
+                        if not check_frame(f"tex{api}_present"):
+                            break
+                    rows = [upper] * 24 + [lower] * 24
+                    if not check_frame(f"om{api}_present"):
+                        break
+                    if resized:
+                        rows = [bytes.fromhex("ff0000") * 300 + bytes.fromhex("00ff00") * 300] * 400
+                        if not check_frame(f"large{api}_present"):
+                            break
+                else:
+                    displayed = True
+                    print("Verified 64x48 D3D10, D3D10.1 and D3D11 blend frames", 6 if sampled else 3)
+                    if resized:
+                        print("Verified all three resized 600x400 DXGI frames")
+            else:
+                displayed = check_frame("present")
             if displayed and "triangle_present=1" in expected:
                 # The second Present uses the updated pixel-shader constant.
                 rows = []
@@ -615,25 +815,20 @@ def graphics(vm, stream, directory, mesh=False, reference=None, program="gl", ca
                         return None
 
                     first = cube_frame("cube_first")
-                    if frames and first is not None:
-                        # Capture each presented pose from the emulated display.
-                        # The guest pauses briefly after emitting each marker.
-                        frames.mkdir()
-                        for i, marker in enumerate(line for line in expected if line.startswith("pose_")):
-                            event = wait(rf'debug A pid={pid} "{marker}\\n"|desktop process exited pid={pid} ',
-                                         timeout=30, interval=.01)
-                            if marker not in event[0]:
-                                raise RuntimeError(f"Missed cube pose {i}")
-                            time.sleep(.025)
-                            path = frames.resolve() / f"{i:02d}.png"
-                            request(stream, "screendump", filename=str(path), format="png")
+                    if first is not None:
+                        wait_for_poses(frames)
                     last = cube_frame("cube_present")
                     displayed = first is not None and last is not None and first != last
                     if not displayed:
                         print("Cube frame visibility", first is not None, last is not None)
                 if displayed and capture_path:
                     request(stream, "screendump", filename=str(capture_path.resolve()), format="png")
-        exit_event = wait(rf"desktop process exited pid={pid} status=(\d+) mappings_retired=true", 60)
+        if readback_only and "cube_first=1" in expected:
+            event = wait(rf'debug A pid={pid} "cube_first=1\\n"|desktop process exited pid={pid} ', 300)
+            if "cube_first=1" in event[0]:
+                wait_for_poses()
+        exit_event = wait(rf"desktop process exited pid={pid} status=(\d+) mappings_retired=true",
+                          300 if readback_only or large_twelve or nine else 60)
         data = serial.read_bytes()[serial_start:].decode(errors="replace")
         actual = re.findall(rf'debug A pid={pid} "([^"\\]+)\\n"', data)
         # WARP advertises the complete optional compute profile. DeadOS only
@@ -641,12 +836,149 @@ def graphics(vm, stream, directory, mesh=False, reference=None, program="gl", ca
         limited = program == "d3d" and "compute_advertised=1" in expected
         if limited:
             expected[expected.index("compute_advertised=1")] = "compute_advertised=0"
+        # Width eight permits four mip levels. Record WARP's extra
+        # level separately and require rejection on DeadOS.
+        extra_level = twelve and "twelve_strip_extra_level=1" in expected
+        if extra_level:
+            expected[expected.index("twelve_strip_extra_level=1")] = "twelve_strip_levels=1"
+        # On the Intel reference some interfaces continue the penumbra
+        # ramp above one. Require the documented inner cone on DeadOS,
+        # and exclude that one differing frame from the Windows match count.
+        extended = (seven or eight or program == "d9") and "spot_inner_extended=1" in expected
+        if extended:
+            expected[expected.index("spot_inner_extended=1")] = "spot_inner=1"
+        # OpenGL 2.1 section 5.4 truncates floating-point list offsets.
+        # The Intel reference floors -1.875. Compare the selected list
+        # explicitly and report this case outside the exact matches.
+        floored = program == "gl" and "list_floor=1" in expected
+        if floored:
+            expected[expected.index("list_floor=1")] = "list_truncate=1"
+        # EXT_packed_depth_stencil requires writing both planes. The
+        # Intel reference leaves the source unchanged and writes 00ffffff
+        # on copy. Require the exact input pair at both guest locations.
+        packed_differences = []
+        if program == "gl" and "rectangle_colors=1" in expected:
+            for observed, required in (("draw_packed_unchanged", "draw_packed"),
+                                       ("copy_packed_shifted", "copy_packed")):
+                if f"{observed}=1" in expected:
+                    expected[expected.index(f"{observed}=1")] = f"{required}=1"
+                    packed_differences.append(observed)
+        # Section 8.9 ignores offset and size on detach. Intel 32.0.101.7088
+        # validates them first, leaving the previous view installed.
+        buffer_differences = []
+        if program == "gl" and "texbuffer_detach_rejected=1" in expected:
+            expected[expected.index("texbuffer_detach_rejected=1")] = "texbuffer_detach_range=1"
+            buffer_differences.append("texbuffer_detach_range")
+        # ARB_direct_state_access distinguishes an invalid target enum
+        # from a named object's incompatible effective target.
+        line_differences = []
+        if program == "gl" and "line_colors=1" in expected:
+            for name in ("line_wrong_named", "line_wrong_plane"):
+                if f"{name}_enum=1" in expected:
+                    expected[expected.index(f"{name}_enum=1")] = f"{name}=1"
+                    line_differences.append(name)
+        # Intel 32.0.101.7088 accepts a negative offset, truncates
+        # wide ranges and clears the general binding on some multi-binds.
+        # Require OpenGL 4.6 section 6.1 for each of those results.
+        indexed_differences = []
+        if program == "gl" and "storage_names=1" in expected:
+            for observed, required in (("storage_unsigned", "storage_negative"),
+                                       ("storage_truncated", "storage_wide"),
+                                       ("multi_base_last", "multi_base_generic"),
+                                       ("multi_generic_cleared", "multi_generic"),
+                                       ("multi_null_cleared", "multi_null_generic")):
+                if f"{observed}=1" in expected:
+                    expected[expected.index(f"{observed}=1")] = f"{required}=1"
+                    indexed_differences.append(required)
+        # Check the Intel results that differ from OpenGL 4.6 sections
+        # 4.2 and 13.3 through 13.5 against the specification separately.
+        replay_differences = []
+        if program == "gl" and "replay_colors=1" in expected:
+            for observed, required in (("replay_dsa_changed", "replay_dsa_preserved"),
+                                       ("replay_stream_alias", "replay_stream_empty"),
+                                       ("query_boolean_locked", "query_boolean_reuse"),
+                                       ("query_double_active", "query_active_twice"),
+                                       ("query_paused_overflow", "query_paused")):
+                if f"{observed}=1" in expected:
+                    expected[expected.index(f"{observed}=1")] = f"{required}=1"
+                    replay_differences.append(required)
+        # Keep the Intel high-bit uniform readback discrepancy visible.
+        high_zero = program == "gl" and "uniform_high_zero=1" in expected
+        if high_zero:
+            expected[expected.index("uniform_high_zero=1")] = "uniform_high_bits=1"
+        # Intel can expose uint words through signed conversions on readback.
+        # Keep each difference separate and require the complete guest value.
+        uniform_differences = []
+        if program == "gl":
+            for observed, required in (("iu_high_zero", "iu_high_bits"),
+                                       ("iu_float_signed", "iu_float_unsigned")):
+                if f"{observed}=1" in expected:
+                    expected[expected.index(f"{observed}=1")] = f"{required}=1"
+                    uniform_differences.append(required)
+        # Each lighting case draws a two-triangle strip and reads it back.
+        spot_draws = 11 if "spot_disabled=1" in expected else 0
+        # The sparse light test draws with eight active lights, then
+        # again after replacing one of them with a brighter source.
+        if "light_switch=1" in expected:
+            spot_draws += 2
+        # The scale and normalization checks read one strip apiece.
+        # Each switch between lit and plain vertices reads only the
+        # second of two strips submitted together.
+        directional = "light_resume=1" in expected
+        if directional:
+            spot_draws += 4
+        light_triangles = 2 * spot_draws + (4 if directional else 0)
         if actual != expected or exit_event[1] != "0":
             diff = difflib.unified_diff(expected, actual, "Windows", "DeadOS", lineterm="")
             raise RuntimeError(f"{program} probe exit {exit_event[1]}\n" + "\n".join(diff))
-        if program == "d3d" and not displayed:
+        if capture_present:
+            if not displayed:
+                raise RuntimeError("The graphics frame did not reach the 1024x768 screen")
+            print(f"Verified all {len(rows[0]) // 3}x{len(rows)} displayed pixels after presentation")
+        if readback_only:
+            print("VirGL readback-only run. Desktop scanout was not checked.")
+        elif program == "d3d" and not displayed:
             raise RuntimeError("DXGI back buffer did not reach the 1024x768 screen")
-        if coverage:
+        if require_compute and program == "gl":
+            paths = re.findall(rf'debug A pid={pid} "VirGL GL compute ([^"]+)"', data)
+            if paths != ["uint", "indirect uint", "indirect float"]:
+                raise RuntimeError(f"Unexpected OpenGL compute submissions {paths}")
+            print("Verified VirGL OpenGL compute", ", ".join(paths))
+        elif require_compute:
+            # Markers come from the provider only after every component
+            # and tile in the dispatch has passed its sequence check.
+            paths = re.findall(rf'debug A pid={pid} "VirGL compute ([^"]+)"', data)
+            # Both D3D11 raw-map components combine two separate input
+            # words. D3D12 has a raw transform and a 3D structured
+            # exchange with a different source lane for each thread.
+            required = {"raw"} if twelve else {"structured", "paired structured", "paired raw"}
+            if "twelve_cs_3d=1" in actual:
+                required.add("structured")
+            if "twelve_cs_float_round=1" in actual:
+                required.add("float raw")
+            if "float40_words=1" in actual:
+                required.add("float paired structured")
+            if not required.issubset(paths):
+                raise RuntimeError(f"Expected VirGL compute {sorted(required)}, got {paths}")
+            print("Verified VirGL compute", ", ".join(sorted(paths)))
+        if coverage and twelve:
+            # D3D12 dispatch uses the shared D3D raw word path. Require
+            # actual submission attempts even when VGA rejects the first tile.
+            paths = re.findall(rf'debug A pid={pid} "coverage D3D ([^"]+)"', data)
+            path = "raw reference tile" if coverage == "reference" else "raw software fallback"
+            expected = [path]
+            if "twelve_cs_3d=1" in actual:
+                expected.append(path.replace("raw", "words"))
+            if "twelve_cs_float_round=1" in actual:
+                # The reference evaluator accepts the rounded multiply
+                # and rejects the underflow on the following dispatch.
+                if coverage == "reference":
+                    expected.append("float reference tile")
+                expected.append("float software fallback")
+            if paths != expected:
+                raise RuntimeError(f"Expected D3D12 compute {expected}, got {paths}")
+            print("Verified D3D12 compute", ", ".join(paths))
+        elif coverage:
             # Standard VGA has no Intel render engine. A hardware-mode test
             # here must prove fallback and must never claim a GPU readback.
             expected_path = "reference tile" if coverage == "reference" else "software fallback"
@@ -694,9 +1026,952 @@ def graphics(vm, stream, directory, mesh=False, reference=None, program="gl", ca
                 if sorted(paths) != sorted(expected):
                     raise RuntimeError(f"Expected {api} {expected}, got {paths}")
                 print(f"Verified {api} 32x32, 64x64 and signed raster {expected_path}")
-        print(f"Matched {len(actual) - int(limited)} Windows {program} results and verified process cleanup")
+        if virgl and blend:
+            reports = re.findall(rf'debug A pid={pid} "(Direct3D ordered [^"]+)"', data)
+            # Five state/constant checks, a flushed prefix followed by
+            # software replay and two three-strip depth-tested scenes.
+            report = ("Direct3D ordered submits=10 triangles=24 depth=12 "
+                      "reads=7 direct=1 replays=1")
+            if sampled:
+                # The full image, its replacement, a one-level view, the
+                # restored full chain and the translucent replacement.
+                report = ("Direct3D ordered submits=25 triangles=54 depth=22 reads=19 "
+                          "direct=2 replays=2 textures=5 levels=13 sampled=30")
+            if "tex_tint=1" in expected:
+                # The translucent copy, destination-alpha draws, interpolated
+                # tints and alpha-only mask now use the same five uploads.
+                # The .003 tint must retain full precision in software.
+                report = ("Direct3D ordered submits=34 triangles=72 depth=22 reads=27 "
+                          "direct=2 replays=2 textures=5 levels=13 sampled=42")
+            if "tex_bc3=1" in expected:
+                # Each narrow image has two levels, two uploads, three
+                # sampled quads and one render into its packed base.
+                # Three decoded BC images add one sampled quad each.
+                report = ("Direct3D ordered submits=49 triangles=102 depth=22 reads=42 "
+                          "direct=2 replays=2 textures=14 levels=28 sampled=66")
+            if "tex_linear_again=1" in expected:
+                # One BC3 sRGB draw and three draws of the same pixels
+                # across linear, sRGB and linear views.
+                report = ("Direct3D ordered submits=53 triangles=110 depth=22 reads=46 "
+                          "direct=2 replays=2 textures=18 levels=32 sampled=74")
+            if "om_d16_codes=1" in expected:
+                # The three D16 strips share a device submission and resolve.
+                report = ("Direct3D ordered submits=54 triangles=116 depth=28 reads=47 "
+                          "direct=2 replays=2 textures=18 levels=32 sampled=74")
+            if "om_stencil_codes=1" in expected:
+                # The masked pair resolves together, then stencil alone
+                # changes the packed image with depth testing disabled.
+                report = ("Direct3D ordered submits=56 triangles=122 depth=32 reads=49 "
+                          "direct=2 replays=2 textures=18 levels=32 sampled=74")
+            if resized:
+                # Both the post-flush fractional color and the modulated
+                # alpha now use float inputs. Only the clip case replays.
+                report = ("Direct3D ordered submits=61 triangles=136 depth=40 reads=54 "
+                          "direct=3 replays=1 textures=18 levels=32 sampled=76")
+            required = [report] * 3
+            if "om_outputs=1" in expected:
+                # One strip in eight slices. D3D11 also routes a sparse
+                # output to slot seven and reverses seven writable slots.
+                ten = ("Direct3D ordered submits=69 triangles=152 depth=40 reads=62 "
+                       "direct=3 replays=1 textures=18 levels=32 sampled=76")
+                eleven = ("Direct3D ordered submits=77 triangles=168 depth=40 reads=70 "
+                          "direct=3 replays=1 textures=18 levels=32 sampled=76")
+                if "om_pair_codes=1" in expected:
+                    # Two passing D24S8 outputs, then one staged output
+                    # before replay when the next color exceeds one.
+                    ten = ("Direct3D ordered submits=72 triangles=158 depth=46 reads=65 "
+                           "direct=3 replays=2 textures=18 levels=32 sampled=76")
+                    eleven = ("Direct3D ordered submits=80 triangles=174 depth=46 reads=73 "
+                              "direct=3 replays=2 textures=18 levels=32 sampled=76")
+                if "tex_bc5_rows=1" in expected:
+                    # Each BC4/BC5 variant samples three times from one
+                    # three-level image. One wide signed texture and two
+                    # identically stored, differently typed images follow.
+                    ten = ("Direct3D ordered submits=87 triangles=188 depth=46 reads=80 "
+                           "direct=3 replays=2 textures=25 levels=47 sampled=106")
+                    eleven = ("Direct3D ordered submits=95 triangles=204 depth=46 reads=88 "
+                              "direct=3 replays=2 textures=25 levels=47 sampled=106")
+                if "tex_r32f=1" in expected:
+                    # Each odd-width image is read three times. A one-texel
+                    # update invalidates its two levels for the fourth draw.
+                    ten = ("Direct3D ordered submits=103 triangles=220 depth=46 reads=96 "
+                           "direct=3 replays=2 textures=33 levels=63 sampled=138")
+                    eleven = ("Direct3D ordered submits=111 triangles=236 depth=46 reads=104 "
+                              "direct=3 replays=2 textures=33 levels=63 sampled=138")
+                if "tex_rg11b10=1" in expected:
+                    # Four more packed inputs, each sampled in three
+                    # ways and again after replacing the final texel.
+                    ten = ("Direct3D ordered submits=119 triangles=252 depth=46 reads=112 "
+                           "direct=3 replays=2 textures=41 levels=79 sampled=170")
+                    eleven = ("Direct3D ordered submits=127 triangles=268 depth=46 reads=120 "
+                              "direct=3 replays=2 textures=41 levels=79 sampled=170")
+                if "tex_max_mix=1" in expected:
+                    # Four LOD clamps reuse the bound three-level view.
+                    ten = ("Direct3D ordered submits=123 triangles=260 depth=46 reads=116 "
+                           "direct=3 replays=2 textures=41 levels=79 sampled=178")
+                    eleven = ("Direct3D ordered submits=131 triangles=276 depth=46 reads=124 "
+                              "direct=3 replays=2 textures=41 levels=79 sampled=178")
+                if "tex_one_min=1" in expected:
+                    # Eight strips in the full view and two in the
+                    # single-level view change only the sampler.
+                    ten = ("Direct3D ordered submits=133 triangles=280 depth=46 reads=126 "
+                           "direct=3 replays=2 textures=41 levels=79 sampled=198")
+                    eleven = ("Direct3D ordered submits=141 triangles=296 depth=46 reads=134 "
+                              "direct=3 replays=2 textures=41 levels=79 sampled=198")
+                if "tex_border_restore=1" in expected:
+                    # Three narrow views, two full-border colors, a restore
+                    # and a filtered edge all reuse their current image.
+                    ten = ("Direct3D ordered submits=140 triangles=294 depth=46 reads=133 "
+                           "direct=3 replays=2 textures=41 levels=79 sampled=212")
+                    eleven = ("Direct3D ordered submits=148 triangles=310 depth=46 reads=141 "
+                              "direct=3 replays=2 textures=41 levels=79 sampled=212")
+                if "tex_once_linear=1" in expected:
+                    ten = ("Direct3D ordered submits=142 triangles=298 depth=46 reads=135 "
+                           "direct=3 replays=2 textures=41 levels=79 sampled=216")
+                    eleven = ("Direct3D ordered submits=150 triangles=314 depth=46 reads=143 "
+                              "direct=3 replays=2 textures=41 levels=79 sampled=216")
+                if "om_products_perspective=1" in expected:
+                    # Two untextured products per API. The second has
+                    # nonuniform clip W and enabled blending.
+                    ten = ("Direct3D ordered submits=144 triangles=302 depth=46 reads=137 "
+                           "direct=3 replays=2 textures=41 levels=79 sampled=216")
+                    eleven = ("Direct3D ordered submits=152 triangles=318 depth=46 reads=145 "
+                              "direct=3 replays=2 textures=41 levels=79 sampled=216")
+                if "tex_dual_alias=1" in expected:
+                    # Two single-level views, then the same base view
+                    # in both slots. Only the second upload changes.
+                    ten = ("Direct3D ordered submits=146 triangles=306 depth=46 reads=139 "
+                           "direct=3 replays=2 textures=44 levels=82 sampled=220")
+                    eleven = ("Direct3D ordered submits=154 triangles=322 depth=46 reads=147 "
+                              "direct=3 replays=2 textures=44 levels=82 sampled=220")
+                if "tex_dual_linear_a=1" in expected:
+                    # Two more draws alternate the linear sampler.
+                    # Both slots retain the single base view.
+                    ten = ("Direct3D ordered submits=148 triangles=310 depth=46 reads=141 "
+                           "direct=3 replays=2 textures=44 levels=82 sampled=224")
+                    eleven = ("Direct3D ordered submits=156 triangles=326 depth=46 reads=149 "
+                              "direct=3 replays=2 textures=44 levels=82 sampled=224")
+                if "tex_tint_product=1" in expected:
+                    # Each order of the three-factor product adds a
+                    # strip and a read. Both slots still use the base view.
+                    ten = ("Direct3D ordered submits=150 triangles=314 depth=46 reads=143 "
+                           "direct=3 replays=2 textures=44 levels=82 sampled=228")
+                    eleven = ("Direct3D ordered submits=158 triangles=330 depth=46 reads=151 "
+                              "direct=3 replays=2 textures=44 levels=82 sampled=228")
+                if "om_copy_border=1" in expected:
+                    # One new draw and eight copies per API. The border
+                    # case needs one read. The first depth round trip
+                    # still has a live temporary when staging begins.
+                    ten = ("Direct3D ordered submits=151 triangles=316 depth=46 reads=145 "
+                           "direct=3 replays=2 textures=44 levels=82 sampled=228 copies=8")
+                    eleven = ("Direct3D ordered submits=159 triangles=332 depth=46 reads=153 "
+                              "direct=3 replays=2 textures=44 levels=82 sampled=228 copies=8")
+                if "tex_copy_narrow=1" in expected:
+                    # Three odd-width source/destination pairs, including
+                    # the preserved bytes on both sides of each transfer.
+                    ten = ("Direct3D ordered submits=154 triangles=322 depth=46 reads=151 "
+                           "direct=3 replays=2 textures=44 levels=82 sampled=228 copies=11")
+                    eleven = ("Direct3D ordered submits=162 triangles=338 depth=46 reads=159 "
+                              "direct=3 replays=2 textures=44 levels=82 sampled=228 copies=11")
+                if "tex_strip_mip=1" in expected:
+                    # Three draws share a full 1D chain. A middle edit
+                    # replaces that chain, then a one-level view replaces it.
+                    ten = ("Direct3D ordered submits=159 triangles=332 depth=46 reads=156 "
+                           "direct=3 replays=2 textures=47 levels=89 sampled=238 copies=11")
+                    eleven = ("Direct3D ordered submits=167 triangles=348 depth=46 reads=164 "
+                              "direct=3 replays=2 textures=47 levels=89 sampled=238 copies=11")
+                if "tex_dual_clamp=1" in expected:
+                    # Four mip draws and six addressing draws reuse
+                    # two full three-level bindings.
+                    edges = 6 * int("tex_dual_edges_zero=1" in expected)
+                    def ordered(extra):
+                        n = edges + extra
+                        return (f"Direct3D ordered submits={163+n} triangles={340+2*n} depth=46 "
+                                f"reads={160+n} direct=3 replays=2 textures=49 levels=95 "
+                                f"sampled={246+2*edges} copies=11")
+                    ten, eleven = ordered(0), ordered(8)
+                required = [ten, ten, eleven]
+            if (reports != required or "VirGL frame client=64x48 at 200,200 fenced" not in data
+                    or "VirGL frame present failed" in data or "VirGL client restore failed" in data):
+                raise RuntimeError(f"Unexpected D3D10/11 device blending: {reports}")
+            print("Verified D3D10, D3D10.1 and D3D11 ordered blending", required[0])
+            if "om_outputs=1" in expected:
+                print("Verified D3D11 sparse and reversed targets", required[2])
+        elif virgl and program == "d3d":
+            check_virgl_draw(data, 6)
+        elif virgl and twelve:
+            reports = re.findall(rf'debug A pid={pid} "(Direct3D 12 frames [^"]+)"', data)
+            if "twelve_sample_reupload_once=1" in expected:
+                # The original sum has a null first SRV. The three
+                # additional draws use two distinct views, a null second
+                # view and an alias. All reuse the uploaded textures.
+                pairs = 3 if "twelve_pair_alias=1" in expected else 0
+                pairs += int("twelve_pair_mixed=1" in expected)
+                pairs += int("twelve_pair_tint_first=1" in expected)
+                pairs += int("twelve_pair_tint_product=1" in expected)
+                # The boxed and whole surface copies each have an explicit
+                # readback, with a partial clear preparing the boxed source.
+                copies = 2 if "twelve_copy_whole_color=1" in expected else 0
+                # Seven CBV quads include one new texture. Eight typed
+                # buffer quads produce uniform colors. Each screen axis
+                # lookup uses one more texture and two triangles.
+                cbv = int("twelve_cb_release=1" in expected)
+                buffers = int("twelve_buf_release=1" in expected)
+                indexed = buffers + int("twelve_buf_vertical=1" in expected)
+                # Raw and structured views add ten uniform draws
+                # and one per-column lookup for each address mode.
+                words = int("twelve_word_release=1" in expected)
+                # A raw UAV write feeds one more SV_Position-indexed draw.
+                indexed += 2 * words + int("twelve_word_compute_pixels=1" in expected)
+                # Two depth-tested strips and nine rows include one
+                # vertex-only lookup. Two further rows use mips on just
+                # one of two units and require a second view of the plane.
+                strip = int("twelve_strip_release=1" in expected)
+                mip_pair = int("twelve_strip_pair_first=1" in expected)
+                quads = pairs + 7 * cbv + 8 * buffers + 10 * words + indexed
+                # Three blended draws restore the plane's full chain.
+                # Two aliased ranges share the existing full ramp, then
+                # both ranges are uploaded again after the boxed update.
+                filtered = int("twelve_strip_blend_both=1" in expected)
+                aliases = int("twelve_strip_alias_again=1" in expected)
+                edges = int("twelve_strip_edges_sum=1" in expected)
+                extra_draws = 3 * filtered + 4 * aliases + 4 * edges
+                extra_uploads = filtered + 2 * aliases
+                quads += 11 * strip + 2 * mip_pair + extra_draws
+                # Two indirect passes clear and resolve the target. Reducing
+                # the count for the second leaves just one indexed triangle.
+                indirect = int("twelve_indirect_count=1" in expected)
+                surfaces = pairs + copies + cbv + buffers + words + 2 * (strip + indirect)
+                expected_report = (f"Direct3D 12 frames clears={384+surfaces} rectangles={7+copies//2} "
+                                   f"reads={383+surfaces} direct=7 "
+                                   f"draws={411+quads+3*indirect} triangles={818+2*quads+3*indirect} "
+                                   f"software=0 textures={109+cbv+indexed+6*strip+mip_pair+extra_uploads} "
+                                   f"textured={363+pairs+cbv+indexed+10*strip+2*mip_pair+extra_draws} "
+                                   f"depth={23+2*strip} zclears={10+strip} zreads={11+strip} "
+                                   "blends=5 stencil=6 sclears=2")
+                if copies:
+                    expected_report += f" copies={copies}"
+            elif "twelve_mip_rgba_border=1" in expected:
+                # Swap border colors on the same view in all 25 formats.
+                expected_report = ("Direct3D 12 frames clears=382 rectangles=7 reads=384 direct=7 "
+                                   "draws=401 triangles=800 software=8 textures=109 textured=361 "
+                                   "depth=19 zclears=10 zreads=11 blends=2 stencil=5 sclears=2")
+            elif "twelve_mip_rgba_mixed=1" in expected:
+                # Two mixed-filter draws per format and four more
+                # on each BC4/BC5 variant. All reuse existing uploads.
+                expected_report = ("Direct3D 12 frames clears=332 rectangles=7 reads=334 direct=7 "
+                                   "draws=351 triangles=700 software=8 textures=109 textured=311 "
+                                   "depth=19 zclears=10 zreads=11 blends=2 stencil=5 sclears=2")
+            elif "twelve_mip_rgba_limits=1" in expected:
+                # Two additional sampled draws per format, using the
+                # same full and restricted images as the adjacent draws.
+                expected_report = ("Direct3D 12 frames clears=266 rectangles=7 reads=268 direct=7 "
+                                   "draws=285 triangles=568 software=8 textures=109 textured=245 "
+                                   "depth=19 zclears=10 zreads=11 blends=2 stencil=5 sclears=2")
+            elif "twelve_mip_rg11b10=1" in expected:
+                # The two RGBA16 formats, RGB10A2 and R11G11B10 add
+                # 28 textured quads and 16 uploads across mip views.
+                expected_report = ("Direct3D 12 frames clears=216 rectangles=7 reads=218 direct=7 "
+                                   "draws=235 triangles=468 software=8 textures=109 textured=195 "
+                                   "depth=19 zclears=10 zreads=11 blends=2 stencil=5 sclears=2")
+            elif "twelve_mip_r32f=1" in expected:
+                # Each of the five additional typed images is drawn seven
+                # times with three view ranges and a write to level zero.
+                expected_report = ("Direct3D 12 frames clears=188 rectangles=7 reads=190 direct=7 "
+                                   "draws=207 triangles=412 software=8 textures=93 textured=167 "
+                                   "depth=19 zclears=10 zreads=11 blends=2 stencil=5 sclears=2")
+            elif "twelve_mip_bc5s=1" in expected:
+                # BC4 and BC5 each add two typed chains. Each chain
+                # contributes eight quads and four uploads, including
+                # replacement after the level-zero block copy.
+                expected_report = ("Direct3D 12 frames clears=153 rectangles=7 reads=155 direct=7 "
+                                   "draws=172 triangles=342 software=8 textures=73 textured=132 "
+                                   "depth=19 zclears=10 zreads=11 blends=2 stencil=5 sclears=2")
+            elif large_twelve and "twelve_outputs_release=1" in expected:
+                # Eight outputs, seven reversed, two pairs sharing depth
+                # and one sparse write. The product needs a single CPU draw.
+                # Each of the two depth surfaces starts with a clear. The
+                # second pair and final detach each resolve depth once.
+                # The mixed format probe also sends all eight outputs to
+                # a range with just one real image in the last slot.
+                draws = ("draws=140 triangles=278" if "twelve_outputs_null_writes=1" in expected
+                         else "draws=139 triangles=276")
+                expected_report = ("Direct3D 12 frames clears=121 rectangles=7 reads=123 direct=7 "
+                                   f"{draws} software=8 textures=57 textured=100 "
+                                   "depth=19 zclears=10 zreads=11 blends=2 stencil=5 sclears=2")
+            elif twelve_depth and "twelve_ds_restored=1" in expected:
+                # Five stencil draws include two without depth testing.
+                # Switching to packed depth resolves the prior D32 image.
+                # A plane copy and a nonlinear draw each read packed depth.
+                # The large flip adds a full clear, a rectangle, one
+                # staging copy and a direct swap on the resized chain.
+                counts = ("clears=113 rectangles=7 reads=115 direct=7" if large_twelve else
+                          "clears=112 rectangles=6 reads=114 direct=6")
+                # The scissored fractional tint reuses the same texture.
+                draws = ("draws=119 triangles=236 software=7 textures=57 textured=100 " if large_twelve
+                         else "draws=118 triangles=234 software=7 textures=57 textured=99 ")
+                expected_report = (f"Direct3D 12 frames {counts} {draws}"
+                                   "depth=15 zclears=8 zreads=9 blends=1 stencil=5 sclears=2")
+            elif twelve_depth and "twelve_d16_values=1" in expected:
+                # Four more depth-tested quads and one scissored depth clear.
+                # Preserve device color across both depth format changes.
+                expected_report = ("Direct3D 12 frames clears=110 rectangles=6 reads=111 direct=6 "
+                                   "draws=113 triangles=224 software=6 textures=57 textured=99 "
+                                   "depth=12 zclears=6 zreads=6 blends=1")
+            elif twelve_depth and "twelve_mip_sbc3=1" in expected:
+                # Seven quads per chain. Each chain, including sRGB, uses
+                # four device images across three mip ranges and a write.
+                expected_report = ("Direct3D 12 frames clears=109 rectangles=6 reads=108 direct=6 "
+                                   "draws=109 triangles=216 software=6 textures=57 textured=99 "
+                                   "depth=8 zclears=3 zreads=4 blends=1")
+            elif twelve_depth and "twelve_sample_a8=1" in expected:
+                # Each narrow render target receives one sampled quad.
+                # Two further quads sample it before and after a boxed copy.
+                expected_report = ("Direct3D 12 frames clears=25 rectangles=6 reads=24 direct=6 "
+                                   "draws=25 triangles=48 software=6 textures=9 textured=15 "
+                                   "depth=8 zclears=3 zreads=4 blends=1")
+            elif twelve_depth and "twelve_sample_modulate=1" in expected:
+                # The translucent rectangle stays on the device. A constant
+                # tint and two later draws reuse the new alpha texture.
+                expected_report = ("Direct3D 12 frames clears=16 rectangles=3 reads=15 direct=6 "
+                                   "draws=16 triangles=30 software=6 textures=3 textured=6 "
+                                   "depth=8 zclears=3 zreads=4 blends=1")
+            elif twelve_depth:
+                # Three draws share depth between two device surfaces,
+                # then three software draws consume the last color and Z.
+                # Five more device draws include alpha and blue-only writes.
+                expected_report = ("Direct3D 12 frames clears=15 rectangles=2 reads=14 direct=6 "
+                                   "draws=15 triangles=28 software=6 textures=3 textured=5 "
+                                   "depth=8 zclears=3 zreads=4 blends=1")
+            elif twelve_sample:
+                # The two-source expression uses software. The subsequent
+                # direct samples reuse device images until the last upload.
+                if "twelve_filter_pixels=1" in expected:
+                    expected_report = ("Direct3D 12 frames clears=12 rectangles=2 reads=12 direct=5 "
+                                       "draws=7 triangles=12 software=3 textures=3 textured=5")
+                else:
+                    expected_report = ("Direct3D 12 frames clears=11 rectangles=2 reads=11 direct=5 "
+                                       "draws=6 triangles=10 software=3 textures=3 textured=4")
+            elif twelve_draw:
+                expected_report = ("Direct3D 12 frames clears=8 rectangles=2 reads=8 direct=4 "
+                                   "draws=2 triangles=2 software=2")
+            else:
+                expected_report = "Direct3D 12 frames clears=6 rectangles=2 reads=6 direct=3"
+                if reports != [expected_report]:
+                    expected_report += " draws=0 triangles=0 software=0"
+            if (reports != [expected_report]
+                    or "VirGL frame client=80x64 at 200,200 fenced" not in data
+                    or "VirGL client restore failed" in data or "VirGL frame present failed" in data):
+                details = [line for line in data.splitlines() if "VirGL" in line or "Direct3D 12" in line]
+                raise RuntimeError(f"Unexpected D3D12 execution: {details[-10:]}")
+            print("Verified Direct3D 12 flip, resize and device readback", reports[0])
+        elif virgl and program == "gl" and "list_colors=1" in expected:
+            # Replacing the texture and changing the lights must keep the
+            # original quad alive until the separate two-list draws.
+            report = re.search(rf'debug A pid={pid} "(VirGL lists [^"]+)"', data)
+            # Each directional draw must reuse the original range. Only
+            # the positional light needs the general vertex equations.
+            multi = "list_eight_again=1" in expected
+            reused = 9 if multi else 5 if "list_relight_again=1" in expected else 2
+            swaps = 3 if multi else 2
+            # Updating the texture preserves the first swap. The normal
+            # transform preserves the eight-light swap. Only the second
+            # swap is overwritten by a full clear without a device read.
+            reads = reused
+            assembled = 1
+            if "list_ranges=1" in expected:
+                # The first CallLists assembles both halves. Nested replay
+                # and the packed pair reuse them. One read per pair.
+                assembled += 2
+                reused += 4
+                reads += 3
+            counts = (f"VirGL lists assembled={assembled} reused={reused} skipped_vertices={6 * reused} "
+                      f"resident_reads={reads} resident_swaps={swaps} object_replays=0")
+            if (not report or report[1] != counts
+                    or "VirGL scanout vertices=6 client=64x64 at 200,200 fenced" not in data
+                    or "VirGL application draw vertices=6 color and depth fenced" not in data
+                    or "VirGL client restore failed" in data or "VirGL present failed" in data):
+                details = [line for line in data.splitlines() if "VirGL" in line or "Device frames" in line]
+                raise RuntimeError(f"Unexpected display list execution: {details[-10:]}")
+            print("Verified lit OpenGL geometry, scanout and readback", report[1])
+        elif virgl and nine:
+            # The ordinary D3D9 probe uses a hidden window. Its last device
+            # draws the same light maps with both programmable and fixed
+            # stages. Verify readback and execution independently of scanout.
+            reports = re.findall(rf'debug A pid={pid} "(Direct3D 9 frames [^"]+)"', data)
+            # Counters are process-wide. The second device adds one depth
+            # clear, a color read per strip and one depth read. Switching
+            # filters, changing the alpha operation and aliasing reuse both uploads.
+            submits = 70 + spot_draws
+            triangles = 133 + light_triangles
+            reads, clears = submits, 60
+            transfers = "nine_630=1" in expected
+            if transfers:
+                # The earlier autogen test switches to an offscreen clear.
+                # Its CPU mip generator needs to read the new base level.
+                submits += 2
+                reads += 1
+                clears += 1
+            before = (f"Direct3D 9 frames presents=1 direct=0 submits={submits} triangles={triangles} "
+                      f"clears={clears} reads={reads} promotions=7 demotions=2 textures=53 failed=false")
+            strip_count = 11 if "nine_536=1" in expected else 10
+            if "nine_540=1" in expected:
+                strip_count += 3
+            if "nine_550=1" in expected:
+                strip_count += 3
+            if "nine_547=1" in expected:
+                # The seven ps_2_0 draws reuse both light map images.
+                strip_count += 7
+            if "nine_553=1" in expected:
+                # Change the computed tint with both textures resident.
+                strip_count += 2
+            if "nine_565=1" in expected:
+                # The vertex shader reconstructs both UV pairs.
+                strip_count += 1
+            if "nine_575=1" in expected:
+                # The SM3 pair changes c223 and then uses vertex color.
+                # All three strips reuse the two live texture views.
+                strip_count += 3
+            if "nine_596=1" in expected:
+                # The same two images remain resident across uniform branches.
+                strip_count += 4
+            if "nine_599=1" in expected:
+                strip_count += 2
+            promotions = 9
+            if transfers:
+                # The initial depth clear now flushes before the switch.
+                # The copies use no sampling view. Each scale and each
+                # revision sampled by the device uses one snapshot.
+                before += " copies=0 stretches=0 snapshots=0"
+                submits += 16
+                triangles += 27
+                clears += 4
+                reads += 14
+                promotions += 8
+            after = (f"Direct3D 9 frames presents=1 direct=0 submits={submits + strip_count} "
+                     f"triangles={triangles + 2 * strip_count} clears={clears + 1} reads={reads + 1 + strip_count} "
+                     f"promotions={promotions} demotions=2 textures=55 failed=false")
+            if transfers:
+                after += " copies=2 stretches=3 snapshots=7"
+            if directional:
+                before += " directional=12"
+                after += " directional=12"
+            elif "light_switch=1" in expected and reports and " directional=" in reports[0]:
+                before += " directional=4"
+                after += " directional=4"
+            if reports != [before, after]:
+                raise RuntimeError(f"Unexpected Direct3D 9 device reports: {reports}")
+            print("Verified Direct3D 9 light map readback", *reports)
+        elif virgl and (program == "gl" or ex or eight or legacy):
+            # Require device submissions in addition to matching application
+            # pixels. D3D8 and 9Ex also exercise a live swap-chain resize.
+            if one:
+                tag, label = "Direct3D 1 frames", "Direct3D execute buffers, branches and primary blit"
+            elif two:
+                tag, label = "Direct3D 2 frames", "Direct3D 2 materials, texture handles and typed vertices"
+            elif three:
+                tag, label = "Direct3D 3 frames", "Direct3D 3 viewport, texture and vertex buffer draws"
+            elif seven:
+                tag, label = "Direct3D 7 frames", "Direct3D 7 texture update and primary blit"
+            elif eight:
+                tag, label = "Direct3D 8 frames", "Direct3D 8 textured draw and resize"
+            elif ex:
+                tag, label = "Direct3D 9 frames", "Direct3D 9Ex resize and readback"
+            elif large_gl:
+                tag, label = "Device frames", "OpenGL large window and retained front"
+            elif "window_d24s8=1" in expected:
+                tag, label = "Device frames", "OpenGL D24S8 window clears and two-sided stencil"
+            elif "blend_window=1" in expected:
+                tag, label = "Device frames", "OpenGL indexed blending"
+            elif "texbuffer_colors=1" in expected:
+                tag, label = "Device frames", "OpenGL buffer textures"
+            elif "intattrib_colors=1" in expected:
+                tag, label = "Device frames", "OpenGL integer vertex inputs"
+            elif "line_colors=1" in expected:
+                tag, label = "Device frames", "OpenGL 1D textures and shader sampling"
+            elif "copy_colors=1" in expected:
+                tag, label = "Device frames", "OpenGL framebuffer texture copies"
+            elif "rectangle_colors=1" in expected:
+                tag, label = "Device frames", "OpenGL pixel draws, zoom and framebuffer copies"
+            elif "bitmap_colors=1" in expected:
+                tag, label = "Device frames", "OpenGL raster positions and bitmap runs"
+            elif "lighting_colors=1" in expected:
+                tag, label = "Device frames", "OpenGL fixed-function lighting and materials"
+            elif "transform_colors=1" in expected:
+                tag, label = "Device frames", "OpenGL matrix stacks and transpose operations"
+            elif "immediate_colors=1" in expected:
+                tag, label = "Device frames", "OpenGL immediate vertices, rectangles and interleaved arrays"
+            elif "multi_product=1" in expected:
+                tag, label = "Device frames", "OpenGL fixed-function multitexturing"
+            elif "binding_link=1" in expected:
+                tag, label = "Device frames", "GLSL sampler and uniform block bindings"
+            elif "locations_link=1" in expected:
+                tag, label = "Device frames", "GLSL explicit locations and matrix array fetch"
+            elif "vertex_names=1" in expected:
+                tag, label = "Device frames", "OpenGL shared vertex bindings and packed formats"
+            elif "replay_colors=1" in expected:
+                tag, label = "Device frames", "OpenGL transform feedback replay"
+            elif "compute_colors=1" in expected:
+                tag, label = "Device frames", "OpenGL shader storage as vertex colors"
+            elif "storage_names=1" in expected:
+                tag, label = "Device frames", "OpenGL persistent vertex, index and pixel buffers"
+            elif "affine_pixels=1" in expected:
+                tag, label = "Device frames", "OpenGL rectangular vertex transforms"
+            elif "rgtc_formats=1" in expected:
+                tag, label = "Device frames", "OpenGL RGTC filtering, block updates and mip tails"
+            elif "rg_colors=1" in expected:
+                tag, label = "Device frames", "OpenGL R8, RG8 and named texture replacement"
+            elif "texture_names=1" in expected:
+                tag, label = "Device frames", "OpenGL named immutable texture replacement"
+            elif "pixel_buffers=1" in expected:
+                tag, label = "Device frames", "OpenGL pixel buffer upload, update and readback"
+            elif "context_attribs=1" in expected:
+                tag, label = "Device frames", "OpenGL shared texture generations and context teardown"
+            elif "indirect_bindings=1" in expected:
+                tag, label = "Device frames", "OpenGL base offsets and indirect batches"
+            elif "sampler_names=1" in expected:
+                tag, label = "Device frames", "OpenGL sampler changes on a single texture"
+            else:
+                tag, label = "Device frames", "OpenGL flush, fence, finish and readback"
+            reports = list(re.finditer(rf'debug A pid={pid} "({tag} [^"]+)"', data))
+            if not reports:
+                details = [line for line in data.splitlines() if "VirGL" in line or tag in line]
+                raise RuntimeError(f"Missing {tag} report: {details[-10:]}")
+            report = reports[-1] if seven else reports[0]
+            counters = dict(re.findall(r"(\w+)=(\w+)", report[1]))
+            size = "80x64" if (legacy or eight or ex) else "64x64"
+            region = "801x601 at 64,64" if large_gl else f"{size} at 200,200"
+            if (f"VirGL frame client={region} fenced" not in data
+                    or "VirGL client restore failed" in data
+                    or "VirGL frame present failed" in data):
+                details = [line for line in data.splitlines() if "VirGL" in line or tag in line]
+                raise RuntimeError(f"Missing or failed frame presentation: {details[-10:]}")
+            expected_counts = dict(direct="1", demotions="0", failed="false")
+            # With the list renderer installed, the first clear stays on
+            # the CPU until a draw selects the retained frame transport.
+            if one:
+                # The taken branch skips one pair. Matrix tests add two
+                # clears and three full readbacks of transformed quads.
+                matrices = "one_matrix_retained=1" in expected
+                submits = "9" if matrices else "4"
+                expected_counts.update(presents="1", submits=submits, triangles="12" if matrices else "6",
+                                       clears="3" if matrices else "1", reads=submits, promotions="1", textures="0")
+            elif two:
+                # Readback flushes the command stream, including when a
+                # material clear is its only command. Two clears and seven
+                # draws each have their own read.
+                expected_counts.update(presents="1", submits="9", triangles="14", clears="2",
+                                       reads="9", promotions="1", textures="2")
+            elif three:
+                # The inset clear submits one scissored triangle. Each
+                # pair of textured, immediate, strided and buffer draws adds four.
+                # The material clear adds one independent read and flush.
+                material = "three_material_clear=1" in expected
+                submits = "10" if material else "9"
+                expected_counts.update(presents="1", submits=submits, triangles="17", clears="4" if material else "3",
+                                       reads=submits, promotions="1", textures="2")
+            elif seven and "seven_z_near=1" in expected:
+                # The process totals are cumulative. Check D16 and D24S8
+                # independently before the final textured primary blit.
+                if len(reports) != 3:
+                    raise RuntimeError(f"Expected three Direct3D 7 device reports: {[r[1] for r in reports]}")
+                # Four D24S8 strips and two clears at 0.75 use six
+                # submissions. Both clears rasterize the odd depth code.
+                for r, counts in zip(reports, [(6, 8, 2, 7, 1), (12, 18, 2, 15, 2)]):
+                    stage = dict(re.findall(r"(\w+)=(\w+)", r[1]))
+                    wanted = dict(zip(("submits", "triangles", "clears", "reads", "promotions"), map(str, counts)))
+                    wanted.update(presents="0", direct="0", textures="0", demotions="0", failed="false")
+                    if not wanted.items() <= stage.items():
+                        raise RuntimeError(f"Unexpected depth submissions: {[item[1] for item in reports]}")
+                    print("Verified depth and color transfers", r[1])
+                if "seven_vb_final_draw=1" in expected:
+                    # Four color draws, one textured buffer draw and the
+                    # final indexed buffer draw each have a separate read.
+                    expected_counts.update(presents="1", submits="21", triangles="36", clears="5",
+                                           reads="24", promotions="3", textures="3")
+                    label = "Direct3D 7 vertex buffers, strided input and primary blit"
+                else:
+                    expected_counts.update(presents="1", submits="15", triangles="24", clears="4",
+                                           reads="18", promotions="3", textures="2")
+            elif seven:
+                expected_counts.update(presents="1", submits="3", triangles="6", clears="2",
+                                       reads="3", promotions="1", textures="2")
+            elif large_ex and "ex_534=1" in expected:
+                # The two light map uploads serve the sum, product,
+                # coordinate and filter changes, restoration and aliased draw.
+                expected_counts.update(presents="2", direct="2", submits="34", triangles="74",
+                                       clears="8", reads="37", promotions="5", textures="6")
+            elif large_ex and "ex_once_restore=1" in expected:
+                expected_counts.update(presents="2", direct="2", submits="26", triangles="58",
+                                       clears="8", reads="29", promotions="4", textures="4")
+            elif large_ex and "ex_border_srgb=1" in expected:
+                # The first border draw shares the sRGB image and
+                # the last two share the linear one.
+                expected_counts.update(presents="2", direct="2", submits="23", triangles="52",
+                                       clears="8", reads="26", promotions="4", textures="4")
+            elif large_ex and "ex_mip_floor=1" in expected:
+                # Enabling mip filtering uploads the second level. The
+                # next two filter changes reuse the same texture.
+                expected_counts.update(presents="2", direct="2", submits="20", triangles="46",
+                                       clears="8", reads="23", promotions="4", textures="4")
+            elif large_ex:
+                # ResetEx replaces the small surface with a fresh one.
+                # A clear and a solid quad precede readback and PresentEx.
+                expected_counts.update(presents="2", direct="2", submits="17", triangles="40",
+                                       clears="8", reads="20", promotions="4", textures="3")
+            elif ex and "ex_d24_odd=1" in expected:
+                # Seven strips, one rectangular stencil clear and three
+                # full clears of odd D24 codes add eighteen triangles.
+                expected_counts.update(presents="1", submits="16", triangles="38", clears="7",
+                                       reads="19", promotions="3", textures="3")
+            elif ex and "ex_d16_restore=1" in expected:
+                # The two nearly equal draws share a submission, then
+                # rebinding uploads the previously resolved D16 codes.
+                expected_counts.update(presents="1", submits="10", triangles="20", clears="5",
+                                       reads="11", promotions="2", textures="3")
+            elif ex and "ex_linear_again=1" in expected:
+                # The sampler toggles sRGB twice with the texture bound.
+                expected_counts.update(presents="1", submits="8", triangles="14", clears="4",
+                                       reads="8", promotions="2", textures="3")
+            elif ex and "ex_z_reject=1" in expected:
+                # The same textured quad must fail and then pass the depth
+                # test without a second texture upload after a Z-only clear.
+                expected_counts.update(presents="1", submits="6", triangles="10", clears="4",
+                                       reads="6", promotions="2", textures="1")
+            elif eight and "eight_534=1" in expected:
+                expected_counts.update(presents="1", submits="19", triangles="36", clears="2",
+                                       reads="19", promotions="3", textures="4")
+            elif eight and "eight_once=1" in expected:
+                expected_counts.update(presents="1", submits="11", triangles="20", clears="2",
+                                       reads="11", promotions="2", textures="2")
+            elif eight and "eight_border_color=1" in expected:
+                expected_counts.update(presents="1", submits="10", triangles="18", clears="2",
+                                       reads="10", promotions="2", textures="2")
+            elif eight and "eight_managed_floor=1" in expected:
+                # The managed level and sampler clamp share one chain.
+                expected_counts.update(presents="1", submits="9", triangles="16", clears="2",
+                                       reads="9", promotions="2", textures="2")
+            elif eight or ex:
+                # A single upload serves both address modes. The D3D8
+                # probe also reads back the initial solid clear.
+                expected_counts.update(presents="1", submits="5", triangles="8", clears="2",
+                                       reads="5" if eight else "4", promotions="2", textures="1")
+            elif "vertex_names=1" in expected:
+                # Each of two indexed draws instances a quad twice.
+                # Reading both halves together submits one device stream.
+                expected_counts.update(presents="1", submits="1", triangles="8", clears="0",
+                                       reads="1", promotions="1", textures="0")
+            elif large_gl and "tint_precision=1" in expected:
+                # The float and packed quads share one stream and texture.
+                expected_counts.update(presents="3", direct="3", submits="3", triangles="6",
+                                       clears="2", reads="1", promotions="1", textures="1")
+            elif large_gl:
+                expected_counts.update(presents="2", direct="2", submits="2", triangles="2",
+                                       clears="1", reads="0", promotions="1", textures="0")
+            elif "window_d24s8=1" in expected:
+                # Four strips, two odd D24 clears and one masked clear
+                # each use two triangles. Two full stencil clears use
+                # the clear command. Six packed reads and one color read.
+                expected_counts.update(presents="1", submits="6", triangles="14", clears="2",
+                                       reads="7", promotions="1", textures="0")
+            elif "blend_window=1" in expected:
+                # Two immediate quads, each with two triangles routed to
+                # two targets. One more submission draws both window quads.
+                expected_counts.update(presents="1", submits="9", triangles="12", clears="0",
+                                       reads="9", promotions="1", textures="0")
+            elif "locations_link=1" in expected:
+                # Two passes per offscreen strip and one window submission.
+                # The packed strip also reads back depth/stencil once.
+                packed = "array_depth_stencil=1" in expected
+                expected_counts.update(presents="1", submits="5" if packed else "3",
+                                       triangles="12" if packed else "8", clears="0",
+                                       reads="6" if packed else "3", promotions="1", textures="0")
+            elif "texbuffer_colors=1" in expected:
+                # The word checks add two strips around a live update
+                # and one more strip after deletion of the buffer name.
+                words = "texbuffer_words=1" in expected
+                expected_counts.update(presents="1", submits="5" if words else "3",
+                                       triangles="14" if words else "8", clears="0",
+                                       reads="5" if words else "3", promotions="1", textures="0")
+            elif "intattrib_colors=1" in expected:
+                # Each readback finishes two instanced triangle strips.
+                # Clipping the tall strips adds one triangle per instance.
+                passes = 5 if "iu_changed=1" in expected else 3
+                clipped = int("flat_integer_clip=1" in expected)
+                reads = str(passes + clipped)
+                expected_counts.update(presents="1", submits=reads, triangles=str(4*passes + 6*clipped),
+                                       clears="0", reads=reads, promotions="1", textures="0")
+            elif any(key in expected for key in ("storage_names=1", "compute_colors=1", "replay_colors=1")):
+                # One read submits all four triangles.
+                expected_counts.update(presents="1", submits="1", triangles="4", clears="0",
+                                       reads="1", promotions="1", textures="0")
+            elif "affine_pixels=1" in expected:
+                # The first window presents two transformed quads. The
+                # second window exercises fragment derivatives on the CPU.
+                expected_counts.update(presents="1", submits="1", triangles="4", clears="0",
+                                       reads="1", promotions="1", textures="0")
+            elif "rg_colors=1" in expected:
+                # Four immediate triangles write green into RG8. R8 has
+                # no writable channel under the same mask. The two window
+                # reads cover those textures and both RGBA versions.
+                submits, triangles, textures = "6", "12", "4"
+                if "offscreen_update=1" in expected:
+                    # Each array draw batches two triangles. The offscreen
+                    # sample and window draw share the same RG8 upload.
+                    submits, triangles = "10", "20"
+                if "offscreen_sbc3=1" in expected:
+                    # An sRGB pair and a decoded DXT5 block are filtered
+                    # into the same linear RGBA attachment.
+                    submits, triangles, textures = "12", "24", "6"
+                reads = submits
+                if "d32f_depth=1" in expected:
+                    # Three draws per depth format. Only the first two
+                    # write depth and require a second plane readback.
+                    submits, triangles, reads = "18", "36", "22"
+                if "packed_faces=1" in expected:
+                    # Three packed draws, including two-sided stencil.
+                    submits, triangles, reads = "21", "42", "28"
+                clears = "0"
+                if "rgtc_formats=1" in expected:
+                    # The RGTC draws promote the window before the
+                    # existing clear, so that clear now runs on VirGL.
+                    clears = "1"
+                    # Each of four formats has four quads and readbacks.
+                    # The first two share one image. The block replacement
+                    # and the immutable mip tail each need a new upload.
+                    submits, triangles, reads, textures = "37", "74", "44", "18"
+                expected_counts.update(presents="1", submits=submits, triangles=triangles, clears=clears,
+                                       reads=reads, promotions="1", textures=textures)
+            elif "line_colors=1" in expected:
+                # Six quads and one triangle for the window copy. The
+                # sampling snapshot also flushes the pending second clear.
+                expected_counts.update(presents="1", submits="8", triangles="13", clears="2",
+                                       reads="5", promotions="1", textures="3", snapshots="2")
+            elif "copy_colors=1" in expected:
+                # Ten full copies and one patch each reverse rows with
+                # one triangle. Three sampling views, nine scissored fills
+                # and three textured quads require no texture uploads.
+                expected_counts.update(presents="1", submits="22", triangles="35", clears="4",
+                                       reads="13", promotions="1", textures="0", snapshots="14")
+            elif "rectangle_colors=1" in expected:
+                # The two repeated color images share their uploads.
+                # Replaying the copy list must observe two different device
+                # snapshots without reading or uploading either color image.
+                expected_counts.update(presents="1", submits="12", triangles="66", clears="3",
+                                       reads="9", promotions="1", textures="5", snapshots="2")
+            elif "bitmap_colors=1" in expected:
+                # Two five-run masks, two scissored runs and two 64-row
+                # rectangles. Each run produces two triangles. Painting
+                # reads the color back, then the ordinary swap goes direct.
+                expected_counts.update(presents="2", submits="3", triangles="280", clears="2",
+                                       reads="2", promotions="1", textures="0")
+            elif "lighting_colors=1" in expected:
+                # Rectangles for alpha, two sources, ambient and scaled
+                # normals plus the array gradient use the vertex program.
+                # A mid-strip material change requires CPU vertex lighting.
+                expected_counts.update(presents="1", submits="12", triangles="32", clears="0",
+                                       reads="12", promotions="1", textures="0", directional="16")
+            elif "transform_colors=1" in expected:
+                # Two rectangles per read. First reverse them with
+                # projection, then undo the reflection in modelview.
+                expected_counts.update(presents="1", submits="3", triangles="12", clears="0",
+                                       reads="3", promotions="1", textures="0")
+            elif "immediate_colors=1" in expected:
+                # Four numeric types each draw two pairs of quads. One
+                # homogeneous quad, two list-test rectangles and two
+                # interleaved draws of two quads each follow.
+                expected_counts.update(presents="1", submits="12", triangles="46", clears="0",
+                                       reads="12", promotions="1", textures="0")
+            elif "multi_product=1" in expected:
+                # The mixed RGB sum and alpha product draw two extra
+                # quads with two coordinates on one additional image.
+                mixed = "multi_add_product=1" in expected
+                reads = (9 if mixed else 7) + (2 if "multi_tinted_alpha=1" in expected else 0)
+                # Defining mip one replaces each image once. The last
+                # draw switches filters while keeping both uploads.
+                mips = int("multi_mip_first=1" in expected)
+                reads += 4 * mips + 3 * int("multi_blend_both=1" in expected)
+                reads += 6 * int("multi_edge_zero=1" in expected)
+                textures = (3 if mixed else 2) + 2 * mips
+                expected_counts.update(presents="1", submits=str(reads), triangles=str(2 * reads + 4),
+                                       clears="0", reads=str(reads), promotions="1", textures=str(textures))
+            elif "binding_link=1" in expected:
+                # The location probe draws and reads a blue strip before
+                # the two textured strips share their submission.
+                # Two RGTC quads replace one image between shader
+                # draws. The last two strips use the original formats.
+                extra = 2 if "binding_signed_rgtc2=1" in expected else 0
+                batches = 1 + int("uniform_blue=1" in expected) + extra
+                # One more untextured gradient and a full client read.
+                batches += int("binding_products=1" in expected)
+                batches += int("binding_product_rgba=1" in expected)
+                pair = "binding_tex_mul=1" in expected
+                if pair:
+                    batches += 2
+                    # Sampler edits reuse the two existing uploads.
+                    batches += int("binding_linear_b=1" in expected)
+                    batches += int("binding_linear_a=1" in expected)
+                    batches += int("binding_tint_first=1" in expected)
+                    batches += int("binding_tint_product=1" in expected)
+                    extra += 2
+                expected_counts.update(presents="1", submits=str(batches), clears="0",
+                                       triangles=str(2 * (batches + 1)), reads=str(batches),
+                                       promotions="1", textures=str(2 + extra))
+            elif "pixel_buffers=1" in expected or "texture_names=1" in expected:
+                # The recorder keeps the old device texture alive while
+                # uploading its replacement. One read submits both quads.
+                expected_counts.update(presents="1", submits="1", triangles="4", clears="0",
+                                       reads="1", promotions="1", textures="2")
+            elif "context_attribs=1" in expected:
+                # Two contexts draw different generations of one texture
+                # name. Both halves must survive deletion of their creators.
+                expected_counts.update(presents="1", submits="2", triangles="4", clears="0",
+                                       reads="1", promotions="1", textures="2")
+            elif "indirect_bindings=1" in expected:
+                # The seven nonempty rows contain 6, 8, 6, 4, 4, 3 and 3
+                # triangles.
+                expected_counts.update(presents="1", submits="1", triangles="34", clears="0",
+                                       reads="1", promotions="1", textures="0")
+            elif "sampler_names=1" in expected:
+                # Only changes to the image need fresh uploads. Each
+                # set of draws shares one color readback.
+                triangles = "24" if "mip_quarter=1" in expected else "20"
+                if "mip_last_only=1" in expected:
+                    triangles = "32"
+                mixed = "mixed_nearest=1" in expected
+                if mixed:
+                    triangles = "56" if "color_filtered=1" in expected else "48"
+                if "once_gradient=1" in expected:
+                    triangles = "72"
+                expected_counts.update(presents="1", submits="2", triangles=triangles,
+                                       clears="0", reads="2", promotions="1", textures="3" if mixed else "2")
+            else:
+                # The hidden window falls back to readback for the second swap.
+                expected_counts.update(presents="2", submits="5", triangles="3", clears="3",
+                                       reads="2", promotions="1")
+            if (eight and "eight_536=1" in expected) or (ex and "ex_536=1" in expected):
+                # RGB addition with multiplied alpha, then diffuse
+                # modulation of both channels, RGB alone and alpha alone.
+                quads = 4 if "eight_540=1" in expected or "ex_540=1" in expected else 1
+                if "eight_550=1" in expected or "ex_550=1" in expected:
+                    quads += 3
+                if ex and "ex_pair_both=1" in expected:
+                    # Three aliased draws bring forward the existing mip
+                    # upload. Both stages share the full texture handle.
+                    quads += 3 + 2 * int("ex_pair_clamp=1" in expected)
+                    quads += 4 * int("ex_pair_edge_zero=1" in expected)
+                if ex and "ex_547=1" in expected:
+                    # 9Ex now runs the same product and sum shaders as
+                    # the ordinary device, then all seven tinted draws.
+                    quads += 9
+                if ex and "ex_553=1" in expected:
+                    quads += 2
+                if ex and "ex_565=1" in expected:
+                    quads += 1
+                if ex and "ex_575=1" in expected:
+                    quads += 3
+                if ex and "ex_596=1" in expected:
+                    quads += 4
+                if ex and "ex_599=1" in expected:
+                    quads += 2
+                for field, extra in (("submits", quads), ("triangles", 2 * quads), ("reads", quads)):
+                    expected_counts[field] = str(int(expected_counts[field]) + extra)
+            if ex and "ex_630=1" in expected:
+                # Same transfers as classic 9, plus ColorFill on the
+                # retained target and the resized back buffer around ResetEx.
+                for field, extra in (("submits", 17), ("triangles", 27), ("clears", 6),
+                                     ("reads", 16), ("promotions", 10)):
+                    expected_counts[field] = str(int(expected_counts[field]) + extra)
+                expected_counts.update(copies="2", stretches="3", snapshots="7")
+                label += " with render-target copies and filtering"
+            # Each viewport lighting check reads the whole target after
+            # one independent quad, including both Execute calls on 1.
+            light_draws = 0
+            if (one and "one_light_transform=1" in expected) or (two and "two_light_cyan=1" in expected):
+                light_draws = 2
+            elif three and "three_light_parallel=1" in expected:
+                light_draws = 12 + int("three_light_legacy_range=1" in expected)
+                light_draws += int("three_light_gradient=1" in expected)
+            if light_draws:
+                for field, extra in (("submits", light_draws), ("triangles", 2 * light_draws), ("reads", light_draws)):
+                    expected_counts[field] = str(int(expected_counts[field]) + extra)
+                label += " with viewport lighting"
+            if ((three and "three_pair_wrap=1" in expected)
+                    or (seven and "seven_pair_wrap=1" in expected)):
+                # Each indexed quad is followed by a full read. Only
+                # the light map and its revision add uploads. The alias
+                # draw uses the original image with two sampler bindings.
+                quads = 9 if "three_pair_mixed=1" in expected or "seven_pair_mixed=1" in expected else 8
+                quads += int("three_pair_tinted=1" in expected or "seven_pair_tinted=1" in expected)
+                if "three_pair_zero=1" in expected or "seven_pair_zero=1" in expected:
+                    quads += 2
+                for field, extra in (("submits", quads), ("triangles", 2 * quads), ("reads", quads), ("textures", 2)):
+                    expected_counts[field] = str(int(expected_counts[field]) + extra)
+                label += " with two-stage light maps"
+            if spot_draws:
+                for field, extra in (("submits", spot_draws), ("triangles", light_triangles), ("reads", spot_draws)):
+                    expected_counts[field] = str(int(expected_counts[field]) + extra)
+                if ex:
+                    # The spotlights promote the original back buffer
+                    # before the occlusion queries resume CPU writes.
+                    expected_counts["promotions"] = str(int(expected_counts["promotions"]) + 1)
+                label += " with spotlights"
+            if directional:
+                # Two eight-light strips and four one-light strips.
+                expected_counts["directional"] = "12"
+            elif two and "two_light_cyan=1" in expected:
+                expected_counts["directional"] = "2"
+            elif three and "three_light_parallel=1" in expected:
+                # Red, pair, restored pair, green and parallel point.
+                expected_counts["directional"] = "12" if "three_light_gradient=1" in expected else "10"
+            if not expected_counts.items() <= counters.items():
+                raise RuntimeError(f"Unexpected retained submissions: {report[1]}")
+            print("Verified", label, report[1])
+        label = f"{program} {gl_arch}" if program == "gl" else program
+        matched = (len(actual) - int(limited) - int(extended) - int(floored) - int(extra_level)
+                   - len(packed_differences) - len(line_differences) - len(indexed_differences)
+                   - len(replay_differences) - len(buffer_differences) - int(high_zero)
+                   - len(uniform_differences))
+        print(f"Matched {matched} Windows {label} results and verified process cleanup")
+        if extra_level:
+            print("WARP accepted a fifth mip at width eight. Verified E_INVALIDARG on DeadOS.")
+        if high_zero:
+            print("Windows returned zero for 0xff000000. Verified all 32 uniform bits on DeadOS.")
+        if uniform_differences:
+            print("Verified unsigned uniform readback separately for", ", ".join(uniform_differences))
+        if replay_differences:
+            print("Verified OpenGL transform feedback rules separately for", ", ".join(replay_differences))
+        if buffer_differences:
+            print("Verified OpenGL buffer texture detachment separately for", ", ".join(buffer_differences))
+        if indexed_differences:
+            print("Verified OpenGL indexed buffer rules separately for", ", ".join(indexed_differences))
+        if line_differences:
+            print("Windows returned INVALID_ENUM on", ", ".join(line_differences),
+                  "and DeadOS returned INVALID_OPERATION for the incompatible named targets.")
+        if packed_differences:
+            print("Windows differed on", ", ".join(packed_differences),
+                  "and DeadOS preserved both D24S8 words on draw and copy.")
+        if floored:
+            print("Windows rounded the -1.875 list offset to -2. Verified OpenGL truncation to -1 on DeadOS.")
+        if extended:
+            print("Spotlight inner cone differed from Windows (RGB 116,255,51). "
+                  "Verified the documented limit on DeadOS (RGB 80,192,51).")
         if limited:
             print("Verified optional compute support is advertised by WARP and not advertised by DeadOS")
+        if large_gl and virgl:
+            # Exercise the lazy snapshot's device and backing teardown.
+            input_command("system_powerdown", 1.5)
+            key("ret")
+            if vm.wait(timeout=30) != 0:
+                raise RuntimeError(f"QEMU exited with status {vm.returncode}")
+            log = serial.read_text(errors="replace")
+            cursor = re.search(r"VirGL cursor masked=\d+ .*moves=(\d+) .*erased=(\d+)", log)
+            if (not cursor or not int(cursor[1]) or not int(cursor[2])
+                    or "VirtIO-GPU detached=true reset, backing released" not in log):
+                details = [line for line in log.splitlines() if "VirGL" in line or "VirtIO-GPU" in line]
+                raise RuntimeError(f"Missing cursor erase or device teardown: {details[-10:]}")
+            print("Verified desktop shutdown and backing release", cursor[0])
+            return True
         return
 
     def capture():
@@ -763,14 +2038,31 @@ def graphics(vm, stream, directory, mesh=False, reference=None, program="gl", ca
     print(scene, "rotation, controls, GPU unavailability and cleanup passed")
 
 
+def verifier(distro, qemu, virgl=False):
+    """Keep ISO assembly in WSL even when the emulator runs on Windows."""
+    if qemu:
+        command = [sys.executable, "-B", "scripts/verify_compositor.py", "--qemu", qemu.resolve(strict=True)]
+        if virgl:
+            command.append("--virgl")
+        return command
+    if virgl:
+        return [*distro, "sh", "scripts/virgl.sh", "--compare"]
+    return [*distro, "python3", "-B", "scripts/verify_compositor.py"]
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("iso", type=Path)
+    parser.add_argument("--qemu", type=Path, help="Local QEMU system executable")
     workload = parser.add_mutually_exclusive_group()
     workload.add_argument("--resize", action="store_true", help="Exercise Explorer corner sizing with USB input")
     workload.add_argument("--triangle", action="store_true", help="Exercise triangle.exe on a Gen6 development ISO")
     workload.add_argument("--paired-compare", action="store_true", help="Check standard runtime on a DevLink image")
+    parser.add_argument("--require-compute", action="store_true",
+                        help="Require committed compute results from the VirGL2 device")
     parser.add_argument("--virgl", action="store_true", help="Use VirtIO VGA GL and require a fenced triangle readback")
+    parser.add_argument("--readback-only", action="store_true",
+                        help="Check VirGL D3D results and fences without capturing the SDL window")
     workload.add_argument("--dxgi-benchmark", action="store_true",
                           help="Run three visible D3D11 trials with VirGL and a temporary report disk")
     workload.add_argument("--standard-compare", action="store_true", help="Check standard runtime fallback")
@@ -779,21 +2071,34 @@ def main():
     workload.add_argument("--api-compare", action="store_true", help="Run the unattended graphics profiles on reference tiles")
     workload.add_argument("--gpu-suite", action="store_true", help="Run the combined private graphics checks")
     workload.add_argument("--mesh", action="store_true", help="Exercise the 20-face triangle.exe mesh")
+    workload.add_argument("--d12-reference", type=Path, help="Compare standalone Direct3D 12 queue results")
+    workload.add_argument("--d1-reference", type=Path, help="Compare standalone Direct3D execute buffer results")
+    workload.add_argument("--d2-reference", type=Path, help="Compare standalone DirectDraw 2 and Direct3D 2 results")
+    workload.add_argument("--d3-reference", type=Path, help="Compare standalone DirectDraw 4 and Direct3D 3 results")
+    workload.add_argument("--d7-reference", type=Path, help="Compare standalone DirectDraw/D3D7 results")
+    workload.add_argument("--d8-reference", type=Path, help="Compare standalone D3D8 probe results")
     workload.add_argument("--d9-reference", type=Path, help="Compare standalone D3D9 probe results")
     workload.add_argument("--d3d-reference", type=Path, help="Compare C:/d3d.exe debug lines to Windows stdout")
     parser.add_argument("--coverage", choices=("reference", "gen6"), help="Require a coverage marker from a private runtime")
     workload.add_argument("--gl-reference", type=Path, help="Compare C:/gl.exe debug lines to Windows stdout")
+    parser.add_argument("--gl-arch", choices=("x86", "x64"), default="x64", help="WGL probe architecture")
     parser.add_argument("--suite-capture", type=Path, help="Save the combined test dialog")
     parser.add_argument("--d3d-frames", type=Path, help="Record each cube pose to a new directory")
     parser.add_argument("--d3d-capture", type=Path, help="Save the verified Direct3D desktop, bars, instances and grids as new PNGs")
     parser.add_argument("--kvm", action="store_true", help="Use KVM instead of TCG")
     args = parser.parse_args()
+    if args.require_compute and not (args.virgl and (args.d3d_reference or args.d12_reference or args.gl_reference)):
+        parser.error("--require-compute requires a VirGL D3D11, D3D12 or OpenGL comparison")
+    if args.readback_only and not (args.virgl and args.d3d_reference):
+        parser.error("--readback-only requires --virgl and --d3d-reference")
+    if os.name == "nt" and args.virgl and args.d3d_reference and not args.readback_only:
+        parser.error("VirGL screen comparison requires Linux Xvfb. Use --readback-only for local Windows QEMU.")
     if args.virgl and (args.d3d_capture or args.d3d_frames):
         parser.error("VirGL scanout has no QEMU surface for PNG capture")
     if args.dxgi_benchmark and not args.virgl:
         parser.error("--dxgi-benchmark requires --virgl")
-    if args.virgl and (not (args.standard_compare or args.d3d_reference or args.dxgi_benchmark) or args.coverage):
-        parser.error("Use --virgl with --standard-compare, --d3d-reference or --dxgi-benchmark without tile instrumentation")
+    if args.virgl and (not (args.standard_compare or args.d3d_reference or args.d12_reference or args.d1_reference or args.d2_reference or args.d3_reference or args.d7_reference or args.d8_reference or args.d9_reference or args.gl_reference or args.dxgi_benchmark) or args.coverage):
+        parser.error("Use --virgl for the standard comparison, D3D, supported WGL probes or the DXGI benchmark without tile instrumentation")
     if args.suite_capture and (not args.gpu_suite or args.suite_capture.exists()):
         parser.error("--suite-capture requires --gpu-suite and a new path")
     if args.d3d_frames and (not args.d3d_reference or args.d3d_frames.exists()):
@@ -802,9 +2107,24 @@ def main():
                              or any(draw_capture(args.d3d_capture, name).exists()
                                     for name in ("bars", "instances", "combined", "uv", "offset", "address", "mm", "array", "rt", "ids", "texels", "filtered", "dimensions", "fetch", "create", "ten", "ten1"))):
         parser.error("--d3d-capture requires --d3d-reference and a new path")
-    reference = args.d9_reference or args.gl_reference or args.d3d_reference
+    reference = args.d12_reference or args.d1_reference or args.d2_reference or args.d3_reference or args.d7_reference or args.d8_reference or args.d9_reference or args.gl_reference or args.d3d_reference
     run_graphics = args.dxgi_benchmark or args.paired_compare or args.standard_compare or args.compute_compare or args.texture_compare or args.api_compare or args.gpu_suite or args.triangle or args.mesh or reference is not None
-    program = "apis" if args.api_compare else "gpu" if args.gpu_suite else "d3d" if args.d3d_reference else "d9" if args.d9_reference else "gl"
+    if args.d12_reference:
+        program = "d12"
+    elif args.d1_reference:
+        program = "d1"
+    elif args.d2_reference:
+        program = "d2"
+    elif args.d3_reference:
+        program = "d3"
+    elif args.d7_reference:
+        program = "d7"
+    elif args.d8_reference:
+        program = "d8"
+    elif args.d9_reference:
+        program = "d9"
+    else:
+        program = "apis" if args.api_compare else "gpu" if args.gpu_suite else "d3d" if args.d3d_reference else "gl"
     if args.dxgi_benchmark:
         program = "dxgi"
     elif args.paired_compare:
@@ -815,21 +2135,33 @@ def main():
         program = "compute"
     elif args.texture_compare:
         program = "textures"
-    with tempfile.TemporaryDirectory() as work:
+    with tempfile.TemporaryDirectory() as work, ExitStack() as sockets:
         directory = Path(work)
         qmp = directory / "qmp"
+        channel = f"unix:{qmp},server=on,wait=off"
+        startup = None
+        if os.name == "nt":
+            # Windows QEMU cannot bind a WSL Unix socket. Let it connect
+            # to an already bound loopback socket. No monitor port is
+            # exposed by the VM and no fixed port is shared between runs.
+            listener = sockets.enter_context(socket.create_server(("127.0.0.1", 0)))
+            listener.settimeout(20)
+            channel = f"tcp:127.0.0.1:{listener.getsockname()[1]}"
+            startup = subprocess.STARTUPINFO()
+            startup.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+            startup.wShowWindow = subprocess.SW_HIDE
         video = (["-vga", "none", "-device", "virtio-vga-gl,xres=1024,yres=768"]
                  if args.virgl else
                  ["-vga", "std", "-global", "VGA.xres=1024", "-global", "VGA.yres=768"])
         machine = "q35,i8042=off" if args.resize else "pc,i8042=off" if args.dxgi_benchmark else "pc"
         command = [
-            "qemu-system-x86_64", "-machine", machine,
+            args.qemu or "qemu-system-x86_64", "-machine", machine,
             "-accel", "kvm" if args.kvm else "tcg", "-cpu", "host" if args.kvm else "max",
             "-smp", "2", "-m", "2048M" if run_graphics else "512M", *video,
             "-boot", "order=d",
             "-cdrom", str(args.iso.resolve(strict=True)), "-nic", "none",
             "-display", "sdl,gl=on" if args.virgl else "none",
-            "-serial", f"file:{directory / 'serial.log'}", "-qmp", f"unix:{qmp},server=on,wait=off",
+            "-serial", f"file:{directory / 'serial.log'}", "-qmp", channel,
             "-monitor", "none", "-no-reboot", "-audiodev",
             f"wav,id=sink,path={directory / 'audio.wav'},out.frequency=48000",
             "-device", "intel-hda,id=sound", "-device", "hda-output,bus=sound.0,audiodev=sink",
@@ -841,25 +2173,36 @@ def main():
         if args.resize or args.dxgi_benchmark:
             command += ["-device", "qemu-xhci,id=hc", "-device", "usb-kbd,bus=hc.0,port=1",
                         "-device", "usb-mouse,bus=hc.0,port=2"]
-        with subprocess.Popen(command) as vm, socket.socket(socket.AF_UNIX) as client:
+        with subprocess.Popen(command, startupinfo=startup) as vm:
             try:
-                client.settimeout(20)
-                for _ in range(120):
-                    try:
-                        client.connect(str(qmp))
-                        break
-                    except (FileNotFoundError, ConnectionRefusedError):
-                        if vm.poll() is not None:
-                            raise
-                        time.sleep(0.1)
+                if os.name == "nt":
+                    client = sockets.enter_context(listener.accept()[0])
+                    listener.close()
                 else:
-                    raise RuntimeError("QMP socket unavailable")
+                    client = sockets.enter_context(socket.socket(socket.AF_UNIX))
+                    for _ in range(120):
+                        try:
+                            client.connect(str(qmp))
+                            break
+                        except (FileNotFoundError, ConnectionRefusedError):
+                            if vm.poll() is not None:
+                                raise
+                            time.sleep(0.1)
+                    else:
+                        raise RuntimeError("QMP socket unavailable")
+                # Windows VirGL can take over 20 seconds to send the
+                # initial greeting after connecting. Keep command timeouts.
+                client.settimeout(60 if args.virgl and os.name == "nt" else 20)
                 with client.makefile("rwb", buffering=0) as stream:
                     stream.readline()
+                    client.settimeout(20)
                     request(stream, "qmp_capabilities")
                     if run_graphics:
-                        graphics(vm, stream, directory, args.mesh, reference, program,
-                                 args.d3d_capture or args.suite_capture, args.d3d_frames, args.coverage, args.virgl)
+                        shutdown = graphics(vm, stream, directory, args.mesh, reference, program,
+                                            args.d3d_capture or args.suite_capture, args.d3d_frames, args.coverage,
+                                            args.virgl, args.readback_only, args.gl_arch, args.require_compute)
+                        if shutdown:
+                            return
                     else:
                         (resize if args.resize else exercise)(vm, stream, directory)
                     if args.dxgi_benchmark:
@@ -868,13 +2211,13 @@ def main():
                             raise RuntimeError(f"QEMU exited with status {vm.returncode}")
                         check((directory / "serial.log").read_text(errors="replace"), disk)
                         return
-                    if args.virgl:
-                        log = (directory / "serial.log").read_bytes()
-                        draw = re.search(rb"VirGL application draw vertices=(\d+) color and depth fenced", log)
-                        if not draw or int(draw[1]) != (132 if args.standard_compare else 6):
-                            raise RuntimeError(f"Unexpected first VirGL draw: {draw}")
-                        print("Verified fenced VirGL readback, vertices", int(draw[1]))
+                    if args.virgl and args.standard_compare:
+                        check_virgl_draw((directory / "serial.log").read_text(errors="replace"), 132)
                     request(stream, "quit")
+                    # QMP acknowledges quit before the device backends
+                    # close their files. Let QEMU finish normal shutdown.
+                    if vm.wait(timeout=30) != 0:
+                        raise RuntimeError(f"QEMU exited with status {vm.returncode}")
             finally:
                 if vm.poll() is None:
                     vm.terminate()
@@ -882,6 +2225,7 @@ def main():
                         vm.wait(5)
                     except subprocess.TimeoutExpired:
                         vm.kill()
+                        vm.wait()
 
 
 if __name__ == "__main__":

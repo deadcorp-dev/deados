@@ -1,8 +1,8 @@
-static_assert(sizeof(D3D11_SO_DECLARATION_ENTRY)==24 &&
-              offsetof(D3D11_SO_DECLARATION_ENTRY,SemanticName)==8 &&
-              offsetof(D3D11_SO_DECLARATION_ENTRY,OutputSlot)==22);
-static_assert(sizeof(D3D10_SO_DECLARATION_ENTRY)==16 &&
-              offsetof(D3D10_SO_DECLARATION_ENTRY,OutputSlot)==14);
+static_assert(sizeof(D3D11_SO_DECLARATION_ENTRY)==2*sizeof(void *)+8 &&
+              offsetof(D3D11_SO_DECLARATION_ENTRY,SemanticName)==sizeof(void *) &&
+              offsetof(D3D11_SO_DECLARATION_ENTRY,OutputSlot)==2*sizeof(void *)+6);
+static_assert(sizeof(D3D10_SO_DECLARATION_ENTRY)==sizeof(void *)+8 &&
+              offsetof(D3D10_SO_DECLARATION_ENTRY,OutputSlot)==sizeof(void *)+6);
 
 namespace stream {
 static bool read(ID3D11DeviceContext *c, ID3D11Buffer *dst, ID3D11Buffer *src,

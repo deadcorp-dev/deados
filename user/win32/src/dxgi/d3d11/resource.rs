@@ -4,6 +4,7 @@ mod color;
 pub(super) mod float;
 mod multisample;
 pub(super) mod packed;
+pub(in crate::dxgi) use blocks::Compression;
 pub(super) use blocks::format_support;
 pub(super) use color::*;
 pub(super) use multisample::{CENTER_PATTERN, quality_levels, resolve_subresource};
@@ -14,15 +15,29 @@ pub(super) use ten::{
     buffer_desc10, buffer10, map_buffer10, map_texture10, unmap_buffer10, unmap_texture10,
 };
 mod view;
+mod volume;
 use alloc::alloc::alloc_zeroed;
 pub(super) use view::*;
 
+// Uncompressed inputs shared with D3D12. Both the resource layout and
+// the borrowed DXBC texture view must agree on these formats.
+pub(in crate::dxgi) fn flat_color_bytes(format: u32) -> Option<usize> {
+    Some(match format {
+        R16_UNORM | R16_FLOAT => 2,
+        RG16_UNORM | RG16_FLOAT | R32_FLOAT | RGB10A2 | RG11B10_FLOAT | 29 | 91 => 4,
+        RGBA16_UNORM | RGBA16_FLOAT => 8,
+        _ => packed::Color8::view(format)?.bytes(),
+    })
+}
+
 const RESOURCE: Guid = guid(0xdc8e63f3_d12b_4952_b47b_5e45026a862d);
 const BUFFER: Guid = guid(0x48570b85_d1ee_4fcd_a250_eb350722b037);
+const TEXTURE1D: Guid = guid(0xf8fb5c27_c6b3_4f75_a4c8_439af2ef564c);
+const VOLUME: Guid = guid(0x037e866e_f56d_4357_a8af_9dabbe6e250e);
 const TEXTURE: Guid = guid(0x6f15aaf2_d208_4e89_9ab4_489535d34f9c);
 const RGBA16_TYPELESS: u32 = 9;
 pub(super) const RGBA16_FLOAT: u32 = 10;
-const RGBA16_UNORM: u32 = 11;
+pub(super) const RGBA16_UNORM: u32 = 11;
 const RGB10A2_TYPELESS: u32 = 23;
 pub(super) const RGB10A2: u32 = 24;
 pub(super) const RG11B10_FLOAT: u32 = 26;
@@ -57,6 +72,7 @@ const DEFAULT: u32 = 0;
 const IMMUTABLE: u32 = 1;
 const DYNAMIC: u32 = 2;
 const STAGING: u32 = 3;
+const DRAWINDIRECT_ARGS: u32 = 0x10;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -67,6 +83,18 @@ pub(super) struct BufferDesc {
     cpu: u32,
     misc: u32,
     stride: u32,
+}
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(super) struct Texture1DDesc {
+    width: u32,
+    mips: u32,
+    slices: u32,
+    format: u32,
+    usage: u32,
+    bind: u32,
+    cpu: u32,
+    misc: u32,
 }
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -83,6 +111,20 @@ pub(super) struct TextureDesc {
     pub cpu: u32,
     pub misc: u32,
 }
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(super) struct VolumeDesc {
+    width: u32,
+    height: u32,
+    depth: u32,
+    mips: u32,
+    format: u32,
+    usage: u32,
+    bind: u32,
+    cpu: u32,
+    misc: u32,
+}
+
 #[repr(C)]
 pub(super) struct Data {
     bytes: *mut u8,
@@ -101,18 +143,69 @@ pub(super) struct Region {
 }
 const _: () = {
     assert!(size_of::<BufferDesc>() == 24 && core::mem::offset_of!(BufferDesc, stride) == 20);
+    assert!(size_of::<Texture1DDesc>() == 32 && align_of::<Texture1DDesc>() == 4);
+    assert!(core::mem::offset_of!(Texture1DDesc, format) == 12);
+    assert!(core::mem::offset_of!(Texture1DDesc, usage) == 16);
+    assert!(core::mem::offset_of!(Texture1DDesc, misc) == 28);
     assert!(size_of::<TextureDesc>() == 44 && core::mem::offset_of!(TextureDesc, usage) == 28);
     assert!(core::mem::offset_of!(TextureDesc, samples) == 20);
     assert!(core::mem::offset_of!(TextureDesc, quality) == 24);
     assert!(core::mem::offset_of!(TextureDesc, slices) == 12);
-    assert!(size_of::<Data>() == 16 && core::mem::offset_of!(Data, pitch) == 8);
+    let p = size_of::<usize>();
+    assert!(size_of::<Data>() == p + 8 && core::mem::offset_of!(Data, pitch) == p);
+    assert!(core::mem::offset_of!(Data, slice) == p + 4);
+    assert!(size_of::<VolumeDesc>() == 36 && align_of::<VolumeDesc>() == 4);
+    assert!(core::mem::offset_of!(VolumeDesc, depth) == 8);
+    assert!(core::mem::offset_of!(VolumeDesc, usage) == 20);
     assert!(size_of::<Region>() == 24);
 };
 
 #[derive(Clone, Copy)]
 enum Desc {
     Buffer(BufferDesc),
+    // Keep distinct resource identities even when a 2D mip has one row.
+    // The internal layout of each 1D subresource is a single sample row.
+    Line(TextureDesc),
     Texture(TextureDesc),
+    Volume(VolumeDesc),
+}
+
+impl VolumeDesc {
+    fn full_count(self) -> u32 {
+        u32::BITS - self.width.max(self.height).max(self.depth).leading_zeros()
+    }
+
+    fn level(self, i: u32) -> Self {
+        Self {
+            width: (self.width >> i).max(1),
+            height: (self.height >> i).max(1),
+            depth: (self.depth >> i).max(1),
+            mips: self.mips - i,
+            ..self
+        }
+    }
+
+    // Each mip is one subresource. Its W planes start on word boundaries
+    // so the output merger can borrow a single plane, even for R8.
+    fn plane(self) -> TextureDesc {
+        TextureDesc {
+            width: self.width,
+            height: self.height,
+            mips: self.mips,
+            slices: 1,
+            format: self.format,
+            samples: 1,
+            quality: 0,
+            usage: self.usage,
+            bind: self.bind,
+            cpu: self.cpu,
+            misc: self.misc,
+        }
+    }
+
+    fn offset_bytes(self, mip: u32) -> usize {
+        self.plane().volume_offset_words(mip, self.depth) * 4
+    }
 }
 
 const TEXTURE_CUBE: u32 = 4;
@@ -137,8 +230,20 @@ impl TextureDesc {
         }
     }
 
-    fn words(self) -> usize {
+    pub(super) fn words(self) -> usize {
         (self.sample_count() * self.sample_bytes() as usize).div_ceil(4)
+    }
+
+    pub(super) fn volume_offset_words(self, mip: u32, depth: u32) -> usize {
+        // Allocation validation bounds the entire volume before any
+        // offsets are computed at native pointer width.
+        (0..mip)
+            .map(|i| {
+                let plane = self.level(i);
+                let words = plane.words() * (depth >> i).max(1) as usize;
+                words.next_multiple_of(4)
+            })
+            .sum()
     }
 
     fn full_count(self) -> u32 {
@@ -166,14 +271,15 @@ impl TextureDesc {
 impl Desc {
     fn sampling(self) -> (u32, u32) {
         match self {
-            Self::Buffer(_) => (1, 0),
+            Self::Buffer(_) | Self::Line(_) | Self::Volume(_) => (1, 0),
             Self::Texture(t) => (t.samples, t.quality),
         }
     }
 
     fn subresources(self) -> u32 {
         match self {
-            Self::Texture(t) => t.mips * t.slices,
+            Self::Line(t) | Self::Texture(t) => t.mips * t.slices,
+            Self::Volume(t) => t.mips,
             _ => 1,
         }
     }
@@ -183,12 +289,18 @@ impl Desc {
         }
         Some(match self {
             Self::Buffer(_) => (self, 0),
-            Self::Texture(t) => {
+            Self::Volume(t) => (Self::Volume(t.level(index)), t.offset_bytes(index)),
+            Self::Line(t) | Self::Texture(t) => {
                 // D3D11CalcSubresource orders complete mip chains by slice.
                 let mip = index % t.mips;
                 let slice = index / t.mips;
                 let base = slice as usize * t.offset_bytes(t.mips) + t.offset_bytes(mip);
-                (Self::Texture(t.level(mip)), base)
+                let sub = t.level(mip);
+                if matches!(self, Self::Line(_)) {
+                    (Self::Line(sub), base)
+                } else {
+                    (Self::Texture(sub), base)
+                }
             }
         })
     }
@@ -196,7 +308,10 @@ impl Desc {
         self.shape() == other.shape()
             && self.sampling() == other.sampling()
             && match (self, other) {
-                (Self::Texture(a), Self::Texture(b)) => a.mips == b.mips && a.slices == b.slices,
+                (Self::Line(a), Self::Line(b)) | (Self::Texture(a), Self::Texture(b)) => {
+                    a.mips == b.mips && a.slices == b.slices
+                }
+                (Self::Volume(a), Self::Volume(b)) => a.depth == b.depth && a.mips == b.mips,
                 (Self::Buffer(_), Self::Buffer(_)) => true,
                 _ => false,
             }
@@ -205,24 +320,40 @@ impl Desc {
     fn shape(self) -> (u32, u32, u32) {
         match self {
             Self::Buffer(b) => (b.bytes, 1, 0),
-            Self::Texture(t) => (t.width, t.height, linear_format(t.format)),
+            Self::Volume(t) => (t.width, t.height, linear_format(t.format)),
+            Self::Line(t) | Self::Texture(t) => (t.width, t.height, linear_format(t.format)),
         }
     }
     fn access(self) -> (u32, u32, u32) {
         match self {
             Self::Buffer(b) => (b.usage, b.bind, b.cpu),
-            Self::Texture(t) => (t.usage, t.bind, t.cpu),
+            Self::Volume(t) => (t.usage, t.bind, t.cpu),
+            Self::Line(t) | Self::Texture(t) => (t.usage, t.bind, t.cpu),
         }
     }
     fn unit(self) -> u32 {
         match self {
             Self::Buffer(_) => 1,
+            Self::Volume(t) => t.plane().sample_bytes(),
+            Self::Line(t) => t.sample_bytes(),
             Self::Texture(t) => blocks::compression(t.format)
                 .map_or_else(|| t.sample_bytes() * t.samples, |fmt| fmt.bytes() as u32),
         }
     }
     fn pitch(self) -> u32 {
         self.row_bytes(self.shape().0)
+    }
+    fn depth(self) -> u32 {
+        match self {
+            Self::Volume(t) => t.depth,
+            _ => 1,
+        }
+    }
+    fn slice_pitch(self) -> u32 {
+        match self {
+            Self::Volume(t) => (t.plane().words() * 4) as u32,
+            _ => self.pitch() * self.rows(self.shape().1),
+        }
     }
     fn full(self) -> Region {
         let (right, bottom, _) = self.shape();
@@ -232,7 +363,7 @@ impl Desc {
             front: 0,
             right,
             bottom,
-            back: 1,
+            back: self.depth(),
         }
     }
     fn validate(self, initial: Option<&Data>, feature_level: u32) -> Result<(), i32> {
@@ -240,6 +371,7 @@ impl Desc {
         match self {
             Self::Buffer(b) => {
                 if b.bytes == 0
+                    || feature_level < 0xb000 && b.misc & DRAWINDIRECT_ARGS != 0
                     || bind & 4 != 0 && (bind != 4 || b.bytes % 16 != 0 || b.bytes > 65536)
                 {
                     return Err(ARG);
@@ -273,7 +405,35 @@ impl Desc {
                     return Err(UNSUPPORTED);
                 }
             }
-            Self::Texture(t) => {
+            Self::Volume(t) => {
+                if [t.width, t.height, t.depth]
+                    .into_iter()
+                    .any(|n| !(1..=2048).contains(&n))
+                    || t.mips == 0
+                    || t.mips > t.full_count()
+                    || bind & 0x40 != 0
+                    || bind & 0x20 != 0 && usage != DEFAULT
+                {
+                    return Err(ARG);
+                }
+                if !volume_format(t.format)
+                    || !t.plane().fits(t.depth, 1)
+                    || bind & !0x28 != 0
+                    || t.misc != 0
+                        && (t.misc != 1
+                            || bind != 0x28
+                            || !t.width.is_power_of_two()
+                            || !t.height.is_power_of_two()
+                            || !t.depth.is_power_of_two())
+                    || usage == DYNAMIC && t.mips != 1
+                {
+                    return Err(UNSUPPORTED);
+                }
+            }
+            Self::Line(t) | Self::Texture(t) => {
+                if matches!(self, Self::Line(_)) && (t.cube() || t.compressed()) {
+                    return Err(ARG);
+                }
                 if t.width == 0 || t.height == 0 || t.width > 8192 || t.height > 8192 {
                     return Err(ARG);
                 }
@@ -296,9 +456,16 @@ impl Desc {
                 {
                     return Err(ARG);
                 }
+                // WARP permits unbound D16_UNORM and D32_FLOAT staging copies for
+                // single-sample depth readback. It cannot be used as a DSV.
+                let depth_readback = matches!(t.format, D16 | D32)
+                    && usage == STAGING
+                    && bind == 0
+                    && cpu == READ
+                    && t.samples == 1;
                 if (depth || family == D24S8) && bind & !0x48 != 0
                     || depth && (!depth_format(family) || usage != DEFAULT || initial.is_some())
-                    || depth_format(t.format) && !depth
+                    || depth_format(t.format) && !depth && !depth_readback
                 {
                     return Err(UNSUPPORTED);
                 }
@@ -317,8 +484,8 @@ impl Desc {
                     return Err(ARG);
                 }
                 if !compressed && !renderable(t.format)
+                    || !t.fits(1, t.slices)
                     || (t.mips > 1 || t.slices > 1) && usage == DYNAMIC
-                    || self.bytes() > 512 << 20
                     || misc != 0
                         && (misc != 1
                             || bind != 0x28
@@ -341,11 +508,7 @@ impl Desc {
             STAGING => bind == 0 && cpu != 0 && cpu & !(READ | WRITE) == 0,
             _ => false,
         };
-        if !valid
-            || initial.is_some_and(|i| {
-                i.bytes.is_null() || matches!(self, Self::Texture(_)) && i.pitch < self.pitch()
-            })
-        {
+        if !valid {
             return Err(ARG);
         }
         Ok(())
@@ -380,7 +543,9 @@ impl Interface for Resource {
             || id
                 == match desc {
                     Desc::Buffer(_) => BUFFER,
+                    Desc::Line(_) => TEXTURE1D,
                     Desc::Texture(_) => TEXTURE,
+                    Desc::Volume(_) => VOLUME,
                 }
     }
     unsafe fn device(this: *mut Self) -> *mut Device {
@@ -416,49 +581,57 @@ impl Resource {
             Some((bytes, &mut (*r).filled))
         }
     }
+    pub(super) fn copy_target(&self) -> Option<TextureDesc> {
+        let Desc::Texture(t) = self.desc else {
+            return None;
+        };
+        (t.usage == DEFAULT
+            && t.mips == 1
+            && t.slices == 1
+            && t.samples == 1
+            && Color8::view(t.format).is_some())
+        .then_some(t)
+    }
+
+    pub(super) fn only_copy_pin(&self) -> bool {
+        self.refs.load(Ordering::Acquire) == PIN
+    }
+
+    // The context holds the only write access to this single-level, unmapped
+    // color texture. No shader or rasterizer can borrow pixels until resolve.
+    pub(super) unsafe fn store_color(&self, color: &[u32]) {
+        let t = self.copy_target().unwrap();
+        let pixels =
+            unsafe { core::slice::from_raw_parts_mut(self.bytes.cast::<u32>(), t.words()) };
+        Color8::view(t.format).unwrap().store_bgra(pixels, color);
+    }
+
     pub(super) fn busy(&self) -> bool {
         self.mapped || self.refs.load(Ordering::Acquire) != 1
     }
     pub(super) unsafe fn pixels(&self) -> &[u32] {
         unsafe { core::slice::from_raw_parts(self.bytes.cast(), self.layout.size() / 4) }
     }
-    // Callers check that both rectangles are in range and do not alias.
-    unsafe fn write_rows(
-        &self,
-        level: u32,
-        x: u32,
-        y: u32,
-        w: u32,
-        h: u32,
-        src: *const u8,
-        pitch: u32,
-    ) {
+    // Callers validate the destination box, source pitches and disjoint
+    // subresources. Client data spans the final row, excluding its padding.
+    unsafe fn write_rows(&self, level: u32, area: Region, src: *const u8, pitch: u32, slice: u32) {
         let (desc, base) = self.desc.level(level).unwrap();
-        let size = desc.row_bytes(w) as usize;
-        let start = desc.byte_offset(x, y);
-        for row in 0..desc.rows(h) {
-            let offset = start + (row * desc.pitch()) as usize;
-            unsafe {
-                ptr::copy_nonoverlapping(
-                    src.add(row as usize * pitch as usize),
-                    self.bytes.add(base + offset),
-                    size,
-                );
+        let size = desc.row_bytes(area.right - area.left) as usize;
+        let start = base + desc.byte_offset(area.left, area.top);
+        for z in area.front..area.back {
+            let from = (z - area.front) as usize * slice as usize;
+            let to = start + z as usize * desc.slice_pitch() as usize;
+            for row in 0..desc.rows(area.bottom - area.top) as usize {
+                unsafe {
+                    ptr::copy_nonoverlapping(
+                        src.add(from + row * pitch as usize),
+                        self.bytes.add(to + row * desc.pitch() as usize),
+                        size,
+                    );
+                }
             }
         }
-        unsafe {
-            self.decode(
-                level,
-                Some(Region {
-                    left: x,
-                    top: y,
-                    front: 0,
-                    right: x + w,
-                    bottom: y + h,
-                    back: 1,
-                }),
-            )
-        };
+        unsafe { self.decode(level, Some(area)) };
     }
 }
 
@@ -471,10 +644,18 @@ unsafe fn create(d: *mut Device, desc: Desc, initial: *const Data, out: *mut *mu
             return hr;
         }
         if !initial.is_null() {
-            for j in 1..desc.subresources() {
+            for j in 0..desc.subresources() {
                 let (sub, _) = desc.level(j).unwrap();
                 let i = &*initial.add(j as usize);
-                if i.bytes.is_null() || i.pitch < sub.pitch() {
+                if i.bytes.is_null()
+                    || !matches!(sub, Desc::Buffer(_) | Desc::Line(_))
+                        && (i.pitch < sub.pitch()
+                            || !sub.full().valid_pitches(
+                                sub,
+                                i.pitch,
+                                if sub.depth() > 1 { i.slice } else { 0 },
+                            ))
+                {
                     return ARG;
                 }
             }
@@ -493,7 +674,9 @@ unsafe fn create(d: *mut Device, desc: Desc, initial: *const Data, out: *mut *mu
             table: match ((*d).api, desc) {
                 (Api::Eleven, _) => RESOURCE_TABLE.as_ptr(),
                 (_, Desc::Buffer(_)) => TEN_BUFFER_TABLE.as_ptr(),
-                (_, Desc::Texture(_)) => TEN_TEXTURE_TABLE.as_ptr(),
+                (_, Desc::Line(_) | Desc::Texture(_) | Desc::Volume(_)) => {
+                    TEN_TEXTURE_TABLE.as_ptr()
+                }
             },
             refs: AtomicU64::new(1),
             device: d,
@@ -512,9 +695,16 @@ unsafe fn create(d: *mut Device, desc: Desc, initial: *const Data, out: *mut *mu
         if !initial.is_null() {
             for j in 0..desc.subresources() {
                 let (sub, _) = desc.level(j).unwrap();
-                let (w, h, _) = sub.shape();
                 let i = &*initial.add(j as usize);
-                (*resource).write_rows(j, 0, 0, w, h, i.bytes, i.pitch);
+                // Only volume subresources with multiple planes require
+                // the caller to supply a slice pitch.
+                let pitch = if matches!(sub, Desc::Buffer(_) | Desc::Line(_)) {
+                    0
+                } else {
+                    i.pitch
+                };
+                let slice = if sub.depth() > 1 { i.slice } else { 0 };
+                (*resource).write_rows(j, sub.full(), i.bytes, pitch, slice);
             }
         }
         add(d);
@@ -533,6 +723,33 @@ pub(super) unsafe extern "system" fn buffer(
     }
     unsafe { create(d, Desc::Buffer(b.read()), i, out) }
 }
+pub(super) unsafe extern "system" fn texture1d(
+    d: *mut Device,
+    t: *const Texture1DDesc,
+    i: *const Data,
+    out: *mut *mut Resource,
+) -> i32 {
+    let Some(&t) = (unsafe { t.as_ref() }) else {
+        return ARG;
+    };
+    let mut desc = TextureDesc {
+        width: t.width,
+        height: 1,
+        mips: t.mips,
+        slices: t.slices,
+        format: t.format,
+        samples: 1,
+        quality: 0,
+        usage: t.usage,
+        bind: t.bind,
+        cpu: t.cpu,
+        misc: t.misc,
+    };
+    if desc.mips == 0 {
+        desc.mips = desc.full_count();
+    }
+    unsafe { create(d, Desc::Line(desc), i, out) }
+}
 pub(super) unsafe extern "system" fn texture(
     d: *mut Device,
     t: *const TextureDesc,
@@ -548,6 +765,21 @@ pub(super) unsafe extern "system" fn texture(
     }
     unsafe { create(d, Desc::Texture(desc), i, out) }
 }
+pub(super) unsafe extern "system" fn volume(
+    d: *mut Device,
+    t: *const VolumeDesc,
+    i: *const Data,
+    out: *mut *mut Resource,
+) -> i32 {
+    let Some(mut desc) = (unsafe { t.as_ref().copied() }) else {
+        return ARG;
+    };
+    if desc.mips == 0 {
+        desc.mips = desc.full_count();
+    }
+    unsafe { create(d, Desc::Volume(desc), i, out) }
+}
+
 pub(super) unsafe extern "system" fn resource_device(r: *mut Resource, out: *mut *mut Device) {
     unsafe { owner((*r).device, out) }
 }
@@ -555,7 +787,9 @@ pub(super) unsafe extern "system" fn dimension(r: *mut Resource, out: *mut u32) 
     unsafe {
         out.write(match (*r).desc {
             Desc::Buffer(_) => 1,
+            Desc::Line(_) => 2,
             Desc::Texture(_) => 3,
+            Desc::Volume(_) => 4,
         })
     }
 }
@@ -569,7 +803,18 @@ pub(super) unsafe extern "system" fn description(r: *mut Resource, out: *mut c_v
     unsafe {
         match (*r).desc {
             Desc::Buffer(b) => out.cast::<BufferDesc>().write(b),
+            Desc::Line(t) => out.cast::<Texture1DDesc>().write(Texture1DDesc {
+                width: t.width,
+                mips: t.mips,
+                slices: t.slices,
+                format: t.format,
+                usage: t.usage,
+                bind: t.bind,
+                cpu: t.cpu,
+                misc: t.misc,
+            }),
             Desc::Texture(t) => out.cast::<TextureDesc>().write(t),
+            Desc::Volume(t) => out.cast::<VolumeDesc>().write(t),
         }
     }
 }
@@ -618,12 +863,15 @@ pub(super) unsafe extern "system" fn map(
             return ARG;
         };
         resolve_draws(ctx);
+        if reason(d) != 0 {
+            return reason(d);
+        }
         (*r).mapped_level = index;
         (*r).mapped = true;
         out.write(Data {
             bytes: (*r).bytes.add(base),
             pitch: sub.pitch(),
-            slice: sub.pitch() * sub.rows(sub.shape().1),
+            slice: sub.slice_pitch(),
         });
         0
     }
@@ -640,14 +888,25 @@ pub(super) unsafe extern "system" fn unmap(ctx: *mut Immediate, r: *mut Resource
 }
 
 impl Region {
+    fn valid_pitches(self, desc: Desc, pitch: u32, slice: u32) -> bool {
+        let rows = desc.rows(self.bottom - self.top);
+        let bytes = desc.row_bytes(self.right - self.left);
+        // Only the bytes through the last texel must fit in a plane.
+        let plane = u64::from(rows - 1) * u64::from(pitch) + u64::from(bytes);
+        let planes = self.back - self.front;
+        (rows == 1 || pitch >= bytes)
+            && (planes == 1 || u64::from(slice) >= plane)
+            && u64::from(planes - 1) * u64::from(slice) + plane <= isize::MAX as u64
+    }
+
     fn within(self, desc: Desc) -> bool {
         let (w, h, _) = desc.shape();
         self.left < self.right
             && self.top < self.bottom
             && self.right <= w
             && self.bottom <= h
-            && self.front == 0
-            && self.back == 1
+            && self.front < self.back
+            && self.back <= desc.depth()
             && (desc.block_side() == 1
                 || subresource::block_bounds(
                     [self.left, self.top, self.right, self.bottom],
@@ -663,7 +922,7 @@ pub(super) unsafe extern "system" fn update(
     area: *const Region,
     src: *const u8,
     pitch: u32,
-    _: u32,
+    slice: u32,
 ) {
     unsafe {
         if (*ctx).state.skip_command() {
@@ -687,17 +946,15 @@ pub(super) unsafe extern "system" fn update(
         {
             return fault(ctx);
         }
-        let w = a.right - a.left;
-        let h = a.bottom - a.top;
-        if desc.rows(h) > 1 && pitch < desc.row_bytes(w) {
+        if !a.valid_pitches(desc, pitch, slice) {
             return fault(ctx);
         }
         // Vertex and index data are already captured. Texture writes
         // and changes to pixel constants can affect pending results.
-        if matches!((*r).desc, Desc::Texture(_)) || (*r).has_bind(4) {
+        if !matches!((*r).desc, Desc::Buffer(_)) || (*r).has_bind(4) {
             resolve_draws(ctx);
         }
-        (*r).write_rows(index, a.left, a.top, w, h, src, pitch);
+        (*r).write_rows(index, a, src, pitch, slice);
     }
 }
 
@@ -717,8 +974,7 @@ pub(super) unsafe extern "system" fn copy_region(
             return;
         }
         let d = (*ctx).device;
-        if z != 0
-            || !owned(d, dst)
+        if !owned(d, dst)
             || !owned(d, src)
             || dst == src && di == si
             || (*dst).mapped
@@ -733,8 +989,18 @@ pub(super) unsafe extern "system" fn copy_region(
         let Some((to, _)) = (*dst).desc.level(di) else {
             return fault(ctx);
         };
+        // The SDK defines an empty box as a no-op on any of the three axes.
+        // Leave even unsubmitted draws alone in this case.
+        if area
+            .as_ref()
+            .is_some_and(|b| b.left >= b.right || b.top >= b.bottom || b.front >= b.back)
+        {
+            return;
+        }
         let (width, height, format) = to.shape();
-        if from.sampling() != to.sampling() {
+        if from.sampling() != to.sampling()
+            || core::mem::discriminant(&from) != core::mem::discriminant(&to)
+        {
             return fault(ctx);
         }
         // R16 and R32 share layout keys with depth. Only a depth
@@ -750,16 +1016,46 @@ pub(super) unsafe extern "system" fn copy_region(
         }
         let w = a.right - a.left;
         let h = a.bottom - a.top;
-        if w > width || h > height || x > width - w || y > height - h {
+        let depth = a.back - a.front;
+        if w > width
+            || h > height
+            || x > width - w
+            || y > height - h
+            || depth > to.depth()
+            || z > to.depth() - depth
+        {
             return fault(ctx);
         }
         if to.block_side() == 4 && !subresource::block_bounds([x, y, x + w, y + h], [width, height])
         {
             return fault(ctx);
         }
+        if let Some(ok) =
+            (*ctx)
+                .batch
+                .copy_color(&(*ctx).state, src, dst, [a.left, a.top, w, h], [x, y])
+        {
+            if !ok {
+                fault(ctx);
+            }
+            return;
+        }
         resolve_draws(ctx);
-        let start = (*src).bytes.add(base + from.byte_offset(a.left, a.top));
-        (*dst).write_rows(di, x, y, w, h, start, from.pitch());
+        if reason(d) != 0 {
+            return;
+        }
+        let start = (*src).bytes.add(
+            base + a.front as usize * from.slice_pitch() as usize + from.byte_offset(a.left, a.top),
+        );
+        let dest = Region {
+            left: x,
+            top: y,
+            front: z,
+            right: x + w,
+            bottom: y + h,
+            back: z + depth,
+        };
+        (*dst).write_rows(di, dest, start, from.pitch(), from.slice_pitch());
     }
 }
 
@@ -779,7 +1075,20 @@ pub(super) unsafe extern "system" fn copy(
         if dst == src || (*dst).mapped || (*src).mapped || (*dst).desc.access().0 == IMMUTABLE {
             return fault(ctx);
         }
+        let (w, h, _) = (*src).desc.shape();
+        if let Some(ok) = (*ctx)
+            .batch
+            .copy_color(&(*ctx).state, src, dst, [0, 0, w, h], [0, 0])
+        {
+            if !ok {
+                fault(ctx);
+            }
+            return;
+        }
         resolve_draws(ctx);
+        if reason(d) != 0 {
+            return;
+        }
         // The raw layouts match even if only one allocation has a decoded chain.
         ptr::copy_nonoverlapping((*src).bytes, (*dst).bytes, (*src).desc.raw_bytes());
         if let Desc::Texture(t) = (*dst).desc

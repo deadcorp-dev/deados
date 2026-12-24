@@ -13,6 +13,11 @@ fn next<'a>(s: &mut &'a str) -> Option<&'a str> {
         while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
             i += 1
         }
+    } else if first == b'0' && matches!(b.get(1), Some(b'x' | b'X')) {
+        i = 2;
+        while i < b.len() && b[i].is_ascii_hexdigit() {
+            i += 1;
+        }
     } else if first.is_ascii_digit() || first == b'.' && b.get(1).is_some_and(u8::is_ascii_digit) {
         while i < b.len() && (b[i].is_ascii_digit() || b[i] == b'.') {
             i += 1
@@ -48,6 +53,9 @@ fn next<'a>(s: &mut &'a str) -> Option<&'a str> {
     {
         i = 2
     }
+    if first.is_ascii_digit() && matches!(b.get(i), Some(b'u' | b'U')) {
+        i += 1;
+    }
     let (a, t) = s.split_at(i);
     *s = t;
     Some(a)
@@ -55,6 +63,18 @@ fn next<'a>(s: &mut &'a str) -> Option<&'a str> {
 fn lookup<'a>(defs: &[Def<'a>], key: &str) -> Option<&'a str> {
     defs.iter().rev().find(|def| def.0 == key).map(|d| d.1)
 }
+// Layout qualifiers and preprocessor conditions both accept integer
+// constants in decimal, octal and hexadecimal notation.
+pub(super) fn integer(word: &str) -> Result<u32> {
+    let (digits, radix) = match word.as_bytes() {
+        [b'0', b'x' | b'X', ..] => (&word[2..], 16),
+        [b'0', ..] => (word, 8),
+        [b'1'..=b'9', ..] => (word, 10),
+        _ => return Err("invalid integer"),
+    };
+    u32::from_str_radix(digits, radix).map_err(|_| "invalid integer")
+}
+
 // GLSL preprocessor conditions are C integer constant expressions. An
 // undefined name is zero; a defined one is replaced by its value.
 fn condition(mut text: &str, defs: &[Def<'_>]) -> Result<bool> {
@@ -81,18 +101,7 @@ fn condition(mut text: &str, defs: &[Def<'_>]) -> Result<bool> {
                 }
                 i32::from(lookup(defs, key).is_some())
             }
-            "0" if s.starts_with(['x', 'X']) => {
-                let digits = next(s).ok_or("missing digits")?;
-                u32::from_str_radix(&digits[1..], 16).map_err(|_| "invalid integer")? as i32
-            }
-            word if word.as_bytes()[0].is_ascii_digit() => {
-                let radix = if word.len() > 1 && word.starts_with('0') {
-                    8
-                } else {
-                    10
-                };
-                u32::from_str_radix(word, radix).map_err(|_| "invalid integer")? as i32
-            }
+            word if word.as_bytes()[0].is_ascii_digit() => integer(word)? as i32,
             name => match lookup(defs, name) {
                 Some(mut value) => {
                     if depth > 40 {
@@ -267,6 +276,11 @@ pub(super) struct Source<'a> {
     pub words: Vec<&'a str>,
     pub version: u16,
     pub draw_instanced: bool,
+    pub draw_parameters: bool,
+    pub texture_multisample: bool,
+    pub explicit_locations: bool,
+    pub uniform_locations: bool,
+    pub binding_layout: bool,
 }
 
 pub(super) fn tokens(src: &str) -> Result<Source<'_>> {
@@ -276,7 +290,16 @@ pub(super) fn tokens(src: &str) -> Result<Source<'_>> {
     let mut tokens = Vec::new();
     let mut defs = Vec::new();
     let mut version = None;
+    defs.push(("GL_ARB_shader_draw_parameters", "1"));
+    defs.push(("GL_ARB_explicit_attrib_location", "1"));
+    defs.push(("GL_ARB_explicit_uniform_location", "1"));
+    defs.push(("GL_ARB_shading_language_420pack", "1"));
+    let mut binding_layout = false;
+    let mut explicit_locations = false;
+    let mut uniform_locations = false;
+    let mut draw_parameters = false;
     let mut draw_instanced = false;
+    let mut texture_multisample = false;
     let mut macros: Vec<Macro> = Vec::new();
     let mut stack = Vec::new();
     let mut active = true;
@@ -328,26 +351,67 @@ pub(super) fn tokens(src: &str) -> Result<Source<'_>> {
                     macros.retain(|m| m.name != text)
                 }
                 "version" => {
-                    if version.is_some()
-                        || !tokens.is_empty()
-                        || !matches!(text, "110" | "120" | "130" | "140")
-                    {
-                        return Err("unsupported GLSL version");
+                    let mut fields = text.split_ascii_whitespace();
+                    let number = fields.next().ok_or("missing GLSL version")?;
+                    let profile = fields.next();
+                    if version.is_some() || !tokens.is_empty() || fields.next().is_some() {
+                        return Err("invalid GLSL version directive");
                     }
-                    version = text.parse().ok();
-                    defs.push(("__VERSION__", text));
+                    match (number, profile) {
+                        ("110" | "120" | "130" | "140", None) => {}
+                        (
+                            "150" | "330" | "400" | "410" | "420" | "430",
+                            None | Some("core" | "compatibility"),
+                        ) => {
+                            // These describe the supported shader profiles,
+                            // independent of the context creation flags.
+                            defs.push(("GL_core_profile", "1"));
+                            defs.push(("GL_compatibility_profile", "1"));
+                        }
+                        _ => return Err("unsupported GLSL version"),
+                    }
+                    version = number.parse().ok();
+                    defs.push(("__VERSION__", number));
                 }
                 "extension"
-                    if text
-                        .split_once(':')
-                        .is_some_and(|(key, _)| key.trim() == "GL_ARB_draw_instanced") =>
+                    if text.split_once(':').is_some_and(|(key, _)| {
+                        matches!(
+                            key.trim(),
+                            "GL_ARB_draw_instanced"
+                                | "GL_ARB_texture_multisample"
+                                | "GL_ARB_shader_draw_parameters"
+                                | "GL_ARB_explicit_attrib_location"
+                                | "GL_ARB_explicit_uniform_location"
+                                | "GL_ARB_shading_language_420pack"
+                                | "all"
+                        )
+                    }) =>
                 {
-                    let (_, mode) = text.split_once(':').ok_or("missing extension mode")?;
-                    draw_instanced = match mode.trim() {
+                    let (key, mode) = text.split_once(':').ok_or("missing extension mode")?;
+                    let enabled = match mode.trim() {
                         "enable" | "require" | "warn" => true,
                         "disable" => false,
                         _ => return Err("invalid extension mode"),
                     };
+                    match key.trim() {
+                        "all" => {
+                            if !matches!(mode.trim(), "disable" | "warn") {
+                                return Err("invalid extension mode for all");
+                            }
+                            explicit_locations = enabled;
+                            uniform_locations = enabled;
+                            binding_layout = enabled;
+                            draw_instanced = enabled;
+                            draw_parameters = enabled;
+                            texture_multisample = enabled;
+                        }
+                        "GL_ARB_explicit_attrib_location" => explicit_locations = enabled,
+                        "GL_ARB_explicit_uniform_location" => uniform_locations = enabled,
+                        "GL_ARB_shading_language_420pack" => binding_layout = enabled,
+                        "GL_ARB_draw_instanced" => draw_instanced = enabled,
+                        "GL_ARB_shader_draw_parameters" => draw_parameters = enabled,
+                        _ => texture_multisample = enabled,
+                    }
                 }
                 "line" | "pragma" | "" => {}
                 "extension" if !text.ends_with("require") => {}
@@ -394,5 +458,10 @@ pub(super) fn tokens(src: &str) -> Result<Source<'_>> {
         words: tokens,
         version: version.unwrap_or(110),
         draw_instanced,
+        draw_parameters,
+        texture_multisample,
+        explicit_locations,
+        uniform_locations,
+        binding_layout,
     })
 }

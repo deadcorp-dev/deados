@@ -34,7 +34,9 @@ static int pair_checks(IDirect3DDevice9 *d, IDirect3DSurface9 *source, IDirect3D
     struct Vertex { float x,y,z,u,v; };
     const Vertex clip[]={{-65.f/64,65.f/64,.5f,0,0},{63.f/64,65.f/64,.5f,1,0},
                          {-65.f/64,-63.f/64,.5f,0,1},{63.f/64,-63.f/64,.5f,1,1}};
-    auto draw = [&](bool programmable, bool shared, bool test, bool reorder=false, bool weighted=false) {
+    enum class Mode { Scaled, Reorder, Weighted, Add, Multiply };
+    auto draw = [&](bool programmable, bool shared, bool test, Mode mode=Mode::Scaled) {
+        bool reorder=mode==Mode::Reorder, weighted=mode==Mode::Weighted;
         const float k[]={programmable ? .25f : .5f,.25f,.125f,.5f};
         const float unit[]={1,1,1,1};
         const float second[]={2,2,3,1};
@@ -59,7 +61,11 @@ static int pair_checks(IDirect3DDevice9 *d, IDirect3DSurface9 *source, IDirect3D
                 int shift=i*8;
                 DWORD component=(((a>>shift)&255) >> (i==2 && programmable ? 2 : 3-i)) +
                                 ((b>>shift)&255)*(weighted ? (i==0 ? 3 : 2) : 1);
-                if (reorder) {
+                if (mode==Mode::Add || mode==Mode::Multiply) {
+                    DWORD x=(a>>shift)&255, y=(b>>shift)&255;
+                    component=mode==Mode::Add ? x+y : (x*y+127)/255;
+                    if (component>255) component=255;
+                } else if (reorder) {
                     // In BGR storage order the subtrahend is G,R,A.
                     const DWORD left=(a>>(16-shift))&255;
                     const DWORD right=(b>>(shift+8))&255;
@@ -83,12 +89,25 @@ static int pair_checks(IDirect3DDevice9 *d, IDirect3DSurface9 *source, IDirect3D
     HRESULT created=d->CreatePixelShader(reorder_code,&reordered);
     bool changed=created==D3D_OK && reordered && d->SetPixelShader(reordered)==D3D_OK;
     if (reordered) reordered->Release();
-    bool matched=changed && draw(true,false,false,true);
+    bool matched=changed && draw(true,false,false,Mode::Reorder);
     IDirect3DPixelShader9 *weights=nullptr;
     bool bound=d->CreatePixelShader(weighted_code,&weights)==D3D_OK &&
                weights && d->SetPixelShader(weights)==D3D_OK;
     if (weights) weights->Release();
-    bool blended=bound && draw(true,false,false,false,true);
+    bool blended=bound && draw(true,false,false,Mode::Weighted);
+    auto pair = [&](const DWORD *code, Mode mode) {
+        IDirect3DPixelShader9 *shader=nullptr;
+        if (d->CreatePixelShader(code,&shader)!=D3D_OK) return false;
+        HRESULT hr=d->SetPixelShader(shader);
+        shader->Release();
+        return hr==D3D_OK && draw(true,false,false,mode);
+    };
+    // Match both effective sampler states while keeping s0 and s15 distinct.
+    TEST(474,d->SetSamplerState(0,D3DSAMP_ADDRESSU,D3DTADDRESS_CLAMP)==D3D_OK &&
+             d->SetSamplerState(0,D3DSAMP_ADDRESSV,D3DTADDRESS_CLAMP)==D3D_OK &&
+             d->SetSamplerState(15,D3DSAMP_ADDRESSV,D3DTADDRESS_CLAMP)==D3D_OK);
+    TEST(475,pair(lightmap_code,Mode::Multiply));
+    TEST(476,pair(addmap_code,Mode::Add));
     HRESULT restored=d->SetPixelShader(ps);
     ps->Release();
     TEST(470,changed && restored==D3D_OK);

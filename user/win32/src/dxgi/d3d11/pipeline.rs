@@ -13,6 +13,7 @@ use super::program::vertex;
 mod queries;
 pub(super) use queries::*;
 mod raster;
+pub(in crate::dxgi) use raster::draw12;
 mod raster_state;
 pub(super) use raster::Batch;
 pub(super) use raster_state::*;
@@ -74,16 +75,8 @@ impl<T: Interface> Slot<T> {
     }
 }
 
-#[repr(C)]
-pub(super) struct Element {
-    name: *const u8,
-    index: u32,
-    format: u32,
-    slot: u32,
-    offset: u32,
-    class: u32,
-    step: u32,
-}
+// D3D11_INPUT_ELEMENT_DESC and D3D12_INPUT_ELEMENT_DESC have identical ABIs.
+pub(super) use deados_bindings::d3d12::InputElement as Element;
 #[repr(C)]
 #[derive(Default, Copy, Clone)]
 pub(super) struct Viewport {
@@ -95,9 +88,11 @@ pub(super) struct Viewport {
     max: f32,
 }
 const _: () = {
-    assert!(size_of::<Element>() == 32 && core::mem::offset_of!(Element, offset) == 20);
+    let p = size_of::<usize>();
+    assert!(size_of::<Element>() == p + 24 && core::mem::offset_of!(Element, offset) == p + 12);
     assert!(
-        core::mem::offset_of!(Element, class) == 24 && core::mem::offset_of!(Element, step) == 28
+        core::mem::offset_of!(Element, class) == p + 16
+            && core::mem::offset_of!(Element, step) == p + 20
     );
     assert!(size_of::<Viewport>() == 24 && core::mem::offset_of!(Viewport, min) == 16);
 };
@@ -283,6 +278,59 @@ pub(super) fn legacy_bgr(api: Api, format: u32) -> bool {
     api == Api::Ten && matches!(format, BGRA | 88)
 }
 
+unsafe fn attributes(
+    inputs: &Signature,
+    elems: *const Element,
+    count: u32,
+    api: Api,
+) -> Result<input::Attributes, i32> {
+    unsafe {
+        if (elems.is_null() && count != 0)
+            || count as usize
+                != inputs
+                    .values
+                    .iter()
+                    .flatten()
+                    .filter(|s| s.system == 0)
+                    .count()
+        {
+            return Err(ARG);
+        }
+        let mut attributes = input::Attributes::default();
+        for i in 0..count as usize {
+            let e = elems.add(i).read_unaligned();
+            if e.name.is_null() {
+                return Err(ARG);
+            }
+            if legacy_bgr(api, e.format) {
+                return Err(ARG);
+            }
+            let Some(format) = vertex::Format::from_dxgi(e.format) else {
+                return Err(UNSUPPORTED);
+            };
+            let mut name = [0u8; 32];
+            for (j, b) in name.iter_mut().enumerate() {
+                *b = e.name.add(j).read().to_ascii_uppercase();
+                if *b == 0 {
+                    break;
+                }
+            }
+            let Some(reg) = inputs.values.iter().position(|v| {
+                v.is_some_and(|s| s.system == 0 && s.name == name && s.index == e.index)
+            }) else {
+                return Err(ARG);
+            };
+            if attributes
+                .insert(reg, format, e.slot, e.offset, e.class, e.step)
+                .is_none()
+            {
+                return Err(ARG);
+            }
+        }
+        Ok(attributes)
+    }
+}
+
 pub(super) unsafe extern "system" fn layout(
     d: *mut Device,
     elems: *const Element,
@@ -297,49 +345,13 @@ pub(super) unsafe extern "system" fn layout(
             Err(error) => return error,
             _ => return ARG,
         };
-        if elems.is_null()
-            || count as usize
-                != program
-                    .inputs
-                    .values
-                    .iter()
-                    .flatten()
-                    .filter(|s| s.system == 0)
-                    .count()
-        {
+        if elems.is_null() {
             return ARG;
         }
-        let mut attributes = input::Attributes::default();
-        for i in 0..count as usize {
-            let e = &*elems.add(i);
-            if e.name.is_null() {
-                return ARG;
-            }
-            if legacy_bgr((*d).api, e.format) {
-                return ARG;
-            }
-            let Some(format) = vertex::Format::from_dxgi(e.format) else {
-                return UNSUPPORTED;
-            };
-            let mut name = [0u8; 32];
-            for (j, b) in name.iter_mut().enumerate() {
-                *b = e.name.add(j).read().to_ascii_uppercase();
-                if *b == 0 {
-                    break;
-                }
-            }
-            let Some(reg) = program.inputs.values.iter().position(|v| {
-                v.is_some_and(|s| s.system == 0 && s.name == name && s.index == e.index)
-            }) else {
-                return ARG;
-            };
-            if attributes
-                .insert(reg, format, e.slot, e.offset, e.class, e.step)
-                .is_none()
-            {
-                return ARG;
-            }
-        }
+        let attributes = match attributes(&program.inputs, elems, count, (*d).api) {
+            Ok(attributes) => attributes,
+            Err(hr) => return hr,
+        };
         create(
             d,
             INPUT,
@@ -698,6 +710,7 @@ pub(super) unsafe extern "system" fn get_targets(
 pub(super) unsafe extern "system" fn clear_state(ctx: *mut Immediate) {
     unsafe {
         resolve_draws(ctx);
+        (*ctx).batch.clear_image();
         let s = &mut (*ctx).state;
         let mut next = Pipeline::default();
         // Windows 10.0.26100 WARP preserves the stride and offset of a

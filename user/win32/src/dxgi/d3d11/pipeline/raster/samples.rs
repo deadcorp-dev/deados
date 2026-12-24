@@ -138,7 +138,7 @@ impl Raster<'_> {
         if let Some(mask) = shader_mask {
             hit.mask &= mask;
         } else if let Some(alpha) = alpha
-            && self.output.blend.alpha_to_coverage()
+            && self.output.coverage
         {
             // max(0) also maps NaN to zero. Preserve alpha for blending.
             let scaled = (alpha * hit.alpha).max(0.).min(1.) * self.desc.samples as f32;
@@ -156,7 +156,7 @@ impl Raster<'_> {
                 let i = mask.trailing_zeros() as usize;
                 mask &= mask - 1;
                 if !fragment::depth_test(
-                    self.output,
+                    &self.output,
                     *format,
                     depth,
                     hit.base + i,
@@ -204,7 +204,7 @@ impl Raster<'_> {
                 pixel.z[i] = z.clamp(0., 1.);
             } else if let Some((format, depth)) = &mut self.depth
                 && !fragment::depth_test(
-                    self.output,
+                    &self.output,
                     *format,
                     depth,
                     base + i,

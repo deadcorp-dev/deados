@@ -12,7 +12,10 @@ pub mod cfgmgr32;
 pub mod comctl32;
 pub mod comdlg32;
 pub mod display;
+#[cfg(target_arch = "x86")]
+pub mod d3d8;
 pub mod d3d9;
+pub mod d3d12;
 pub mod ddraw;
 pub mod d3dkmt;
 pub mod exception;

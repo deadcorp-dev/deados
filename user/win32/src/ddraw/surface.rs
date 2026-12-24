@@ -154,6 +154,14 @@ pub(super) unsafe extern "system" fn create(
         return INVALID;
     }
     let device = unsafe { &*p };
+    // Normal mode can create 32-bit pages in the shared DirectDraw HAL
+    // store. Preserve the original indexed and RGB565 software paths.
+    if device.cooperative.load(Ordering::Acquire)
+        && !device.exclusive.load(Ordering::Acquire)
+        && (input.flags & 0x1000 == 0 || input.format.bits == 32)
+    {
+        return unsafe { seven::create_original(p, input, out.cast(), outer) };
+    }
     let caps = input.caps;
     let primary = caps & PRIMARY != 0;
     let chain = caps & FLIP != 0;
@@ -525,7 +533,7 @@ unsafe extern "system" fn blt(
     if flags & !0x09008000 != 0 {
         return UNSUPPORTED;
     }
-    if from.is_null() {
+    if from.is_null() || unsafe { (*from).table != TABLE.as_ptr() } {
         return INVALID;
     }
     let dst = unsafe { &*p };
@@ -551,7 +559,7 @@ unsafe extern "system" fn fast(
     if flags & !0x31 != 0 {
         return UNSUPPORTED;
     }
-    if from.is_null() {
+    if from.is_null() || unsafe { (*from).table != TABLE.as_ptr() } {
         return INVALID;
     }
     let dst = unsafe { &*p };

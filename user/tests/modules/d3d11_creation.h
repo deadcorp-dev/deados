@@ -214,6 +214,7 @@ static void run(DXGI_SWAP_CHAIN_DESC sd, UINT flags) {
                                        &sd,&chain,&d,&got,&c);
     if (check("create_combined", hr == S_OK && d && chain && c)) {
         check("create_order", got == levels[0] && d->GetFeatureLevel() == levels[0]);
+        indirect_buffers(d);
         check("create_flags", d->GetCreationFlags() == flags);
         ID3D11Device *other = nullptr;
         check("create_owner", chain->GetDevice(IID_PPV_ARGS(&other)) == S_OK && other == d);

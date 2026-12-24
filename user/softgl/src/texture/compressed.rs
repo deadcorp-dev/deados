@@ -1,21 +1,75 @@
-//! Precompressed S3TC levels retain the exact client bytes for readback.
+//! Precompressed S3TC and RGTC levels retain the exact client bytes for readback.
 //! Decode only affected blocks and clip the last row/column to the mip.
 use super::*;
-use crate::BlockFormat;
+use crate::{BlockFormat, rgtc};
 
-fn block_format(format: u32) -> Option<BlockFormat> {
+#[derive(Clone, Copy)]
+pub(super) enum Compression {
+    S3tc(BlockFormat),
+    Rgtc { signed: bool, rg: bool },
+}
+
+impl Compression {
+    pub(super) fn bytes(self) -> usize {
+        match self {
+            Self::S3tc(f) => f.bytes(),
+            Self::Rgtc { rg: false, .. } => 8,
+            Self::Rgtc { rg: true, .. } => 16,
+        }
+    }
+
+    // One whole physical block, even at a partial edge. RGTC stores
+    // both decoded halfwords in the same four bytes as an RGBA8 texel.
+    fn decode(self, bytes: &[u8], format: Format) -> [[u8; 4]; 16] {
+        match self {
+            Self::S3tc(f) => f.decode(bytes).unwrap().map(|p| format.convert(p)),
+            Self::Rgtc { signed, rg } => {
+                let red = if signed { rgtc::bc4_snorm } else { rgtc::bc4 };
+                let block = if rg {
+                    rgtc::bc5(bytes.try_into().unwrap(), red)
+                } else {
+                    red(bytes.try_into().unwrap())
+                };
+                block.map(u32::to_le_bytes)
+            }
+        }
+    }
+}
+
+pub(super) fn block_format(format: u32) -> Option<Compression> {
+    Some(match format {
+        0x83f0 | 0x83f1 | 0x8c4c | 0x8c4d => Compression::S3tc(BlockFormat::Bc1),
+        0x83f2 | 0x8c4e => Compression::S3tc(BlockFormat::Bc2),
+        0x83f3 | 0x8c4f => Compression::S3tc(BlockFormat::Bc3),
+        0x8dbb..=0x8dbe => Compression::Rgtc {
+            signed: matches!(format, 0x8dbc | 0x8dbe),
+            rg: format >= 0x8dbd,
+        },
+        _ => return None,
+    })
+}
+
+pub(super) fn channels(format: u32) -> Format {
     match format {
-        0x83f0 | 0x83f1 | 0x8c4c | 0x8c4d => Some(BlockFormat::Bc1),
-        0x83f2 | 0x8c4e => Some(BlockFormat::Bc2),
-        0x83f3 | 0x8c4f => Some(BlockFormat::Bc3),
-        _ => None,
+        0x83f0 | 0x8c4c => Format::Rgb,
+        0x8dbb | 0x8dbc => Format::Red,
+        0x8dbd | 0x8dbe => Format::Rg,
+        _ => Format::Rgba,
     }
 }
 
 impl Image {
-    fn upload(
+    pub(super) fn rgtc(&self) -> bool {
+        matches!(self.internal, 0x8dbb..=0x8dbe)
+    }
+
+    pub(super) fn signed_rgtc(&self) -> bool {
+        matches!(self.internal, 0x8dbc | 0x8dbe)
+    }
+
+    pub(super) fn upload(
         &mut self,
-        fmt: BlockFormat,
+        fmt: Compression,
         [x, y]: [usize; 2],
         [w, h]: [usize; 2],
         mut read: impl FnMut(usize, &mut [u8]),
@@ -27,11 +81,11 @@ impl Image {
             let line = &mut self.blocks[begin..begin + stride];
             read(row * stride, line);
             for (col, bytes) in line.chunks_exact(fmt.bytes()).enumerate() {
-                let pixels = fmt.decode(bytes).unwrap();
+                let pixels = fmt.decode(bytes, self.format);
                 for j in 0..4.min(h - row * 4) {
                     let start = (y + row * 4 + j) * self.size[0] + x + col * 4;
                     for i in 0..4.min(w - col * 4) {
-                        self.pixels[start + i] = self.format.convert(pixels[j * 4 + i]);
+                        self.pixels[start + i] = pixels[j * 4 + i];
                     }
                 }
             }
@@ -39,12 +93,62 @@ impl Image {
     }
 }
 
+/// Byte layout of a rectangular selection from fixed-size compressed blocks.
+/// The packed output omits all source blocks outside the selection.
+pub struct BlockRows {
+    pub start: usize,
+    pub stride: usize,
+    pub row_bytes: usize,
+    pub rows: usize,
+}
+
 impl Context {
+    pub fn compressed_rows(
+        &mut self,
+        target: impl Into<Texture>,
+        level: i32,
+        region: Option<([i32; 3], [i32; 3])>,
+    ) -> Option<BlockRows> {
+        let Some(im) = self.queried_level(target.into(), level)? else {
+            self.error(INVALID_OPERATION);
+            return None;
+        };
+        let Some(fmt) = block_format(im.internal as u32) else {
+            self.error(INVALID_OPERATION);
+            return None;
+        };
+        let [width, height] = im.size;
+        let ([x, y, z], [w, h, d]) = region.unwrap_or(([0; 3], [width as i32, height as i32, 1]));
+        let [x, y, w, h] = [x, y, w, h].map(|n| n as usize);
+        // GL 4.6 section 8.11 permits a partial last block only when
+        // that axis spans the entire level, including the mip tail.
+        if z != 0
+            || d != 1
+            || x > width
+            || y > height
+            || w > width - x
+            || h > height - y
+            || (x | y) & 3 != 0
+            || (w & 3 != 0 && w != width)
+            || (h & 3 != 0 && h != height)
+        {
+            self.error(INVALID_VALUE);
+            return None;
+        }
+        let stride = width.div_ceil(4) * fmt.bytes();
+        Some(BlockRows {
+            start: y / 4 * stride + x / 4 * fmt.bytes(),
+            stride,
+            row_bytes: w.div_ceil(4) * fmt.bytes(),
+            rows: h.div_ceil(4),
+        })
+    }
+
     /// An offset selects subimage replacement. Do not touch client data
     /// until all bounds, byte counts and the destination format are valid.
     pub fn compressed_image(
         &mut self,
-        target: u32,
+        target: impl Into<Texture>,
         level: i32,
         format: u32,
         size: [i32; 2],
@@ -56,11 +160,11 @@ impl Context {
         if self.recording.is_some() {
             return self.error(INVALID_OPERATION);
         }
-        if !self.outside() {
+        let Some(slot) = self.texture_slot(target.into(), Some(TEXTURE_2D)) else {
             return;
-        }
-        if target != TEXTURE_2D {
-            return self.error(INVALID_ENUM);
+        };
+        if offset.is_none() && self.textures.object(slot).immutable {
+            return self.error(INVALID_OPERATION);
         }
         let Some(fmt) = block_format(format) else {
             return self.error(if offset.is_some() {
@@ -81,7 +185,7 @@ impl Context {
         if bytes as usize != len {
             return self.error(INVALID_VALUE);
         }
-        let levels = &mut self.textures.edit().levels;
+        let levels = &mut self.textures.edit(slot).levels;
         if let Some(at) = offset {
             let Some(Some(im)) = levels.get_mut(n) else {
                 return self.error(INVALID_OPERATION);
@@ -104,18 +208,7 @@ impl Context {
             }
             return;
         }
-        let mut im = Image {
-            size: [w, h],
-            internal: format as i32,
-            format: if matches!(format, 0x83f0 | 0x8c4c) {
-                Format::Rgb
-            } else {
-                Format::Rgba
-            },
-            pixels: Vec::new(),
-            depth: Vec::new(),
-            blocks: Vec::new(),
-        };
+        let mut im = Image::empty([w, h], channels(format), format as i32);
         if im.pixels.try_reserve_exact(w * h).is_err()
             || im.blocks.try_reserve_exact(len).is_err()
             || levels
@@ -135,23 +228,13 @@ impl Context {
         levels[n] = (len != 0).then_some(im);
     }
 
-    fn queried_level(&mut self, target: u32, level: i32) -> Option<Option<&Image>> {
-        if !self.outside() {
-            return None;
-        }
-        if target != TEXTURE_2D {
-            self.error(INVALID_ENUM);
-            return None;
-        }
-        if level as usize >= LEVELS {
-            self.error(INVALID_VALUE);
-            return None;
-        }
-        Some(self.textures.active().level(level as usize))
-    }
-
-    pub fn read_compressed(&mut self, target: u32, level: i32, write: impl FnOnce(&[u8])) {
-        let Some(im) = self.queried_level(target, level) else {
+    pub fn read_compressed(
+        &mut self,
+        target: impl Into<Texture>,
+        level: i32,
+        write: impl FnOnce(&[u8]),
+    ) {
+        let Some(im) = self.queried_level(target.into(), level) else {
             return;
         };
         if let Some(im) = im
@@ -163,17 +246,50 @@ impl Context {
         }
     }
 
-    pub fn texture_level(&mut self, target: u32, level: i32, key: u32) -> Option<i32> {
-        let im = self.queried_level(target, level)?;
+    pub fn texture_level(
+        &mut self,
+        target: impl Into<Texture>,
+        level: i32,
+        key: u32,
+    ) -> Option<i32> {
+        let slot = self.texture_slot(target.into(), None)?;
+        if level as usize >= LEVELS || (slot.target == TEXTURE_2D_MULTISAMPLE && level != 0) {
+            self.error(INVALID_VALUE);
+            return None;
+        }
+        if slot.target == TEXTURE_BUFFER {
+            return self.buffer_texture_level(slot.index, level, key);
+        }
+        let im = self.textures.object(slot).level(level as usize);
         let bytes = im.map_or(0, |v| v.blocks.len());
         Some(match key {
             0x1000 | 0x1001 => im.map_or(0, |v| v.size[(key - 0x1000) as usize] as i32),
             0x1003 => im.map_or(4, |v| v.internal),
             0x1005 => 0,
+            0x9106 => im.map_or(0, |v| v.samples as i32),
+            0x9107 => i32::from(im.is_none_or(|v| v.fixed_locations)),
+            0x805c..=0x805f | 0x8c10..=0x8c13
+                if im
+                    .is_none_or(|v| v.color_channels() != 0 || v.depth_bits() != 0 || v.rgtc()) =>
+            {
+                // Compressed channels are queryable without making
+                // the texture a renderable color attachment.
+                let channels = im.map_or(0, |v| v.stored_channels());
+                if key & 3 >= channels {
+                    0
+                } else if key < 0x8c10 {
+                    8
+                } else if im.is_some_and(Image::signed_rgtc) {
+                    0x8f9c // GL_SIGNED_NORMALIZED
+                } else {
+                    0x8c17 // GL_UNSIGNED_NORMALIZED
+                }
+            }
+            0x88f1 => im.map_or(0, |v| v.stencil_bits() as i32),
             0x884a => im.map_or(0, |v| v.depth_bits() as i32),
             0x8c16 => match im.map_or(0, Image::depth_format) {
                 0 => 0,
-                0x8cac => 0x1406,
+                0x8cac | 0x8cad => 0x1406,
                 _ => 0x8c17,
             },
             0x86a1 => i32::from(bytes != 0),

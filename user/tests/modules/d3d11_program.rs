@@ -1,9 +1,10 @@
-//! Host checks on the exact bytecode embedded in the x64 SDK probe.
+//! Host checks on the exact bytecode embedded in the SDK probes.
 extern crate alloc;
+// The standalone harness only needs the shared DXGI color conversion.
 #[path = "../../win32/src/dxgi/d3d11/pipeline/address.rs"]
 mod address;
-#[path = "../../win32/src/dxgi/d3d11/resource/unorm.rs"]
-mod unorm;
+#[path = "../../win32/src/dxgi/color.rs"]
+mod dxgi;
 #[path = "../../win32/src/dxgi/d3d11/pipeline/filter.rs"]
 mod filter;
 #[path = "../../win32/src/dxgi/d3d11/resource/float.rs"]
@@ -14,7 +15,9 @@ mod input;
 mod packed;
 #[path = "../../win32/src/dxgi/d3d11/pipeline/stream/packing.rs"]
 mod packing;
-use program::vertex::{self, BufferKind, TypedBuffer};
+#[path = "../../win32/src/dxgi/d3d11/resource/unorm.rs"]
+mod unorm;
+use program::vertex::{self, BufferKind, ShaderBuffer};
 #[path = "../../win32/src/dxgi/d3d11/program.rs"]
 mod program;
 #[path = "../../win32/src/dxgi/d3d11/resource/subresource.rs"]
@@ -837,6 +840,10 @@ fn eight_color_outputs_keep_separate_lanes() {
     for outputs in quad {
         for i in 0..8 {
             assert!(ps.outputs.values[i].is_some());
+            assert_eq!(
+                ps.output_colors(i, &[ZERO; 3], &ZERO),
+                Some([outputs[i]; 3])
+            );
             let bytes = outputs[i].map(|v| (v * 255.).round() as usize);
             assert_eq!(bytes, [16 + i, 32 + 2 * i, 64 + 3 * i, 128 + i]);
         }
@@ -851,6 +858,8 @@ fn sparse_last_color_output_does_not_alias_target_zero() {
     assert!(ps.pixel_expression(&ZERO).is_none());
     assert!(ps.affine(&[ZERO; 3], &ZERO).is_none());
     let out = ps.run(&ZERO, &ZERO);
+    assert_eq!(ps.output_colors(0, &[ZERO; 3], &ZERO), None);
+    assert_eq!(ps.output_colors(7, &[ZERO; 3], &ZERO), Some([out[7]; 3]));
     assert_eq!(out[7].map(|v| (v * 255.).round() as u8), [1, 2, 3, 4]);
     assert_eq!(out[0], [0.; 4]);
 }
@@ -1261,9 +1270,12 @@ fn graphics_constants_validate_each_declaration_and_read() {
     let decl = [0x04000059, 0x208e46, 13, 4096];
     let last = [0x20801a, 13, 4095];
     let predicate = [0x20802a, 7, 8];
-    assert!(Program::parse(CBG_PIXEL, 0).is_some());
+    let sizes = Program::parse(CBG_PIXEL, 0).unwrap().constant_vectors;
+    assert_eq!(sizes[7], 9);
+    assert_eq!(sizes[11], 0);
+    assert_eq!(sizes[13], 4096);
     let unknown = change_word(CBG_PIXEL, &decl, 3, 0);
-    assert!(Program::parse(&unknown, 0).is_some());
+    assert_eq!(Program::parse(&unknown, 0).unwrap().constant_vectors, sizes);
     for invalid in [
         change_word(&unknown, &last, 2, 4096),
         change_word(&unknown, &[0x04000059, 0x208e46, 7, 9], 2, 13),
@@ -1747,18 +1759,246 @@ fn typed_buffer_declarations_work_across_graphics_stages() {
 }
 
 #[test]
+fn shader_model_5_typed_buffer_extensions() {
+    for (blob, ty) in [(TB_FLOAT, 0x5555), (TB_UINT, 0x4444), (TB_SINT, 0x3333)] {
+        let dim = 0x80000042;
+        let returns = (ty << 6) | 3;
+        let mut sm5 = edit_shader(blob, |code| {
+            code[0] = 0x10050;
+            let mut at = 2;
+            while at < code.len() {
+                let op = code[at];
+                let len = (op >> 24 & 127) as usize;
+                assert_ne!(len, 0);
+                if op & 0x7ff == 45 {
+                    code[at] |= 1 << 31;
+                    code[at] += 2 << 24;
+                    code.splice(at + 1..at + 1, [dim, returns]);
+                    at += 2;
+                }
+                at += len;
+            }
+        });
+        let part = sm5.windows(4).position(|w| w == b"SHDR").unwrap();
+        sm5[part..part + 4].copy_from_slice(b"SHEX");
+        assert!(Program::parse_for_level(&sm5, 1, 0xb000).is_some());
+        assert!(Program::parse_for_level(&sm5, 1, 0xa100).is_none());
+        let ext = [dim, returns];
+        for bad in [
+            change_word(&sm5, &ext, 0, dim | (1 << 11)), // structured stride
+            change_word(&sm5, &ext, 0, 0x800000c2),      // Texture2D
+            change_word(&sm5, &ext, 0, 0x80000001),      // offset instead of dimension
+            change_word(&sm5, &ext, 1, returns ^ 64),    // inconsistent lanes
+            change_word(
+                &sm5,
+                &ext,
+                1,
+                if ty == 0x5555 { 0x111103 } else { 0x155543 },
+            ),
+        ] {
+            assert!(Program::parse_for_level(&bad, 1, 0xb000).is_none());
+        }
+    }
+}
+
+#[test]
+fn word_views_keep_lane_bits_and_bound_each_record() {
+    use vertex::BufferLayout;
+    let bits = [
+        0x7fc01234u32,
+        0x80000000,
+        0xff800000,
+        42,
+        0x12345678,
+        0xffff_ffff,
+    ];
+    let bytes: Vec<_> = bits.into_iter().flat_map(u32::to_le_bytes).collect();
+    for kind in [BufferKind::Float, BufferKind::Uint, BufferKind::Sint] {
+        assert!(BufferLayout::untyped(kind).is_none());
+    }
+    let raw = ShaderBuffer {
+        layout: BufferLayout::untyped(BufferKind::Raw).unwrap(),
+        data: &bytes[..16],
+    };
+    let records = ShaderBuffer {
+        layout: BufferLayout::untyped(BufferKind::Structured(12)).unwrap(),
+        data: &bytes,
+    };
+    assert_eq!(raw.load(8, 0).map(f32::to_bits), [bits[2], 42, 0, 0]);
+    assert_eq!(
+        records.load(0, 4).map(f32::to_bits),
+        [bits[1], bits[2], 0, 0]
+    );
+    assert_eq!(
+        records.load(1, 0).map(f32::to_bits),
+        [42, bits[4], bits[5], 0]
+    );
+    for offset in [1, 16, u32::MAX - 3, u32::MAX] {
+        assert_eq!(raw.load(offset, 0), [0.; 4]);
+        assert_eq!(records.load(0, offset), [0.; 4]);
+    }
+    for i in [2, 0x40000000, u32::MAX] {
+        assert_eq!(records.load(i, 0), [0.; 4]);
+    }
+    assert!(records.layout.range(bytes.len(), 1, 2).is_none());
+    assert!(records.layout.range(usize::MAX, u32::MAX, 2).is_none());
+    assert_eq!(vertex::structure_stride(2048), Some(2048));
+    for n in [0, 3, 5, 2049, 2052, u32::MAX] {
+        assert_eq!(vertex::structure_stride(n), None);
+    }
+}
+
+#[test]
+fn sm5_word_addresses_follow_temporaries_and_validate_declarations() {
+    use vertex::BufferLayout;
+    let mut input = [ZERO; 4];
+    for (i, p) in input.iter_mut().enumerate() {
+        p[0] = [(3 - i) as f32 + 0.5, i as f32 + 0.5, 0., 1.];
+    }
+    let bytes: Vec<_> = (1..=12u32).flat_map(u32::to_le_bytes).collect();
+    let parse = |b: &[u8]| Program::parse_for_level(b, 0, 0xb000);
+    for raw in [true, false] {
+        let mut blob = edit_shader(POSITION_XY, |code| {
+            code.truncate(9);
+            code[0] = 0x50;
+            if raw {
+                code.splice(2..2, [0x030000a1, 0x107000, 127]);
+            } else {
+                code.splice(2..2, [0x040000a2, 0x107000, 127, 24]);
+            }
+            // FTOU r0.z, v0.y. Shift raw byte addresses into r0.w.
+            code.extend([0x02000068, 1, 0x0500001c, 0x100042, 0, 0x10101a, 0]);
+            if raw {
+                code.extend([
+                    0x07000029, 0x100082, 0, 0x10002a, 0, 0x4001, 4, 0x890000a5, 0x800002c2,
+                    0x199983, 0x1020f2, 0, 0x10003a, 0,
+                ]);
+            } else {
+                code.extend([
+                    0x8b0000a7, 0x8000c302, 0x199983, 0x1020f2, 0, 0x10002a, 0, 0x4001, 8,
+                ]);
+            }
+            code.extend([0x107c66, 127, 0x0100003e]);
+        });
+        let part = blob.windows(4).position(|w| w == b"SHDR").unwrap();
+        blob[part..part + 4].copy_from_slice(b"SHEX");
+        let p = parse(&blob).unwrap();
+        assert!(Program::parse_for_level(&blob, 0, 0xa100).is_none());
+        let layout = if raw {
+            BufferLayout::Raw
+        } else {
+            BufferLayout::Structured(24)
+        };
+        let mut buffers = [None; program::GRAPHICS_SLOTS];
+        buffers[127] = Some(ShaderBuffer {
+            layout,
+            data: &bytes,
+        });
+        assert!(p.accepts_buffer(127, layout.kind()));
+        assert!(!p.accepts_buffer(127, BufferKind::Structured(16)));
+        let lookup = p.screen_load(&buffers).unwrap();
+        assert_eq!(lookup.axis, 1);
+        let reference = p.run_pixel(&input, &ZERO, &buffers, |_, _| unreachable!(), |_, _| None);
+        for i in 0..4 {
+            let start = if raw { i * 4 + 1 } else { i * 6 + 3 };
+            let expected = if start > 12 {
+                [0; 4]
+            } else {
+                [start + 2, start + 1, start, start + 3]
+            };
+            assert_eq!(
+                reference.registers[i as usize][0].map(f32::to_bits),
+                expected
+            );
+            assert_eq!(lookup.load(i).map(f32::to_bits), expected);
+        }
+        let dim = if raw { 0x800002c2 } else { 0x8000c302 };
+        let ext = [dim, 0x199983];
+        for bad in [
+            change_word(&blob, &ext, 0, dim + 2048),
+            change_word(&blob, &ext, 1, 0x155543),
+            change_word(&blob, &[0x107c66, 127], 1, 128),
+            change_word(&blob, &[0x107c66, 127], 0, 0x11ec66),
+            change_word(&blob, &[0x107000, 127], 1, 126),
+        ] {
+            assert!(parse(&bad).is_none());
+        }
+        if !raw {
+            for stride in [0, 22, 32, 2052] {
+                assert!(parse(&change_word(&blob, &[0x107000, 127, 24], 2, stride)).is_none());
+            }
+        }
+    }
+}
+
+#[test]
+fn screen_load_tracks_the_address_component_and_resource_swizzle() {
+    // Reuse the SDK position signature. Route each axis through r0.z,
+    // read a typed buffer with LD and swap the red and blue lanes.
+    let mut buffers = [None; program::GRAPHICS_SLOTS];
+    buffers[5] = ShaderBuffer::new(28, &[9, 8, 7, 6, 5, 4, 3, 2, 1, 0, 9, 8], 1, 2);
+    let mut input = [ZERO; 4];
+    for (i, p) in input.iter_mut().enumerate() {
+        p[0] = [i as f32 + 0.5, (3 - i) as f32 + 0.5, 0., 1.];
+    }
+    for axis in 0..2 {
+        let blob = edit_shader(POSITION_XY, |code| {
+            code.truncate(9);
+            code.splice(2..2, [0x04000858, 0x107000, 5, 0x5555]);
+            code.extend([
+                0x02000068,
+                1,
+                0x0500001c,
+                0x100042,
+                0,
+                0x10100a | (axis << 4),
+                0,
+                0x0700002d,
+                0x1020f2,
+                0,
+                0x100aa6,
+                0,
+                0x107c66,
+                5,
+                0x0100003e,
+            ]);
+        });
+        let ps = Program::parse(&blob, 0).unwrap();
+        let lookup = ps.screen_load(&buffers).unwrap();
+        assert_eq!(lookup.axis, axis as usize);
+        let reference = ps.run_pixel(&input, &ZERO, &buffers, |_, _| unreachable!(), |_, _| None);
+        for (i, lane) in input.iter().enumerate() {
+            assert_eq!(
+                lookup.load(lane[0][lookup.axis] as u32),
+                reference.registers[i][0]
+            );
+        }
+        let offset = edit_shader(&blob, |code| {
+            let at = code.iter().position(|&x| x == 0x0700002d).unwrap();
+            code.splice(at..at, [0x0700001e, 0x100042, 0, 0x10002a, 0, 0x4001, 1]);
+        });
+        assert!(
+            Program::parse(&offset, 0)
+                .unwrap()
+                .screen_load(&buffers)
+                .is_none()
+        );
+    }
+}
+
+#[test]
 fn typed_buffer_bounds_are_relative_to_the_view() {
     let data = [99, 99, 0, 0x3c, 0, 0xc0, 0, 0x44, 99];
-    let view = TypedBuffer::new(54, &data, 1, 2).unwrap();
-    assert_eq!(view.load(0), [1., 0., 0., 1.]);
-    assert_eq!(view.load(1), [-2., 0., 0., 1.]);
+    let view = ShaderBuffer::new(54, &data, 1, 2).unwrap();
+    assert_eq!(view.load(0, 0), [1., 0., 0., 1.]);
+    assert_eq!(view.load(1, 0), [-2., 0., 0., 1.]);
     for i in [2, 3, u32::MAX] {
-        assert_eq!(view.load(i), [0., 0., 0., 1.]);
+        assert_eq!(view.load(i, 0), [0., 0., 0., 1.]);
     }
     for (first, count) in [(0, 0), (2, 3), (4, 1), (u32::MAX, 1), (2, u32::MAX - 1)] {
-        assert!(TypedBuffer::new(54, &data, first, count).is_none());
+        assert!(ShaderBuffer::new(54, &data, first, count).is_none());
     }
-    assert!(TypedBuffer::new(39, &data, 0, 1).is_none());
+    assert!(ShaderBuffer::new(39, &data, 0, 1).is_none());
 }
 
 #[test]
@@ -1766,7 +2006,7 @@ fn typed_buffer_return_types_must_match_each_slot() {
     let ps = Program::parse(TB_PIXEL, 0).unwrap();
     for (slot, formats) in [(125, [2, 28, 54]), (126, [4, 38, 64]), (127, [3, 25, 62])] {
         for format in formats {
-            let view = TypedBuffer::new(format, &[0; 16], 0, 1).unwrap();
+            let view = ShaderBuffer::new(format, &[0; 16], 0, 1).unwrap();
             for other in 124..=127 {
                 assert_eq!(ps.accepts_buffer(other, view.kind()), slot == other);
             }
@@ -1789,9 +2029,9 @@ fn typed_buffer_return_types_must_match_each_slot() {
 fn dependent_pixel_buffer_loads_use_each_lanes_index() {
     let ps = Program::parse(TB_PIXEL, 0).unwrap();
     let mut buffers = [None; 128];
-    buffers[125] = TypedBuffer::new(61, &[99, 64, 128, 255], 1, 2);
-    buffers[126] = TypedBuffer::new(38, &[0xf0, 255, 7, 0, 32, 0, 8, 0], 0, 2);
-    buffers[127] = TypedBuffer::new(62, &[99, 0, 1, 2, 1], 1, 3);
+    buffers[125] = ShaderBuffer::new(61, &[99, 64, 128, 255], 1, 2);
+    buffers[126] = ShaderBuffer::new(38, &[0xf0, 255, 7, 0, 32, 0, 8, 0], 0, 2);
+    buffers[127] = ShaderBuffer::new(62, &[99, 0, 1, 2, 1], 1, 3);
     let mut input = [ZERO; 4];
     for (i, pixel) in input.iter_mut().enumerate() {
         pixel[0][0] = 10.5 + i as f32;
@@ -1926,6 +2166,25 @@ fn mip_blend_is_independent_of_spatial_filter() {
 }
 
 #[test]
+fn mip_selection_rounds_to_fixed_point_before_filtering() {
+    // One ULP of derivative error around a half level must give the
+    // same weight on each pixel of a quad.
+    for lod in [1.5 - f32::EPSILON, 1.5, 1.5 + f32::EPSILON] {
+        assert_eq!(filter::select(0, lod, 4).base, 2);
+        let blend = filter::select(1, lod, 4);
+        assert_eq!((blend.base, blend.fraction), (1, 0.5));
+    }
+    // Even ties at 126.5 and 127.5 units. Rounding can carry to the
+    // next mip, including the last level where no further read is valid.
+    for (units, expected) in [(126.5, 126.), (127.5, 128.), (128.5, 128.)] {
+        let blend = filter::select(1, units / 256., 2);
+        assert_eq!((blend.base, blend.fraction), (0, expected / 256.));
+    }
+    let end = filter::select(1, 2. - 1. / 1024., 3);
+    assert_eq!((end.base, end.fraction), (2, 0.));
+}
+
+#[test]
 fn texture_address_modes_and_signed_offsets() {
     // At a texel center a point sample selects the offset texel. Fold
     // an integer index by repeated reflection as an independent oracle.
@@ -2016,7 +2275,7 @@ fn sample_uses_uv_and_mul() {
             sampler,
             uv,
             lod,
-            offset: [0, 0],
+            offset: [0, 0, 0],
         } = read
         else {
             panic!()
@@ -2025,7 +2284,7 @@ fn sample_uses_uv_and_mul() {
             panic!()
         };
         assert_eq!((slot, sampler), (0, 0));
-        assert_eq!([dx, dy], [[0.; 2]; 2]);
+        assert_eq!([dx, dy], [[0.; 3]; 2]);
         [uv[0], uv[1], 1., 1.]
     });
     assert_eq!(result[0][0], [0.25, 0.375, 0.25, 1.]);
@@ -2070,7 +2329,7 @@ fn independent_pixel_samples() {
                 sampler,
                 uv,
                 lod,
-                offset: [0, 0],
+                offset: [0, 0, 0],
             } = read
             else {
                 panic!()
@@ -2078,16 +2337,16 @@ fn independent_pixel_samples() {
             let Lod::Gradients { dx, dy, bias: 0. } = lod else {
                 panic!()
             };
-            assert_eq!(dy, [0.; 2]);
+            assert_eq!(dy, [0.; 3]);
             match (slot, sampler) {
                 (126, 15) => {
                     assert!([[0.125, 0.75], [0.25, 0.5]].contains(&uv));
-                    assert_eq!(dx, [0.125, -0.25]);
+                    assert_eq!(dx, [0.125, -0.25, 0.]);
                     [1., 0., 0., 1.]
                 }
                 (127, 14) => {
                     assert!([[0.75, 0.125], [0.5, 0.25]].contains(&uv));
-                    assert_eq!(dx, [-0.25, 0.125]);
+                    assert_eq!(dx, [-0.25, 0.125, 0.]);
                     [0., 1., 0., 0.5]
                 }
                 _ => panic!(),
@@ -2187,7 +2446,7 @@ fn computed_coordinates_use_the_current_instruction_inputs() {
                 sampler,
                 uv: [u, v],
                 lod,
-                offset: [0, 0],
+                offset: [0, 0, 0],
             } = read
             else {
                 panic!()
@@ -2197,11 +2456,11 @@ fn computed_coordinates_use_the_current_instruction_inputs() {
             };
             if slot == 126 {
                 assert_eq!(sampler, 15);
-                assert_eq!([dx, dy], [[0.25, 0.], [0., 0.25]]);
+                assert_eq!([dx, dy], [[0.25, 0., 0.], [0., 0.25, 0.]]);
                 return [v * 2., u, 0., 1.];
             }
             assert_eq!((slot, sampler), (127, 14));
-            assert_eq!([dx, dy], expected);
+            assert_eq!([dx, dy], expected.map(|[x, y]| [x, y, 0.]));
             [u, v, 0., 1.]
         });
         for (src, dst) in input.iter().zip(out) {
@@ -2236,7 +2495,7 @@ fn explicit_gradients_are_separate_from_the_sample_address() {
             sampler,
             uv: [u, v],
             lod,
-            offset: [0, 0],
+            offset: [0, 0, 0],
         } = read
         else {
             panic!()
@@ -2245,8 +2504,8 @@ fn explicit_gradients_are_separate_from_the_sample_address() {
             panic!()
         };
         assert_eq!((slot, sampler), (127, 14));
-        assert_eq!(dx, [-0.5, 0.75]);
-        assert_eq!(dy, [1., -1.875]);
+        assert_eq!(dx, [-0.5, 0.75, 0.]);
+        assert_eq!(dy, [1., -1.875, 0.]);
         [u, v, 0., 1.]
     });
     for (src, dst) in input.iter().zip(out) {
@@ -2266,8 +2525,8 @@ fn explicit_gradients_are_separate_from_the_sample_address() {
         let Lod::Gradients { dx, dy, bias: 0. } = lod else {
             panic!()
         };
-        assert_eq!(dx, [u + v; 2]);
-        assert_eq!(dy, [2., 3.]);
+        assert_eq!(dx, [u + v, u + v, 0.]);
+        assert_eq!(dy, [2., 3., 0.]);
         [dx[0]; 4]
     });
     assert_eq!(out.map(|r| r[0][0]), [1., 1., 0.875, 0.875]);
@@ -2309,8 +2568,8 @@ fn bias_is_per_pixel_and_does_not_change_gradients() {
         else {
             panic!()
         };
-        assert_eq!((slot, sampler, offset), (127, 14, [-8, 7]));
-        assert_eq!((dx, dy), ([0.25, 0.], [0.5, 0.]));
+        assert_eq!((slot, sampler, offset), (127, 14, [-8, 7, 0]));
+        assert_eq!((dx, dy), ([0.25, 0., 0.], [0.5, 0., 0.]));
         assert_eq!(bias, -4. * uv[0]);
         [bias; 4]
     });
@@ -2329,7 +2588,7 @@ fn signed_texture_offsets() {
             let TextureRead::Sample { offset, .. } = read else {
                 panic!()
             };
-            assert_eq!(offset, expected);
+            assert_eq!(offset, [expected[0], expected[1], 0]);
             [1.; 4]
         });
         assert_eq!(out[0][0], [1.; 4]);
@@ -2391,6 +2650,35 @@ fn reject_invalid_texture_extensions_and_bias() {
 }
 
 #[test]
+fn shader_model_5_texture_extensions() {
+    // Keep the existing signed offset. Add the Texture2D and float4
+    // extension tokens used by the SDK's SM5 indexable sample.
+    let mut blob = edit_shader(OFFSETSAMPLE, |code| {
+        code[0] = 0x50;
+        let at = code.iter().position(|&w| w == 0x8a000045).unwrap();
+        code[at] = 0x8c000045;
+        code[at + 1] |= 1 << 31;
+        code.splice(at + 2..at + 2, [0x800000c2, 0x00155543]);
+    });
+    let part = blob.windows(4).position(|w| w == b"SHDR").unwrap();
+    blob[part..part + 4].copy_from_slice(b"SHEX");
+    assert!(Program::parse_for_level(&blob, 0, 0xb000).is_some());
+    for level in [0xa000, 0xa100] {
+        assert!(Program::parse_for_level(&blob, 0, level).is_none());
+    }
+    let ext = [0x800000c2, 0x00155543];
+    for bad in [
+        change_word(&blob, &ext, 0, 0x80000142), // Texture3D
+        change_word(&blob, &ext, 0, 0x80000001), // repeated offset
+        change_word(&blob, &ext, 1, 0x00111103), // uint4
+        change_word(&blob, &ext, 1, 0x80155543), // unterminated chain
+        change_word(&blob, &[0x04001858, 0x107000], 0, 0x04001058), // 1D declaration
+    ] {
+        assert!(Program::parse_for_level(&bad, 0, 0xb000).is_none());
+    }
+}
+
+#[test]
 fn computed_uv_requires_both_components() {
     for bad in [
         change_word(SCALED, &[0x0b000032, 0x100032], 1, 0x100012),
@@ -2425,12 +2713,158 @@ fn simple_texture_preserves_slots_and_rejects_nonwhite_tint() {
     assert_eq!(ps.texture_input(&corners, &constants), Some((0, 0, uv)));
     constants[0][2] = 0.5;
     assert!(ps.texture_input(&corners, &constants).is_none());
+    let draw = ps.texture_draw(&corners, &constants).unwrap();
+    assert_eq!((draw.slot, draw.sampler, draw.coords), (0, 0, uv));
+    assert_eq!(draw.tint, Some([constants[0]; 3]));
     assert!(
         Program::parse(PS, 0)
             .unwrap()
             .texture_input(&corners, &constants)
             .is_none()
     );
+}
+
+#[test]
+fn frame_samples_keep_their_own_slots_and_coordinates() {
+    let vertices = [[0., 1.], [1., 0.], [0.25, 0.5]].map(|[s, t]| {
+        let mut v = ZERO;
+        v[1] = [s, t, 0., 1.];
+        v
+    });
+    let dual = Program::parse_for_level(include_bytes!(env!("DEADOS_DUAL_PS")), 0, 0xa000).unwrap();
+    let pair = Program::parse_for_level(include_bytes!(env!("DEADOS_PAIR_PS")), 0, 0xb000).unwrap();
+    for (ps, multiply, other) in [(&dual, true, (5, 3)), (&pair, false, (4, 2))] {
+        assert!(ps.texture_input(&vertices, &ZERO).is_none());
+        let d = ps.texture_draw(&vertices, &ZERO).unwrap();
+        let second = d.second.unwrap();
+        assert!(
+            second.op
+                == if multiply {
+                    program::SampleOp::Multiply
+                } else {
+                    program::SampleOp::Add
+                }
+        );
+        let mut views = [
+            (d.slot, d.sampler, d.coords),
+            (second.slot, second.sampler, second.coords),
+        ];
+        views.sort_by_key(|v| v.0);
+        let xy = [[0., 1.], [1., 0.], [0.25, 0.5]];
+        assert_eq!(views[0], (3, 2, xy));
+        let coords = if multiply {
+            xy.map(|[s, t]| [t, s])
+        } else {
+            xy
+        };
+        assert_eq!(views[1], (other.0, other.1, coords));
+    }
+}
+
+#[test]
+fn frame_sample_products_keep_both_multiplications_in_order() {
+    use program::SampleOp::{TintFirst, TintProduct};
+    let colors = [[0., 1., 0.25, 1.], [1., 0., 0.75, 0.5], [0.5; 4]];
+    let vertices = colors.map(|color| {
+        let mut v = ZERO;
+        v[1] = color;
+        v
+    });
+    let first = include_bytes!(env!("DEADOS_FIRST40")).as_slice();
+    let product = include_bytes!(env!("DEADOS_PRODUCT40")).as_slice();
+    for (bytes, level, order) in [
+        (first, 0xa000, TintFirst),
+        (product, 0xa000, TintProduct),
+        (
+            include_bytes!(env!("DEADOS_FIRST50")).as_slice(),
+            0xb000,
+            TintFirst,
+        ),
+        (
+            include_bytes!(env!("DEADOS_PRODUCT50")).as_slice(),
+            0xb000,
+            TintProduct,
+        ),
+    ] {
+        let ps = Program::parse_for_level(bytes, 0, level).unwrap();
+        let draw = ps.texture_draw(&vertices, &ZERO).unwrap();
+        let second = draw.second.unwrap();
+        assert!(second.op == order);
+        assert_eq!((draw.slot, draw.sampler), (3, 2));
+        if level == 0xa000 {
+            assert_eq!(draw.tint, Some(colors.map(|[_, _, z, w]| [z, w, z, w])));
+            assert_eq!((second.slot, second.sampler), (5, 3));
+            assert_eq!(second.coords, colors.map(|[x, y, _, _]| [y, x]));
+        } else {
+            assert_eq!(draw.tint, Some([[0.75, 0.25, 0.5, 0.25]; 3]));
+            assert_eq!((second.slot, second.sampler), (4, 2));
+            assert_eq!(second.coords, draw.coords);
+        }
+    }
+
+    // Move the tint to r1 after both samples. Its entire binding must
+    // become first, including its transposed UV and different sampler.
+    let mul = [0x07000038, 0x001000f2, 0, 0x00100e46, 0, 0x00100e46, 1];
+    let out = [0x07000038, 0x001020f2, 0, 0x00100e46, 0, 0x00101ee6, 1];
+    let transpose = change_word(product, &out, 5, 0x00100e46);
+    let transpose = change_word(&transpose, &mul, 3, 0x00101ee6);
+    let transpose = change_word(&transpose, &[0x001000f2, 0, 0x00101ee6, 0], 3, 1);
+    let swapped = change_word(&transpose, &[0x001000f2, 0, 0x00101ee6], 1, 1);
+    let lower = |code: &[u8]| {
+        let ps = Program::parse_for_level(code, 0, 0xa000).expect("well-formed SM4 program");
+        ps.texture_draw(&vertices, &ZERO)
+    };
+    let draw = lower(&swapped).unwrap();
+    let second = draw.second.unwrap();
+    assert!(second.op == TintFirst);
+    assert_eq!(
+        (draw.slot, draw.sampler, second.slot, second.sampler),
+        (5, 3, 3, 2)
+    );
+    assert_eq!(draw.coords, colors.map(|[x, y, _, _]| [y, x]));
+    // Replacing r0 with r1*tint destroys r0 before the final product.
+    assert!(lower(&transpose).is_none());
+    assert!(lower(&change_word(product, &mul, 5, 0x00100006)).is_none());
+    assert!(lower(&change_word(product, &mul, 0, 0x07002038)).is_none());
+    // A masked multiply leaves alpha from the first lookup in r0.
+    assert!(lower(&change_word(product, &mul, 1, 0x00100072)).is_none());
+}
+
+#[test]
+fn frame_products_preserve_two_varyings_and_exact_uniform_shifts() {
+    let product =
+        Program::parse_for_level(include_bytes!(env!("DEADOS_PRODUCT")), 0, 0xa000).unwrap();
+    let square =
+        Program::parse_for_level(include_bytes!(env!("DEADOS_SQUARE")), 0, 0xb000).unwrap();
+    let input = |rgba| {
+        let mut v = ZERO;
+        v[1] = rgba;
+        v
+    };
+    let vertices = [[0., 1., 0.25, 1.], [1., 0., 0.75, 0.5], [0.5; 4]].map(input);
+    let mut constants = ZERO;
+    constants[1] = [1., 0., 0.5, 0.25];
+    for ps in [&product, &square] {
+        assert!(ps.affine(&vertices, &constants).is_none());
+        let (first, factor) = ps.frame_colors(None, &vertices, &constants).unwrap();
+        let second = factor.unwrap();
+        for t in [0., 0.25, 0.5, 0.75, 1.] {
+            let at = |v: [[f32; 4]; 3]| {
+                core::array::from_fn::<_, 4, _>(|i| v[0][i] * (1. - t) + v[1][i] * t)
+            };
+            let (a, b) = (at(first), at(second));
+            let interpolated = input(at(vertices.map(|v| v[1])));
+            let fragment = ps.run(&interpolated, &constants)[0];
+            assert_eq!(core::array::from_fn::<_, 4, _>(|i| a[i] * b[i]), fragment);
+        }
+    }
+    for value in [0.3, 2., f32::NAN, f32::INFINITY] {
+        constants[1][0] = value;
+        assert!(square.frame_colors(None, &vertices, &constants).is_none());
+    }
+    assert!(product.frame_colors(Some(1), &vertices, &ZERO).is_none());
+    let sampled = Program::parse(TEX, 0).unwrap();
+    assert!(sampled.frame_colors(None, &vertices, &ZERO).is_none());
 }
 
 #[test]
@@ -2450,14 +2884,23 @@ fn execute_constants_and_swizzle() {
     let vertices = [out, input, ZERO];
     let colors = pixel.affine(&vertices, &constants).unwrap();
     assert_eq!(colors, vertices.map(|v| pixel.run(&v, &constants)[0]));
+    assert_eq!(pixel.output_colors(0, &vertices, &constants), Some(colors));
     constants[0][0] = 0.3;
+    // A nonbinary uniform factor can still multiply an interpolated
+    // input if both are sent separately to the fragment program.
+    let (a, b) = pixel.frame_colors(None, &vertices, &constants).unwrap();
+    let b = b.unwrap();
+    for i in 0..3 {
+        assert_eq!(
+            core::array::from_fn::<_, 4, _>(|k| a[i][k] * b[i][k]),
+            pixel.run(&vertices[i], &constants)[0]
+        );
+    }
+    assert_eq!(pixel.output_colors(0, &vertices, &constants), None);
+    let sampled = Program::parse(TEX, 0).unwrap();
+    assert_eq!(sampled.output_colors(0, &vertices, &ZERO), None);
     assert!(pixel.affine(&vertices, &constants).is_none());
-    assert!(
-        Program::parse(TEX, 0)
-            .unwrap()
-            .affine(&vertices, &ZERO)
-            .is_none()
-    );
+    assert!(sampled.affine(&vertices, &ZERO).is_none());
 }
 
 fn change_word(blob: &[u8], pattern: &[u32], word: usize, value: u32) -> Vec<u8> {
@@ -2485,13 +2928,13 @@ fn comparison_sampling_uses_reference_and_location() {
             uv: [0.25, 0.75],
             reference: Some(0.5),
             lod: Lod::Gradients { dx, dy, bias: 0. },
-            offset: [0, 0],
+            offset: [0, 0, 0],
             ..
         } = read
         else {
             panic!()
         };
-        assert_eq!((dx, dy), ([0.; 2], [0.; 2]));
+        assert_eq!((dx, dy), ([0.; 3], [0.; 3]));
         [0.75, 0., 0., 0.]
     });
     assert_eq!(output[0][0], [0.75; 4]);
@@ -2503,7 +2946,7 @@ fn comparison_sampling_uses_reference_and_location() {
             TextureRead::Sample {
                 reference: Some(0.5),
                 lod: Lod::Explicit(0.),
-                offset: [1, 0],
+                offset: [1, 0, 0],
                 ..
             }
         ));
@@ -3509,8 +3952,8 @@ fn geometry_fetches_use_stage_bindings_and_per_vertex_lod() {
     }
     let table = float4_bytes(&[[1.; 4], [2.; 4]]);
     let mut buffers = [None; 128];
-    buffers[127] = TypedBuffer::new(2, &table, 0, 2);
-    let run = |blob: &[u8], buffers: &[Option<TypedBuffer<'_>>]| {
+    buffers[127] = ShaderBuffer::new(2, &table, 0, 2);
+    let run = |blob: &[u8], buffers: &[Option<ShaderBuffer<'_>>]| {
         let gs = Program::parse(blob, 2).unwrap();
         let mut colors = None;
         gs.run_geometry(
@@ -3532,7 +3975,7 @@ fn geometry_fetches_use_stage_bindings_and_per_vertex_lod() {
                         reference: None,
                         uv: [1.25, 0.25],
                         slice: 0.,
-                        offset: [0, 0],
+                        offset: [0, 0, 0],
                         lod: Lod::Explicit(level),
                     },
                 ) => [level; 4],
@@ -3544,7 +3987,7 @@ fn geometry_fetches_use_stage_bindings_and_per_vertex_lod() {
                         reference: Some(0.125),
                         uv: [0.25, 0.25],
                         slice: 0.,
-                        offset: [0, 0],
+                        offset: [0, 0, 0],
                         lod: Lod::Explicit(0.),
                     },
                 ) => [0.75, 0., 0., 0.],
@@ -3566,7 +4009,7 @@ fn geometry_fetches_use_stage_bindings_and_per_vertex_lod() {
     assert_eq!(run(GT_SHADOW, &[]), [[0.75; 4]; 3]);
     assert_eq!(run(GT_MS, &[]), [[0.25, 0.375, 0.5, 1.]; 3]);
     assert_eq!(run(GT_BUFFER, &buffers), [[2.; 4]; 3]);
-    buffers[127] = TypedBuffer::new(2, &table, 0, 1);
+    buffers[127] = ShaderBuffer::new(2, &table, 0, 1);
     assert_eq!(run(GT_BUFFER, &buffers), [[0.; 4]; 3]);
     assert_eq!(run(GT_BUFFER, &[]), [[0.; 4]; 3]);
 }
@@ -3784,7 +4227,8 @@ fn exp_and_log_meet_the_shader_error_limits() {
         [
             0.,
             f32::MIN_POSITIVE,
-            f32::from_bits(0x42ffffff).exp2(),
+            // The x86 host's binary32 exp2 is one ULP high here.
+            f64::from(f32::from_bits(0x42ffffff)).exp2() as f32,
             f32::INFINITY
         ]
     );
@@ -3800,7 +4244,22 @@ fn sincos_reduces_angles_and_preserves_output_order() {
         let c = evaluate_math(&cos, angles);
         let mixed = evaluate_math(&pair, angles);
         for i in 0..4 {
-            let (a, b) = f64::from(angles[i]).sin_cos();
+            let angle = f64::from(angles[i]);
+            // The x86 host loses phase on large arguments. Every binary32
+            // value at or above 2^47 is an integer multiple of 2^24.
+            // Reduce those values in turns before using the host library.
+            #[cfg(target_arch = "x86")]
+            let angle = if angle.abs() >= (1u64 << 47) as f64 {
+                // floor(2^152 / (2*pi)) mod 2^128. Rounding down one
+                // step costs less than 2^-24 turns even at f32::MAX.
+                const STEP: u128 = 0xdb93_9105_4a7f_09d5_f47d_4d37_7036_d8a5;
+                let units = (angle.abs() / 16_777_216.) as u128;
+                let phase = STEP.wrapping_mul(units) as f64;
+                (phase * (core::f64::consts::TAU / 2f64.powi(128))).copysign(angle)
+            } else {
+                angle
+            };
+            let (a, b) = angle.sin_cos();
             assert!((f64::from(s[i]) - a).abs() <= 0.0008, "sin {}", angles[i]);
             assert!((f64::from(c[i]) - b).abs() <= 0.0008, "cos {}", angles[i]);
             assert_eq!(mixed[3 - i], s[i] * 0.25 + c[i] * 0.5);
@@ -5715,8 +6174,8 @@ fn array_addresses_preserve_layers_and_ignore_slice_gradients() {
             panic!()
         };
         assert_eq!(slot, 13);
-        assert_eq!(dx, [0.125, 0.]);
-        assert_eq!(dy, [0., 0.25]);
+        assert_eq!(dx, [0.125, 0., 0.]);
+        assert_eq!(dy, [0., 0.25, 0.]);
         [slice; 4]
     });
     assert_eq!(out.map(|r| r[0][0]), [-0.5, 3.5, -0.5, 3.5]);
@@ -5893,7 +6352,7 @@ fn vertex_samples_named_texture_and_sampler_with_explicit_lod() {
                 sampler,
                 uv,
                 lod: Lod::Explicit(lod),
-                offset: [0, 0],
+                offset: [0, 0, 0],
             } = read
             else {
                 panic!()
@@ -6013,9 +6472,9 @@ fn vertex_loads_compute_tables_by_id() {
         let mut buffers = [None; program::GRAPHICS_SLOTS];
         let corner_bytes = float4_bytes(&corners);
         let record_bytes = float4_bytes(&records);
-        buffers[125] = TypedBuffer::new(2, &corner_bytes, 0, 4);
-        buffers[126] = TypedBuffer::new(2, &record_bytes, 0, 32);
-        buffers[127] = TypedBuffer::new(2, &record_bytes, 32, 32);
+        buffers[125] = ShaderBuffer::new(2, &corner_bytes, 0, 4);
+        buffers[126] = ShaderBuffer::new(2, &record_bytes, 0, 32);
+        buffers[127] = ShaderBuffer::new(2, &record_bytes, 32, 32);
         for i in 0..32u32 {
             let (x, y) = (i % 8, i / 8);
             for (v, corner) in corners.iter().enumerate() {
@@ -6041,7 +6500,7 @@ fn vertex_loads_compute_tables_by_id() {
                 );
             }
         }
-        buffers[127] = TypedBuffer::new(2, &record_bytes, 32, 13);
+        buffers[127] = ShaderBuffer::new(2, &record_bytes, 32, 13);
         for i in [13, 31, u32::MAX] {
             let input = vs.vertex_inputs(u32::MAX, i);
             let out = vs.run_vertex(&input, &ZERO, &buffers, |_, _| unreachable!());
@@ -6070,7 +6529,7 @@ fn validate_vertex_buffer_declarations_and_loads() {
     let vs = Program::parse(&bytes, 1).unwrap();
     let mut buffers = [None; program::GRAPHICS_SLOTS];
     let bytes = float4_bytes(&[[1., 2., 3., 4.]]);
-    buffers[127] = TypedBuffer::new(2, &bytes, 0, 1);
+    buffers[127] = ShaderBuffer::new(2, &bytes, 0, 1);
     assert_eq!(
         vs.run_vertex(&ZERO, &ZERO, &buffers, |_, _| unreachable!())[1],
         [1.; 4]
@@ -6826,6 +7285,230 @@ fn compute_threads_ranges_and_wrapping() {
 }
 
 #[test]
+fn sm5_one_dimensional_instructions_match_their_declarations() {
+    let code = include_bytes!(env!("DEADOS_STRIP_PS"));
+    let ps = Program::parse_for_level(code, 0, 0xb000).unwrap();
+    assert!(ps.accepts_texture(3, TextureKind::Line, 1));
+    assert!(ps.accepts_texture(4, TextureKind::Flat, 1));
+    let vertices = [0.125, 0.75, -0.25].map(|s| {
+        let mut v = ZERO;
+        v[1] = [s, s * 8192., 0., 1.];
+        v
+    });
+    let read = ps.texture_draw(&vertices, &ZERO).unwrap();
+    let other = read.second.unwrap();
+    assert_eq!((read.slot, other.slot), (3, 4));
+    assert_eq!(read.coords, vertices.map(|v| [v[1][0], 0.5]));
+    assert_eq!(other.coords, vertices.map(|v| [v[1][0], v[1][1]]));
+    let info = include_bytes!(env!("DEADOS_STRIP_VS"));
+    let vs = Program::parse_for_level(info, 1, 0xb000).unwrap();
+    assert!(vs.accepts_texture(3, TextureKind::Line, 1));
+
+    // The sample, load and dimension queries repeat the texture kind.
+    let line = 0x80000082;
+    let flat = 0x800000c2;
+    for (shader, stage, from, to) in [
+        (code.as_slice(), 0, line, flat),
+        (code.as_slice(), 0, flat, line),
+        (info.as_slice(), 1, line, flat),
+    ] {
+        let bad = change_word(shader, &[from, 0x00155543], 0, to);
+        assert!(Program::parse_for_level(&bad, stage, 0xb000).is_none());
+    }
+}
+
+#[test]
+fn direct_line_reads_ignore_the_other_coordinates() {
+    let code = include_bytes!(env!("DEADOS_LINE_DIRECT"));
+    let ps = Program::parse_for_level(code, 0, 0xa000).unwrap();
+    let coords = [0.125, 0.75, -0.25];
+    let vertices = coords.map(|s| {
+        let mut v = ZERO;
+        v[1] = [s * 8192., s, 0., 1.];
+        v
+    });
+    let read = ps.texture_draw(&vertices, &ZERO).unwrap();
+    assert_eq!((read.slot, read.sampler), (2, 0));
+    assert_eq!(read.coords, coords.map(|s| [s, 0.5]));
+    assert!(read.tint.is_none() && read.second.is_none());
+}
+
+#[test]
+fn line_coordinates_and_array_derivatives() {
+    let level = include_bytes!(env!("DEADOS_LINE_LEVEL"));
+    let fetch = include_bytes!(env!("DEADOS_LINE_FETCH"));
+    let auto = include_bytes!(env!("DEADOS_LINE_AUTO"));
+    let vs = Program::parse_for_level(RGB_UV, 1, 0xa000).unwrap();
+    let quad = [0, 1, 2, 3].map(|id| vs.run(&vs.vertex_inputs(id, 0), &ZERO));
+    for (i, code) in [level.as_slice(), fetch.as_slice(), auto.as_slice()]
+        .into_iter()
+        .enumerate()
+    {
+        let ps = Program::parse_for_level(code, 0, 0xa000).unwrap();
+        assert_eq!(ps.accepts_texture(2, TextureKind::Line, 1), i == 0);
+        assert_eq!(ps.accepts_texture(2, TextureKind::LineArray, 1), i != 0);
+        assert!(!ps.accepts_texture(2, TextureKind::Array, 1));
+        assert!(!ps.accepts_texture(2, TextureKind::Flat, 1));
+        assert_eq!(ps.sample_inputs(&[ZERO; 3]).count(), 0);
+        let result = ps.run_quad(&quad, &ZERO, |slot, query| {
+            assert_eq!(slot, 2);
+            match (i, query) {
+                (
+                    0,
+                    TextureRead::Sample {
+                        uv: [_, 0.5],
+                        slice: 0.,
+                        lod: Lod::Explicit(0.),
+                        ..
+                    },
+                ) => {}
+                (1, TextureRead::Load([_, 0, 1, 0])) => {}
+                (
+                    2,
+                    TextureRead::Sample {
+                        uv: [_, 0.5],
+                        lod:
+                            Lod::Gradients {
+                                dx: [1., 0., 0.],
+                                dy: [0., 0., 0.],
+                                ..
+                            },
+                        ..
+                    },
+                ) => {}
+                _ => panic!("unexpected 1D read"),
+            }
+            [1.; 4]
+        });
+        assert_eq!(result[0][0], [1.; 4]);
+    }
+}
+
+#[test]
+fn compute_line_array_load_and_sample() {
+    let cs = Compute::parse(include_bytes!(env!("DEADOS_LINE_CS"))).unwrap();
+    assert_eq!(cs.textures[2], Some(TextureKind::LineArray));
+    let mut result = [0; 12];
+    cs.dispatch_images(
+        [1, 1],
+        &[],
+        [&[]; program::INPUTS],
+        &mut result,
+        |slot, query| {
+            assert_eq!(slot, 2);
+            match query {
+                TextureRead::Dimensions(1) => [4., 3., 0., 4.],
+                TextureRead::Load([1, 0, 2, 1]) => [1.; 4],
+                TextureRead::Sample {
+                    uv: [0.375, 0.5],
+                    slice: 1.,
+                    lod:
+                        Lod::Gradients {
+                            dx: [0.25, 0., 0.],
+                            dy: [0., 0., 0.],
+                            ..
+                        },
+                    ..
+                } => [0.; 4],
+                _ => panic!("unexpected compute 1D read"),
+            }
+        },
+    )
+    .unwrap();
+    assert_eq!(result, [4, 3, 4, 0, 255, 255, 255, 255, 0, 0, 0, 0]);
+}
+
+#[test]
+fn volume_addresses_offsets_and_w_gradients() {
+    let load = include_bytes!(env!("DEADOS_VOLUME_LOAD"));
+    let grad = include_bytes!(env!("DEADOS_VOLUME_GRAD"));
+    let auto = include_bytes!(env!("DEADOS_VOLUME_AUTO"));
+    let vs = Program::parse_for_level(RGB_UV, 1, 0xa000).unwrap();
+    let quad = [0, 1, 2, 3].map(|id| vs.run(&vs.vertex_inputs(id, 0), &ZERO));
+    for (i, code) in [load.as_slice(), grad.as_slice(), auto.as_slice()]
+        .into_iter()
+        .enumerate()
+    {
+        let ps = Program::parse_for_level(code, 0, 0xa000).unwrap();
+        assert!(ps.accepts_texture(2, TextureKind::Volume, 1));
+        assert!(!ps.accepts_texture(2, TextureKind::Array, 1));
+        assert!(!ps.accepts_texture(2, TextureKind::Flat, 1));
+        assert_eq!(ps.sample_inputs(&[ZERO; 3]).count(), 0);
+        let result = ps.run_quad(&quad, &ZERO, |slot, query| {
+            assert_eq!(slot, 2);
+            match (i, query) {
+                (0, TextureRead::Load([_, 0, 2, 0])) => {}
+                (
+                    1,
+                    TextureRead::Sample {
+                        slice: 0.125,
+                        offset: [0, 0, 1],
+                        lod:
+                            Lod::Gradients {
+                                dx: [0., 0., 0.25],
+                                dy: [0., 0., 0.],
+                                ..
+                            },
+                        ..
+                    },
+                ) => {}
+                (
+                    2,
+                    TextureRead::Sample {
+                        lod:
+                            Lod::Gradients {
+                                dx: [0., 0., 1.],
+                                dy: [0., 0., 0.],
+                                ..
+                            },
+                        ..
+                    },
+                ) => {}
+                _ => panic!("unexpected volume read"),
+            }
+            [1.; 4]
+        });
+        assert_eq!(result[0][0], [1.; 4]);
+    }
+    // Changing only the declaration cannot turn a W offset into an array index.
+    for blob in [load.as_slice(), grad.as_slice()] {
+        let array = change_word(blob, &[0x04002858, 0x107000, 2], 0, 0x04004058);
+        assert!(Program::parse(&array, 0).is_none());
+    }
+}
+
+#[test]
+fn compute_volume_load_and_sample() {
+    let cs = Compute::parse(include_bytes!(env!("DEADOS_VOLUME_CS"))).unwrap();
+    assert_eq!(cs.textures[2], Some(TextureKind::Volume));
+    let mut result = [0; 12];
+    cs.dispatch_images(
+        [1, 1],
+        &[],
+        [&[]; program::INPUTS],
+        &mut result,
+        |slot, query| {
+            assert_eq!(slot, 2);
+            match query {
+                TextureRead::Dimensions(1) => [2., 1., 4., 4.],
+                TextureRead::Load([1, 0, 2, 1]) => [1.; 4],
+                TextureRead::Sample {
+                    slice: 0.375,
+                    lod:
+                        Lod::Gradients {
+                            dx: [0., 0., 0.25], ..
+                        },
+                    ..
+                } => [0.; 4],
+                _ => panic!("unexpected volume read"),
+            }
+        },
+    )
+    .unwrap();
+    assert_eq!(result, [2, 1, 4, 4, 255, 255, 255, 255, 0, 0, 0, 0]);
+}
+
+#[test]
 fn cube_graphics_declarations_and_direction_gradients() {
     use TextureKind::*;
     let vs = Program::parse_for_level(RGB_UV, 1, 0xa000).unwrap();
@@ -6860,12 +7543,15 @@ fn cube_graphics_declarations_and_direction_gradients() {
             };
             assert_eq!((slot, bias), (2, 0.));
             if index == 1 {
-                assert_eq!((face, uv, dx, dy), (0, [0.75, 0.25], [0.5, 0.], [0., 0.5]));
+                assert_eq!(
+                    (face, uv, dx, dy),
+                    (0, [0.75, 0.25], [0.5, 0., 0.], [0., 0.5, 0.])
+                );
             } else {
                 // All four corners tie on Z. Each lane projects the same
                 // differences onto its own face before selecting a mip.
                 assert_eq!(face, if calls.get() % 2 == 0 { 4 } else { 5 });
-                assert_eq!(dy, [0., 1.]);
+                assert_eq!(dy, [0., 1., 0.]);
                 assert_eq!(dx[0], 1.);
             }
             calls.set(calls.get() + 1);
@@ -6970,7 +7656,7 @@ fn cube_array_shader_uses_w_but_only_differentiates_xyz() {
         else {
             panic!()
         };
-        assert_eq!((face, dx, dy), (0, [0.25, 0.], [0., 0.25]));
+        assert_eq!((face, dx, dy), (0, [0.25, 0., 0.], [0., 0.25, 0.]));
         [slice, uv[0], uv[1], 1.]
     });
     for (i, pixel) in out.iter().enumerate() {
@@ -7014,7 +7700,7 @@ fn cube_array_compute_shader_keeps_face_and_cube_separate() {
                     lod: Lod::Gradients { dx, dy, .. },
                     ..
                 } => {
-                    assert_eq!((dx, dy), ([0.5, 0.], [0., 0.5]));
+                    assert_eq!((dx, dy), ([0.5, 0., 0.], [0., 0.5, 0.]));
                     [0., 1., 0., 1.]
                 }
                 _ => panic!(),
@@ -7075,7 +7761,10 @@ fn cube_compute_dimensions_and_gradients() {
                     lod: Lod::Gradients { dx, dy, .. },
                     ..
                 } => {
-                    assert_eq!((face, uv, dx, dy), (0, [0.75, 0.25], [0.5, 0.], [0., 0.5]));
+                    assert_eq!(
+                        (face, uv, dx, dy),
+                        (0, [0.75, 0.25], [0.5, 0., 0.], [0., 0.5, 0.])
+                    );
                     [0., 1., 0., 1.]
                 }
                 _ => panic!(),
@@ -7126,7 +7815,7 @@ fn compute_texture_instructions() {
                         uv,
                         slice,
                         lod: Lod::Explicit(0.),
-                        offset: [1, 0],
+                        offset: [1, 0, 0],
                     },
                 ) => {
                     calls[3] += 1;
@@ -7141,11 +7830,11 @@ fn compute_texture_instructions() {
                         uv,
                         slice,
                         lod: Lod::Gradients { dx, dy, bias },
-                        offset: [1, 0],
+                        offset: [1, 0, 0],
                     },
                 ) => {
                     calls[4] += 1;
-                    assert_eq!((dx, dy, bias), ([0.25, 0.], [0., 0.5], 0.));
+                    assert_eq!((dx, dy, bias), ([0.25, 0., 0.], [0., 0.5, 0.], 0.));
                     [uv[0] * 4. / 255., uv[1] * 2. / 255., slice / 255., 1.]
                 }
                 _ => panic!("unexpected texture operation"),
@@ -7253,6 +7942,257 @@ fn raw_exchange_groups_and_bounds() {
                 .is_none()
         );
         assert_eq!(expected, out);
+    }
+}
+
+#[test]
+fn sm5_raw_dispatch_uses_the_same_word_operations_as_the_interpreter() {
+    let code = include_bytes!(env!("DEADOS_RAW_CS50"));
+    assert!(Compute::parse(code).is_err());
+    let p = Compute::parse_for_level(code, 0xb000).unwrap();
+    assert_eq!(p.inputs[2], Some(0));
+    assert_eq!(p.output, Some(0));
+    let input: [u32; 300] = core::array::from_fn(|i| (i as u32).wrapping_sub(75));
+    let cb = [&[][..], &[71, 0xaaff3344][..]];
+    let views = [&[][..], &[], &input];
+    let mut output = [0x11223344; 321];
+    p.dispatch([5, 1], &cb, views, &mut output).unwrap();
+    for i in 0..320 {
+        assert_eq!(
+            output[i],
+            input.get(i).copied().unwrap_or(0).wrapping_add(71) ^ 0xaaff3344
+        );
+    }
+    assert_eq!(output[320], 0x11223344);
+    let mut mapped = [0x11223344; 321];
+    for reject_tail in [true, false] {
+        let mut calls = 0;
+        let result = p.map_words(
+            [5, 1],
+            &cb,
+            views,
+            &mut mapped,
+            |base, ops, values, second, result| {
+                assert_eq!(base, calls * 256);
+                calls += 1;
+                assert!(second.is_none());
+                assert_eq!(&ops[..3], &[[30, 71], [87, 0xaaff3344], [0, 0]]);
+                if reject_tail && base == 256 {
+                    return None;
+                }
+                for (dst, v) in result.iter_mut().zip(values) {
+                    *dst = v.wrapping_add(ops[0][1]) ^ ops[1][1];
+                }
+                Some(())
+            },
+        );
+        assert_eq!(result.is_none(), reject_tail);
+        assert_eq!(calls, 2);
+        assert_eq!(
+            mapped,
+            if reject_tail {
+                [0x11223344; 321]
+            } else {
+                output
+            }
+        );
+    }
+}
+
+#[test]
+fn sm5_precise_dispatch_rounds_before_adding_and_rejects_bad_masks() {
+    let code = include_bytes!(env!("DEADOS_FLOAT_CS50"));
+    let p = Compute::parse_for_level(code, 0xb000).unwrap();
+    // FXC writes x for the address, then y for the loaded value,
+    // product and sum. Reject masks that name an unwritten component.
+    for (token, dest) in [
+        (0x0608_0029, 0x100012),
+        (0x8910_00a5, 0x8000_02c2),
+        (0x0810_0038, 0x100022),
+        (0x0810_0000, 0x100022),
+        (0x0700_00a6, 0x11e012),
+    ] {
+        let invalid = change_word(code, &[token, dest], 0, token | (4 << 19));
+        assert!(Compute::parse_for_level(&invalid, 0xb000).is_err());
+    }
+    let cb = [&[][..], &[0x3f7f_fffe, 0xbf80_0000][..]];
+    let input = [0x3f80_0001; 319];
+    let views = [&[][..], &[], &input];
+    let mut output = [0x1122_3344; 321];
+    p.dispatch([5, 1], &cb, views, &mut output).unwrap();
+    assert_eq!(output[..319], [0; 319]);
+    assert_eq!(output[319..], [0xc000_0000, 0x1122_3344]);
+    let mut pending = [99; 321];
+    let mut calls = 0;
+    let result = p.map_words(
+        [5, 1],
+        &cb,
+        views,
+        &mut pending,
+        |base, ops, values, second, result| {
+            assert_eq!(base, calls * 256);
+            calls += 1;
+            assert_eq!(
+                &ops[..4],
+                &[[184, cb[1][0]], [128, cb[1][1]], [184, 0x4000_0000], [0, 0]]
+            );
+            assert!(second.is_none());
+            assert_eq!(values[0], input[0]);
+            result.fill(0);
+            (base == 0).then_some(())
+        },
+    );
+    assert_eq!(calls, 2);
+    assert!(result.is_none());
+    assert_eq!(pending, [99; 321]);
+}
+
+fn apply_exchange(
+    ops: &[[u32; 2]; 8],
+    values: &[u32; 256],
+    second: Option<&[u32; 256]>,
+    result: &mut [u32; 256],
+) {
+    assert!(second.is_none());
+    assert_eq!(ops[1], [0, 0]);
+    for (v, &source) in result.iter_mut().zip(values) {
+        *v = match ops[0] {
+            [87, k] => source ^ k,
+            [30, k] => source.wrapping_add(k),
+            _ => panic!(),
+        };
+    }
+}
+
+#[test]
+fn sm5_structured_groups_exchange_neighbors_across_three_dimensions() {
+    let code = include_bytes!(env!("DEADOS_PAIR_CS50"));
+    let p = Compute::parse_for_level(code, 0xb000).unwrap();
+    assert_eq!(p.inputs[2], Some(2));
+    assert_eq!(p.output, Some(2));
+    let group = [0x0400009b, 4, 2, 2];
+    for (index, n) in [(1, 0), (1, 1), (2, 1024), (3, 65), (3, u32::MAX)] {
+        assert!(Compute::parse_for_level(&change_word(code, &group, index, n), 0xb000).is_err());
+    }
+    let input: [u32; 246] = core::array::from_fn(|i| i as u32 * 17);
+    let cb = [&[][..], &[33, 0x5a5a55aa][..]];
+    let views = [&[][..], &[], &input];
+    let mut output = [99; 256];
+    // A group with two local planes must accelerate even when the
+    // dispatch itself has just one group in Z.
+    let mut trial = [99; 128];
+    let mut calls = 0;
+    p.map_words(
+        [2, 2],
+        &cb,
+        views,
+        &mut trial,
+        |_, ops, values, second, result| {
+            apply_exchange(ops, values, second, result);
+            calls += 1;
+            Some(())
+        },
+    )
+    .expect("two local Z planes");
+    assert_eq!(calls, 2);
+    let mut inputs = [&[][..]; program::INPUTS];
+    inputs[2] = &input;
+    assert!(!p.valid_grid([65535; 3]));
+    assert!(!p.valid_grid([1, 1, 65536]));
+    assert!(p.valid_grid([65535, 65535, 0]));
+    p.dispatch_grid(
+        [2, 2, 2],
+        &cb,
+        inputs,
+        &mut output[..252],
+        |_, _| unreachable!(),
+    )
+    .unwrap();
+    for i in 0..126 {
+        let j = 2 * (i ^ 1);
+        assert_eq!(
+            output[i * 2],
+            input.get(j + 1).copied().unwrap_or(0) ^ 0x5a5a55aa
+        );
+        assert_eq!(output[i * 2 + 1], input.get(j).copied().unwrap_or(0) + 33);
+    }
+    assert_eq!(&output[252..], &[99; 4]);
+    assert_eq!(trial[..], output[..128]);
+    let mut device = [99; 256];
+    p.map_words(
+        [2, 2, 2],
+        &cb,
+        views,
+        &mut device[..252],
+        |_, ops, values, second, result| {
+            apply_exchange(ops, values, second, result);
+            Some(())
+        },
+    )
+    .unwrap();
+    assert_eq!(device, output);
+    for bad in [
+        change_word(code, &[0x80004302, 0x199983], 0, 0x80008302),
+        change_word(code, &[0x80004302, 0x199983], 1, 0x155543),
+    ] {
+        assert!(Compute::parse_for_level(&bad, 0xb000).is_err());
+    }
+}
+
+#[test]
+fn shared_word_tiles_respect_group_boundaries_and_discard_failed_planes() {
+    let code = include_bytes!(env!("DEADOS_PAIR_CS50"));
+    let exchange = [0x100022, 0, 0x2400a, 0x4001, 1];
+    let input: [u32; 640] = core::array::from_fn(|i| (i as u32).wrapping_mul(0x7abcd51));
+    let cb = [&[][..], &[33, 0x5a5a55aa][..]];
+    let mut views = [&[][..]; program::INPUTS];
+    views[2] = &input;
+    // Cross both local Z planes and Y rows. Five groups in Z require a
+    // short second packet for each component of the structured store.
+    for mask in [1, 4, 8, 15, 16] {
+        let blob = change_word(code, &exchange, 4, mask);
+        let p = Compute::parse_for_level(&blob, 0xb000).unwrap();
+        let mut out = [99; 640];
+        for groups in [[3, 2, 2], [2, 3, 2], [65535; 3], [0, 2, 2]] {
+            // The first two overlap rows or planes at the declared pitch.
+            assert!(
+                p.map_words(groups, &cb, views, &mut out, |_, _, _, _, _| panic!())
+                    .is_none()
+            );
+        }
+        let groups = [2, 2, 5];
+        if mask == 16 {
+            assert!(
+                p.map_words(groups, &cb, views, &mut out, |_, _, _, _, _| panic!())
+                    .is_none()
+            );
+            continue;
+        }
+        let mut expected = [99; 640];
+        p.dispatch_grid(groups, &cb, views, &mut expected, |_, _| unreachable!())
+            .unwrap();
+        for fail in [true, false] {
+            let mut calls = 0;
+            let done = p.map_words(
+                groups,
+                &cb,
+                views,
+                &mut out,
+                |base, ops, values, second, result| {
+                    assert_eq!(base, 256 * (calls % 2));
+                    calls += 1;
+                    apply_exchange(ops, values, second, result);
+                    (calls != 4 || !fail).then_some(())
+                },
+            );
+            assert_eq!(calls, 4);
+            assert_eq!(done.is_some(), !fail);
+            if fail {
+                assert_eq!(out, [99; 640]);
+            } else {
+                assert_eq!(out, expected);
+            }
+        }
     }
 }
 

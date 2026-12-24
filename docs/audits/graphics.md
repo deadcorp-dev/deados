@@ -736,6 +736,161 @@ requests, both slot reuse orders and the separate blit packet. The
 guests exercised real queue reuse. Out-of-order completions and stale
 replies were simulated in the host tests.
 
+### VirGL submission deadlines
+
+The first x64 Debian run of the [D3D12 compute probe](d3d12.md#three-dimensional-compute-on-virgl2)
+completed the compute checks. During a later draw, QEMU traced a
+376-byte context submission, fence `0x132` of type `0x207`, device
+reset and then the fence response. The guest reported a command timeout
+at `twelve_cb_done`. The trace establishes the order of those events.
+It cannot distinguish a slow renderer from host scheduling delays.
+
+[Virtio 1.2 section 5.7.6.5](https://docs.oasis-open.org/virtio/virtio/v1.2/virtio-v1.2.html)
+defines when a device may return a fenced command. DeadOS gives
+`SUBMIT_3D` two seconds to allow for shader compilation and execution.
+This local policy uses the same interval as the default
+[Windows GPU preemption timeout](https://learn.microsoft.com/en-us/windows-hardware/drivers/display/timeout-detection-and-recovery).
+DeadOS has no WDDM preemption here. A stalled synchronous submission
+can now block for an extra second. Other requests retain one second.
+
+Each chain keeps its publication timestamp even when the other chain
+completes. At expiry the [queue](../../kernel/src/drivers/virtgpu/queue.rs)
+checks the used index again in case a completion arrived between the
+first read and the clock sample. A published entry still needs the
+correct head, length and fence. An empty ring at expiry reports the
+fence, elapsed ticks, calibrated frequency and, for VirGL packets,
+the opcode. Only a valid completion or confirmed reset permits reuse.
+
+With 100 ticks per second the [regression](../../kernel/src/graphics/virtio/control.rs)
+originally timed out after 130 ticks. It now waits through tick 199
+and fails at 200, including across clock wrap and after another
+completion. The tests also check one-second transfers and controls,
+a late entry on the second read, invalid indices, short replies,
+wrong chains and stale fences. The kernel suite passed 841 tests
+with 18 ignored.
+
+On 2026-12-24 the delayed x64 checks used an unmodified QEMU in
+Debian WSL with TCG, GTK and Mesa llvmpipe. To delay a specific
+submission, send the `virtio_gpu_cmd_ctx_submit` trace to a 4 KiB
+pipe. Drain the first three records. The next 93 records occupy
+4,061 bytes. After the writer blocks on record 97 (376 bytes of
+context commands), hold the reader for the chosen interval and
+then drain it normally. The two vCPUs can also be descheduled.
+The host delay does not guarantee a particular guest observation.
+
+| Kernel | Host delay | Observed outcome |
+| --- | ---: | --- |
+| Previous | 1.30 s twice | One timeout at `twelve_cb_done`, one pass |
+| Updated | 1.30 s twice | Two passes, including all 640 by 360 displayed pixels |
+| Updated | 2.45 s | Timeout at `twelve_cb_done`, fence `0x134`, type `0x207` |
+
+The last run logged 4,724,146,602 ticks at 1,886,262,344 Hz. Both
+timed-out guests reported successful reset, exit status 1 and retired
+process mappings. Each successful run matched 616 of 617 Windows
+results and exited with status zero and retired mappings.
+
+The ordinary runs used kernel SHA-256
+`dd9fd395de052c9604a6617078d2abe7050f42c9d4cef632bce43f5cbad6b86a`
+and the unchanged [x64 and x86 runtimes](d3d12.md#three-dimensional-compute-on-virgl2).
+The probes and cached Windows 10.0.26300.10251 AMD64 results matched
+by binary hash and build at medium integrity (native x64 and WOW64).
+Direct3D 10 through 12 used WARP references. OpenGL used Intel Iris Xe
+32.0.101.7088. Each row gives the result per architecture on both
+Debian and Windows VirGL. The last column counts Debian transfers from
+compute resource `0x101` with matching submission and transfer fences.
+
+| Probe | Matched Windows | Remaining difference | Compute transfers |
+| --- | ---: | --- | ---: |
+| [Direct3D 10, 10.1 and 11](d3d11.md#virgl2-floating-point-compute) | 4,177 / 4,178 | Optional compute flag | 67 |
+| [Direct3D 12](d3d12.md#three-dimensional-compute-on-virgl2) | 616 / 617 | Fifth mip at width eight | 20 |
+| [OpenGL compute](ioquake3.md#opengl-compute-dispatch) | 31 / 32 | High-bit unsigned uniform query | 4 |
+
+The Direct3D 10 and 11 comparison checked fenced device readback.
+Debian also captured every client pixel after presentation for
+Direct3D 12 and OpenGL compute. The private verifier captured the
+GTK client via XWD. All 12,385 fenced commands in the six Debian
+traces had responses. Windows QEMU loaded virglrenderer and Intel's
+OpenGL driver. Its process 3D engine counter advanced in each run.
+This includes presentation and cannot isolate individual shaders.
+Debian exercised the virtual device with a software host renderer.
+
+Eight more x86 probes ran under Windows VirGL with the same kernel.
+The verifier checked each Windows result, device counters and process
+cleanup. QEMU loaded Intel's driver and its 3D counter advanced for
+each probe. The Direct3D 8, 9 and 9Ex differences were all the
+[spotlight inner cone](d3d11.md#direct3d-spotlights). Direct3D 9
+exercised device drawing and readback with composed presentation.
+
+| Probe | Matched Windows | Direct presents / presents |
+| --- | ---: | ---: |
+| [Direct3D 1](d3d11.md#original-direct3d-execute-buffers) | 73 / 73 | 1 / 1 |
+| [Direct3D 2](d3d11.md#windowed-direct3d-2) | 76 / 76 | 1 / 1 |
+| [Direct3D 3](d3d11.md#windowed-direct3d-3) | 127 / 127 | 1 / 1 |
+| [Direct3D 7](d3d11.md#windowed-direct3d-7) | 237 / 237 | 1 / 1 |
+| [Direct3D 8](d3d11.md#windowed-direct3d-8) | 150 / 151 | 1 / 1 |
+| [Direct3D 9](d3d11.md#mirror-once-addressing) | 750 / 751 | 0 / 2 |
+| [Direct3D 9Ex](d3d11.md#windowed-direct3d-9ex) | 201 / 202 | 2 / 2 |
+| [OpenGL multitexturing](ioquake3.md#fixed-function-multitexturing) | 65 / 65 | 1 / 1 |
+
+A separate VirtIO 2D BIOS run under concurrent load opened Run but
+timed out waiting for Gears to launch. With the other guests stopped,
+the unchanged image passed the BIOS and UEFI Gears interaction and
+shutdown checks. Both firmware types also passed low-memory fallback
+and Basic Display cursor checks. The original launch failure remains
+unexplained.
+
+### Cursor movement during a staged paint
+
+Gears passed the visible rotation, texture and cursor checks on Debian
+VirGL, then exceeded the verifier's limit of three input barriers.
+The previous kernel recorded seven. Two runs with the updated deadlines
+recorded eight and four. The trace included pairs of color transfers
+with a draw between them during rapid motion. These correspond to
+restoring the published client and rendering the pending paint for
+composition. Host scheduling changes how often input arrives during
+this interval.
+
+[Capturing a paint](../../kernel/src/process/direct.rs) only copies
+the next draw's inputs. The GPU still has the last published color.
+For the same owner, window and client rectangle, a moving cursor can
+use that color until `EndPaint` submits the new frame with the latest
+mask. Existing checks for desktop damage, capture, button transitions,
+dragging and pointer overflow still apply. Without a published color
+the cursor must stay clear of the pending paint.
+
+The [session regression](../../kernel/src/win32k/session/mod.rs)
+first failed when the cursor entered the pending client. It also
+checks leaving the client, moving without a published frame, pressing
+a button, changing the owner, window or region and finishing the paint.
+
+With the cursor change the kernel suite passed 842 tests with 18
+ignored. The new kernel's SHA-256 was
+`47f0aeed07fda25aad02e29a7571301e9a254cbc9651c9e625d24ac2c83be4b5`.
+The unmodified Gears executable ran under both firmware types on the
+same diskless image (SHA-256
+`9fc6c09f5b9cbcce1ffc98bffbbfb1e477b5138cfafe80ceae2d36debe8538e6`).
+The first UEFI capture expected a 1280 by 800 client in a 1024 by 768
+GTK window. Resizing the host window to the guest framebuffer let
+the same checks run. Neither run used external reference images.
+
+| Firmware | Retained motions | Input barriers | Submitted / retired frames | Fences / replies |
+| --- | ---: | ---: | ---: | ---: |
+| BIOS, 1024 by 768 | 116 | 0 | 341 / 341 | 1,412 / 1,412 |
+| UEFI, 1280 by 800 | 115 | 0 | 355 / 355 | 1,405 / 1,405 |
+
+Both runs passed animation, pause, rotation, cursor round trips,
+stationary and moving cursor overlap, texture and mipmap changes,
+exit and device reset. All geometry and texture handles retired.
+No frame or cursor work remained at shutdown. Other desktop operations
+still required nine color restores on BIOS and thirteen on UEFI.
+
+Four Windows VirGL runs repeated the earlier comparisons on this
+kernel. The x64 D3D12 probe matched 616 of 617 with 471 device draws
+and zero software draws. The x86 probes matched 201 of 202 for D3D9Ex,
+65 of 65 for OpenGL multitexturing and 31 of 32 for OpenGL compute.
+The individual differences were unchanged. All four recorded direct
+presents, host 3D engine activity and successful process cleanup.
+
 ### VirGL timing profile
 
 Use the optional `virgl-profile` kernel feature with the same Gears

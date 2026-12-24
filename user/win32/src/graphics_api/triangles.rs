@@ -1,4 +1,4 @@
-//! Shared x64 triangle transport. The kernel owns the VirGL context,
+//! Shared x86 and x64 triangle transport. The kernel owns the VirGL context,
 //! packets and shaders. Only WGL uses the optional retained list data.
 use deados_abi::graphics as op;
 use deados_softgl::{ListTexture, LitGroup};
@@ -45,8 +45,25 @@ fn submit(
         } else {
             (code, n)
         };
-        let ptr = groups.as_ptr() as u64;
-        request[n..n + 3].copy_from_slice(&[ptr as u32, (ptr >> 32) as u32, groups.len() as u32]);
+        // Preserve the shorter layout and shader for the common one-light
+        // case. The call captures these rows synchronously.
+        let mut compact = [[0; op::TRIANGLE_GROUP_WORDS]; op::TRIANGLE_GROUPS];
+        let mut count = groups.len() as u32;
+        let ptr = if groups
+            .iter()
+            .any(|g| g[op::TRIANGLE_GROUP_WORDS..].iter().any(|&v| v != 0))
+        {
+            count |= op::TRIANGLE_MULTI_LIGHT;
+            groups.as_ptr() as u64
+        } else if groups.len() == 1 {
+            groups.as_ptr() as u64
+        } else {
+            for (dst, src) in compact.iter_mut().zip(groups) {
+                dst.copy_from_slice(&src[..op::TRIANGLE_GROUP_WORDS]);
+            }
+            compact.as_ptr() as u64
+        };
+        request[n..n + 3].copy_from_slice(&[ptr as u32, (ptr >> 32) as u32, count]);
         crate::d3dkmt::call(code, &request[..n + 3]) == Ok(expected)
     };
     let Some(t) = texture else {

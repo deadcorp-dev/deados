@@ -1,4 +1,4 @@
-//! D3D11_TEXTURE_ADDRESS_MODE for a single axis of a Texture2D view.
+//! D3D11_TEXTURE_ADDRESS_MODE for a single axis of a texture view.
 //! Each tap is resolved separately. None selects the sampler's border color.
 const WRAP: u32 = 1;
 const MIRROR: u32 = 2;

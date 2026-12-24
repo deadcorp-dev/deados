@@ -10,6 +10,8 @@ use alloc::vec::Vec;
 mod color;
 pub(super) mod frames;
 mod sampler;
+#[cfg(target_arch = "x86")]
+pub(super) mod vertex7;
 use super::shader::Semantic;
 use super::*;
 use crate::Rect;
@@ -154,7 +156,7 @@ pub(super) fn vertex_count(kind: u32, count: u32) -> Option<usize> {
 fn vertex_layout(format: &Format, program: &shader::Program<true>, pixel: &Pixel) -> bool {
     let color = program.outputs[1];
     !format.pretransformed
-        && matches!(color, 0 | 15)
+        && (program.model3 || matches!(color, 0 | 15))
         && pixel
             .reads
             .iter()
@@ -219,6 +221,9 @@ unsafe fn programmable(
         let [r, g, b, a] = color;
         let c = if program.outputs[1] == 0 {
             [255.0; 4]
+        } else if program.model3 {
+            // COLOR0 is an ordinary floating-point interpolator in SM3.
+            [b, g, r, a].map(|x| x * 255.)
         } else {
             [b, g, r, a].map(|x| x.clamp(0.0, 1.0) * 255.0)
         };
@@ -234,6 +239,13 @@ unsafe fn programmable(
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Lighting {
+    Off,
+    Cpu,
+    Directional,
+}
+
 unsafe fn fetch(
     source: &Source,
     format: &Format,
@@ -241,6 +253,7 @@ unsafe fn fetch(
     index: usize,
     m: &Matrix,
     state: &device::State,
+    light: Lighting,
 ) -> Vertex {
     unsafe {
         let pos = source.attribute(index, format.position);
@@ -289,20 +302,31 @@ unsafe fn fetch(
             None => [0.0; 2],
         });
         let r = &state.render;
-        if format.pretransformed || (r[137] == 0 && r[28] == 0) {
+        if format.pretransformed || (light == Lighting::Off && r[28] == 0) {
             return Vertex { p, c, t, fog: 1. };
         }
         let world = &state.transforms[256].m;
         let pos = core::array::from_fn(|j| {
             x * world[0][j] + y * world[1][j] + z * world[2][j] + world[3][j]
         });
-        let c = if r[137] != 0 {
+        let c = if light != Lighting::Off {
             let normal = format.normal.map_or([0.; 3], |a| {
                 source
                     .attribute(index, a)
                     .cast::<[f32; 3]>()
                     .read_unaligned()
             });
+            if light == Lighting::Directional {
+                // In the device stream this attribute carries the normal.
+                // A fallback gathers the original inputs again with Cpu.
+                let [x, y, z] = normal;
+                return Vertex {
+                    p,
+                    c: [x, y, z, 0.],
+                    t,
+                    fog: 1.,
+                };
+            }
             let secondary = format.specular.map(|a| {
                 unpack(source.attribute(index, a).cast::<u32>().read_unaligned()).map(|x| x as f32)
             });
@@ -351,17 +375,10 @@ impl Stage {
     }
 }
 
-/// Validates one stage-0 operation. Supported operations match
+/// Validates one fixed-function operation. Supported operations match
 /// D3DCAPS9.TextureOpCaps; arguments are DIFFUSE, CURRENT, TEXTURE and
 /// TFACTOR with the COMPLEMENT and ALPHAREPLICATE modifiers.
-fn stage(
-    op: u32,
-    a1: u32,
-    a2: u32,
-    bound: bool,
-    op_error: i32,
-    arg_error: i32,
-) -> Result<Stage, i32> {
+fn stage(op: u32, a1: u32, a2: u32, op_error: i32, arg_error: i32) -> Result<Stage, i32> {
     if !matches!(op, 1..=8 | 10..=14 | 16) {
         return Err(op_error);
     }
@@ -373,14 +390,7 @@ fn stage(
     if (a1 & !0x30) > 3 || (a2 & !0x30) > 3 {
         return Err(arg_error);
     }
-    let stage = Stage { op, a1, a2 };
-    // A stage that reads a missing texture passes the current color
-    // through. Wine's fixed-function pipeline does the same, matching
-    // Windows drivers, and 2D presenters rely on it for untextured fills.
-    if stage.reads_texture() && !bound {
-        return Ok(PASS);
-    }
-    Ok(stage)
+    Ok(Stage { op, a1, a2 })
 }
 
 #[derive(Clone, Copy)]
@@ -398,8 +408,10 @@ pub(super) struct Pixel {
     shader: *const shader::Shader<false>,
     color: Stage,
     alpha: Stage,
+    second: Option<[Stage; 2]>,
     reads: [Option<shader::Read>; 2],
     samplers: [Sampler; 2],
+    fog: bool,
     encode: bool,
     factor: [i32; 4],
     test: Option<(u32, i32)>,
@@ -410,7 +422,7 @@ pub(super) struct Pixel {
 
 impl Pixel {
     fn precise(&self) -> bool {
-        !self.shader.is_null() || self.encode || self.samplers[0].decode
+        !self.shader.is_null() || self.second.is_some() || self.encode || self.samplers[0].decode
     }
 }
 
@@ -418,45 +430,69 @@ impl Pixel {
 /// depend on, as ValidateDevice reports them.
 pub(super) fn pixel_state(d: &Device) -> Result<Pixel, i32> {
     let (r, s) = (&d.state.render, &d.state.stage);
-    let texture = d.textures[0];
+    let mut stages = [[PASS; 2]; 2];
+    let mut second = None;
+    // SAFETY: the device owns the bound shaders throughout validation.
     let shader = unsafe { d.shader.as_ref() };
-    // A programmable stage replaces the fixed-function combiner.
-    if shader.is_none() && s[1][1] != 1 {
-        return Err(TOO_MANY_OPERATIONS);
-    }
-    let bound = !texture.is_null();
-    let (color, alpha) = if shader.is_some() || s[0][1] == 1 {
-        (PASS, PASS)
-    } else {
-        (
-            stage(
-                s[0][1],
-                s[0][2],
-                s[0][3],
-                bound,
-                COLOR_OPERATION,
-                COLOR_ARGUMENT,
-            )?,
-            stage(
-                s[0][4],
-                s[0][5],
-                s[0][6],
-                bound,
-                ALPHA_OPERATION,
-                ALPHA_ARGUMENT,
-            )?,
+    let vertex = unsafe { d.vertex_shader.as_ref() };
+    if vertex.is_some_and(|v| !v.value.bounded(&d.state.vertex_constants))
+        || shader.is_some_and(|p| !p.value.bounded(&d.state.constants))
+        || !shader::linked(
+            vertex.map(|v| &v.value),
+            shader.map(|p| &p.value),
+            d.software,
         )
-    };
-    if shader.is_none() && s[0][28] != 1 {
+    {
         return Err(INVALID);
     }
-    let reads = match shader {
-        Some(shader) => shader.value.reads,
-        None if color.reads_texture() || alpha.reads_texture() => {
-            [Some(shader::Read { slot: 0, coord: 0 }), None]
+    let mut reads = [None; 2];
+    if let Some(shader) = shader {
+        reads = shader.value.reads;
+    } else {
+        for (i, state) in s.iter().enumerate() {
+            // Disabling COLOROP terminates the cascade. Later state,
+            // including arguments and bound textures, is then irrelevant.
+            if state[1] == 1 {
+                break;
+            }
+            if i == stages.len() {
+                return Err(TOO_MANY_OPERATIONS);
+            }
+            if state[28] != 1 {
+                return Err(INVALID);
+            }
+            let color = stage(
+                state[1],
+                state[2],
+                state[3],
+                COLOR_OPERATION,
+                COLOR_ARGUMENT,
+            )?;
+            let mut alpha = stage(
+                state[4],
+                state[5],
+                state[6],
+                ALPHA_OPERATION,
+                ALPHA_ARGUMENT,
+            )?;
+            if d.textures[i].is_null() {
+                if color.reads_texture() {
+                    break;
+                }
+                if alpha.reads_texture() {
+                    alpha = PASS;
+                }
+            }
+            if color.reads_texture() || alpha.reads_texture() {
+                reads[i] = Some(shader::Read { slot: i, coord: i });
+            }
+            stages[i] = [color, alpha];
+            if i == 1 {
+                second = Some(stages[i]);
+            }
         }
-        None => [None; 2],
-    };
+    }
+    let [color, alpha] = stages[0];
     let mut samplers = [Sampler::default(); 2];
     for (i, read) in reads.iter().enumerate() {
         let Some(read) = read else { continue };
@@ -471,8 +507,10 @@ pub(super) fn pixel_state(d: &Device) -> Result<Pixel, i32> {
         }
         samplers[i] = Sampler::new(&d.state.sampler[read.slot])?;
     }
-    // Linear vertex fog only. No table fog, range fog or shader fog.
-    if r[28] != 0
+    // SM3 implements fog in the shaders. Other paths support linear
+    // vertex fog only, without table or range fog.
+    let fog = r[28] != 0 && !shader.is_some_and(|p| p.value.model3);
+    if fog
         && (r[35] != 0
             || r[140] != 3
             || r[48] != 0
@@ -526,6 +564,7 @@ pub(super) fn pixel_state(d: &Device) -> Result<Pixel, i32> {
     let copy = !samplers[0].decode
         && !encode
         && shader.is_none()
+        && second.is_none()
         && reads[0].is_some()
         && color.copies()
         && alpha.copies()
@@ -536,8 +575,10 @@ pub(super) fn pixel_state(d: &Device) -> Result<Pixel, i32> {
         shader: d.shader,
         color,
         alpha,
+        second,
         reads,
         samplers,
+        fog,
         encode,
         factor: unpack(r[60]),
         test,
@@ -779,7 +820,7 @@ impl Raster<'_> {
         y: usize,
         z: f32,
         ccw: bool,
-        diffuse: [i32; 4],
+        diffuse: [f32; 4],
         uv: Coordinates,
         selection: [Selection; 2],
     ) {
@@ -793,7 +834,7 @@ impl Raster<'_> {
         y: usize,
         z: f32,
         ccw: bool,
-        diffuse: [i32; 4],
+        diffuse: [f32; 4],
         uv: Coordinates,
         selection: [Selection; 2],
     ) {
@@ -815,7 +856,7 @@ impl Raster<'_> {
         });
         // SAFETY: this is the same clipped sample and retained draw state.
         unsafe {
-            self.shade_texel_inner::<DEPTH_TESTED>(x, y, z, ccw, diffuse, texel);
+            self.shade_texel_inner::<DEPTH_TESTED>(x, y, z, ccw, diffuse.map(channel), texel);
         }
     }
 
@@ -896,7 +937,7 @@ impl Raster<'_> {
         y: usize,
         z: f32,
         ccw: bool,
-        diffuse: [i32; 4],
+        diffuse: [f32; 4],
         samples: [[f32; 4]; 2],
     ) {
         unsafe { self.shade_color_inner::<false>(x, y, z, ccw, diffuse, samples) }
@@ -909,17 +950,25 @@ impl Raster<'_> {
         y: usize,
         z: f32,
         ccw: bool,
-        diffuse: [i32; 4],
+        diffuse: [f32; 4],
         samples: [[f32; 4]; 2],
     ) {
-        let diffuse = diffuse.map(|v| v as f32 / 255.);
+        // Interpolate before the shader, keeping fractional channels
+        // through its texture products. Only the byte combiner needs
+        // to round diffuse at the input.
         // SAFETY: the device lock pins both the shader and its constants.
-        let src = if let Some(shader) = unsafe { self.pixel.shader.as_ref() } {
+        let shader = unsafe { self.pixel.shader.as_ref() };
+        let diffuse = if shader.is_some_and(|p| p.value.model3) {
+            diffuse.map(|v| v / 255.)
+        } else {
+            diffuse.map(|v| (v / 255.).clamp(0., 1.))
+        };
+        let src = if let Some(shader) = shader {
             shader
                 .value
                 .shade_linear(unsafe { &*self.constants }, diffuse, samples)
         } else {
-            color::fixed(&self.pixel, diffuse, samples[0])
+            color::fixed(&self.pixel, diffuse, samples)
         };
         // SAFETY: the caller has clipped the sample to the target.
         unsafe { self.merge_color_inner::<DEPTH_TESTED>(x, y, z, ccw, src) }
@@ -1002,7 +1051,7 @@ impl Raster<'_> {
                 y as usize,
                 z,
                 false,
-                c.map(channel),
+                c,
                 t,
                 core::array::from_fn(|i| {
                     self.textures[i].map_or(Selection::default(), |t| {
@@ -1150,7 +1199,7 @@ impl Raster<'_> {
             dy[k] = ((fc[k] - fa[k]) * (bx - ax) - (fb[k] - fa[k]) * (cx - ax)) / det;
         }
 
-        let textured = self.pixel.reads[0].is_some();
+        let textured = self.pixel.reads.iter().any(Option::is_some);
         // The fixed-function combiner consumes byte-valued BGRA diffuse
         // samples. Keep combiner, alpha, depth and stencil state intact.
         if !perspective
@@ -1174,7 +1223,7 @@ impl Raster<'_> {
                     let Some([r, g, b, a]) = shaded.color(x as usize, y as usize) else {
                         continue;
                     };
-                    let diffuse = [b, g, r, a].map(|c| channel(c * 255.));
+                    let diffuse = [b, g, r, a].map(|c| c * 255.);
                     let z = fa[9] + dx[9] * (x as f32 - ax) + dy[9] * (y as f32 - ay);
                     // SAFETY: the same render-target clip and pinned
                     // pipeline state as the software span below.
@@ -1253,7 +1302,7 @@ impl Raster<'_> {
                 self.pixel.precise(),
             )
         };
-        let staged = if !textured || varying {
+        let staged = if textures[0].is_none() || varying {
             None
         } else if textures[1].is_some() {
             self.coverage
@@ -1311,9 +1360,9 @@ impl Raster<'_> {
                                 *self.target.add(y as usize * self.pitch + x as usize) =
                                     pack(texel) | self.force;
                             } else {
-                                let diffuse = flat.map(|v| v.map(channel)).unwrap_or_else(|| {
+                                let diffuse = flat.unwrap_or_else(|| {
                                     let w = if perspective { 1. / attribute(0) } else { 1. };
-                                    core::array::from_fn(|i| channel(attribute(i + 1) * w))
+                                    core::array::from_fn(|i| attribute(i + 1) * w)
                                 });
                                 if self.pixel.precise() {
                                     self.shade_color(
@@ -1336,7 +1385,7 @@ impl Raster<'_> {
                                     y as usize,
                                     attribute(9),
                                     area < 0,
-                                    diffuse,
+                                    diffuse.map(channel),
                                     texel,
                                 );
                             }
@@ -1347,7 +1396,6 @@ impl Raster<'_> {
             return;
         }
         let mask = self.coverage.tile(screen);
-        let flat_diffuse = flat.map(|color| color.map(channel));
         let early_depth = self.pixel.test.is_none() && self.depth.is_some();
         let has_tex1 = textures[1].is_some();
         let ccw = area < 0;
@@ -1406,20 +1454,12 @@ impl Raster<'_> {
                     {
                         continue;
                     }
-                    let inv = if perspective && (flat_diffuse.is_none() || textured) {
+                    let inv = if perspective && (flat.is_none() || textured) {
                         1.0 / g(0)
                     } else {
                         1.0
                     };
-                    let diffuse = match flat_diffuse {
-                        Some(color) => color,
-                        None => [
-                            channel(g(1) * inv),
-                            channel(g(2) * inv),
-                            channel(g(3) * inv),
-                            channel(g(4) * inv),
-                        ],
-                    };
+                    let diffuse = flat.unwrap_or_else(|| core::array::from_fn(|i| g(i + 1) * inv));
                     let uv: Coordinates = if textured {
                         [
                             [g(5) * inv, g(6) * inv],
@@ -1503,8 +1543,21 @@ pub(super) unsafe fn draw(
     this: *mut Device,
     kind: u32,
     count: u32,
+    source: Source,
+    instances: usize,
+) -> i32 {
+    unsafe { draw_with_format(this, kind, count, source, instances, None) }
+}
+
+// D3D7 buffers and strided arrays supply a per-draw layout without
+// changing the implicit D3D8/9 stream bindings or vertex declaration.
+unsafe fn draw_with_format(
+    this: *mut Device,
+    kind: u32,
+    count: u32,
     mut source: Source,
     instances: usize,
+    supplied: Option<(&Format, bool)>,
 ) -> i32 {
     let Some(needed) = vertex_count(kind, count) else {
         return INVALID;
@@ -1543,17 +1596,20 @@ pub(super) unsafe fn draw(
                 return INVALID;
             }
         }
-        let textures = bindings.map(|binding| binding.map(|ptr| &*ptr));
         let d = &*this;
         let sets = pixel.reads.map(|read| match read {
             Some(r) if d.vertex_shader.is_null() => d.state.stage[r.coord][11] as usize,
             Some(r) => r.coord,
             None => 0,
         });
-        let Some(decl) = d.declaration.as_ref() else {
-            return INVALID;
+        let (format, allow_light) = match supplied {
+            Some(pair) => pair,
+            None => match d.declaration.as_ref() {
+                Some(decl) => (&decl.value.format, true),
+                None => return INVALID,
+            },
         };
-        let format = &decl.value.format;
+        let light = allow_light && d.state.render[137] != 0;
         if format.sizes[format.position.stream] == 0
             || format
                 .sizes
@@ -1571,7 +1627,7 @@ pub(super) unsafe fn draw(
             return INVALID;
         }
         let r = &d.state.render;
-        if (r[28] != 0 && (kind < 4 || format.pretransformed))
+        if (pixel.fog && (kind < 4 || format.pretransformed))
             || (kind == 1 && (r[156] != 0 || r[157] != 0))
         {
             return INVALID;
@@ -1584,14 +1640,21 @@ pub(super) unsafe fn draw(
             multiply(&multiply(&t[256], &t[2]), &t[3])
         };
         let v = d.state.viewport;
-        let transform_uv = vertex.is_none()
-            && !format.pretransformed
-            && pixel.reads[0].is_some()
-            && d.state.stage[0][24] == 2;
-        if transform_uv && !matches!(format.texture.get(sets[0]), Some(Some((_, 2)))) {
-            return INVALID;
+        // A sampler slot need not equal its coordinate register. Apply
+        // each fixed vertex transform to the selected set for that read.
+        let mut transforms = [None; 2];
+        if vertex.is_none() && !format.pretransformed {
+            for (i, read) in pixel.reads.iter().enumerate() {
+                if let Some(read) = read
+                    && d.state.stage[read.coord][24] == 2
+                {
+                    if !matches!(format.texture.get(sets[i]), Some(Some((_, 2)))) {
+                        return INVALID;
+                    }
+                    transforms[i] = Some(&t[16 + read.coord].m);
+                }
+            }
         }
-        let uv = &t[16].m;
         let mut vertices = core::mem::take(&mut (*this).scratch);
         vertices.clear();
         if vertices.try_reserve(needed).is_err() {
@@ -1602,7 +1665,8 @@ pub(super) unsafe fn draw(
         // draw order and limiting scratch storage to one sequence.
         // Copies of the raw device pointer and the read-only inputs, so
         // device and CPU rasterization can borrow the device meanwhile.
-        let gather = move |source: &Source, vertices: &mut Vec<Vertex>| -> bool {
+        let ordinary = if light { Lighting::Cpu } else { Lighting::Off };
+        let gather = move |source: &Source, vertices: &mut Vec<Vertex>, mode: Lighting| -> bool {
             vertices.clear();
             for i in 0..needed {
                 let index = if source.indices.is_null() {
@@ -1626,12 +1690,16 @@ pub(super) unsafe fn draw(
                         sets,
                     ),
                     None => {
-                        let mut v = fetch(source, format, sets, index, &matrix, &(*this).state);
-                        if transform_uv {
-                            // Two-component input is extended to (u, v, 1, 0).
-                            let [u, t] = v.t[0];
-                            v.t[0] =
-                                core::array::from_fn(|j| u * uv[0][j] + t * uv[1][j] + uv[2][j]);
+                        let mut v =
+                            fetch(source, format, sets, index, &matrix, &(*this).state, mode);
+                        for (coord, transform) in v.t.iter_mut().zip(transforms) {
+                            if let Some(uv) = transform {
+                                // Two-component input extends to (u, v, 1, 0).
+                                let [u, t] = *coord;
+                                *coord = core::array::from_fn(|j| {
+                                    u * uv[0][j] + t * uv[1][j] + uv[2][j]
+                                });
+                            }
                         }
                         v
                     }
@@ -1641,18 +1709,42 @@ pub(super) unsafe fn draw(
         };
         let drawn = clip[0] < clip[2] && clip[1] < clip[3];
         let mut first = 0;
+        if drawn {
+            (*Level::resource((*this).target)).frame = None;
+        }
         if drawn
             && let Some(mut plan) =
-                frames::plan(d, &pixel, format.pretransformed, kind, clip, bindings[0])
+                frames::plan(d, &pixel, format.pretransformed, kind, clip, bindings)
             && frames::begin(&mut *this, &mut plan)
         {
+            let lights = if light && vertex.is_none() && format.normal.is_some() {
+                plan.directional(
+                    &(*this).state,
+                    format.diffuse.is_some(),
+                    format.specular.is_some(),
+                )
+            } else {
+                None
+            };
+            let mode = if lights.is_some() {
+                Lighting::Directional
+            } else {
+                ordinary
+            };
             while first < instances {
                 source.instance = first;
-                if !gather(&source, &mut vertices) {
+                if !gather(&source, &mut vertices, mode) {
                     (*this).scratch = vertices;
                     return INVALID;
                 }
-                if !frames::draw(&mut *this, &plan, kind, count as usize, &vertices) {
+                if !frames::draw(
+                    &mut *this,
+                    &plan,
+                    kind,
+                    count as usize,
+                    &vertices,
+                    lights.as_ref(),
+                ) {
                     break;
                 }
                 first += 1;
@@ -1663,8 +1755,24 @@ pub(super) unsafe fn draw(
             (*this).scratch = vertices;
             return OK;
         }
-        if drawn {
-            frames::demote(&mut *this);
+        if drawn
+            && (!frames::demote(&mut *this)
+                || bindings
+                    .into_iter()
+                    .zip(pixel.samplers)
+                    .any(|(binding, sampler)| {
+                        binding.is_some_and(|texture| {
+                            let levels = if sampler.mip == 0 {
+                                1
+                            } else {
+                                (*texture).last() + 1
+                            };
+                            !(*texture).snapshot_levels(levels)
+                        })
+                    }))
+        {
+            (*this).scratch = vertices;
+            return DEVICE_LOST;
         }
         // The depth attachment is a separate, non-texturable resource
         // held by the device lock for the entire draw.
@@ -1683,7 +1791,7 @@ pub(super) unsafe fn draw(
         let mut raster = Raster {
             constants: &raw const (*this).state.constants,
             depth,
-            fog_color: (r[28] != 0).then(|| unpack(r[34])),
+            fog_color: pixel.fog.then(|| unpack(r[34])),
             fog_plane: [1., 0., 0.],
             z_range: [v.min_z, v.max_z - v.min_z],
             coverage: &mut (*this).coverage,
@@ -1698,13 +1806,13 @@ pub(super) unsafe fn draw(
             cull: r[22],
             flat: r[9] == 1,
             last_pixel: r[16] != 0,
-            textures,
+            textures: bindings.map(|binding| binding.map(|ptr| &*ptr)),
             pixel,
         };
 
         for instance in first..instances {
             source.instance = instance;
-            if !gather(&source, &mut vertices) {
+            if !gather(&source, &mut vertices, ordinary) {
                 (*this).scratch = vertices;
                 return INVALID;
             }
@@ -1741,6 +1849,9 @@ pub(super) unsafe fn clear(
             return INVALID;
         }
         let clip = bounds(&*this, &*image);
+        if flags & 1 != 0 {
+            (*Level::resource((*this).target)).frame = None;
+        }
         let mut areas = Vec::new();
         if areas.try_reserve(count.max(1) as usize).is_ok() {
             let mut add = |r: [i32; 4]| {
@@ -1765,12 +1876,14 @@ pub(super) unsafe fn clear(
             if areas.is_empty() {
                 return OK;
             }
-            if frames::clear(&mut *this, &areas, flags, color, z) {
-                (*image).changed = true;
+            if frames::clear(&mut *this, &areas, flags, color, z, stencil) {
+                (*image).changed |= flags & 1 != 0;
                 return OK;
             }
         }
-        frames::demote(&mut *this);
+        if !frames::demote(&mut *this) {
+            return DEVICE_LOST;
+        }
         let image = &mut *image;
         let mut attachment = if flags & 6 != 0 {
             if (*this).depth.is_null() {

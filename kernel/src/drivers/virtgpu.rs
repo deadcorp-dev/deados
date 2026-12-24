@@ -444,6 +444,41 @@ impl Gpu {
         Ok(())
     }
 
+    pub(crate) fn publish_frame(
+        &mut self,
+        memory: &mut PhysicalMemory<'_>,
+        owner: u32,
+        surface: u32,
+        dst: Region,
+        mask: Option<CursorMask>,
+    ) -> Result<(), Error> {
+        let slot = self
+            .frames
+            .as_ref()
+            .ok_or(Error::InvalidHandle)?
+            .present_slot(owner, surface, (dst.width, dst.height))?;
+        if !self.direct_ready() || !self.service_present(true) {
+            return Err(Error::Lost);
+        }
+        let renderer = self.renderer.as_mut().ok_or(Error::Unsupported)?;
+        // An unavailable snapshot is a recoverable fallback. Once a command
+        // reaches the device, a failed fence requires reset before reuse.
+        let snapshot = renderer.reserve_snapshot(memory, dst, self.full)?;
+        if let Err(reason) =
+            renderer.publish_frame(&mut self.queue, slot, dst, self.full, mask, snapshot)
+        {
+            renderer.target.invalidate();
+            self.failed = true;
+            let reset = self.queue.reset();
+            let _ = writeln!(
+                Serial::emergency(),
+                "deados: VirGL frame present failed: {reason}, reset={reset}"
+            );
+            return Err(Error::Lost);
+        }
+        Ok(())
+    }
+
     pub(crate) fn present_client(
         &mut self,
         count: usize,
@@ -550,6 +585,21 @@ impl Gpu {
         }
     }
 
+    pub(crate) fn compute_ready(&mut self, memory: &mut PhysicalMemory<'_>) -> Result<bool, Error> {
+        self.run_frame(memory, |frames, queue, _| frames.compute_ready(queue))
+    }
+
+    pub(crate) fn compute_words(
+        &mut self,
+        memory: &mut PhysicalMemory<'_>,
+        tile: &deados_kernel::graphics::virtio::virgl::frame::compute::Tile<'_>,
+        output: &mut [u32; 256],
+    ) -> Result<u32, Error> {
+        self.run_frame(memory, |frames, queue, memory| {
+            frames.transform(queue, memory, tile, output)
+        })
+    }
+
     pub(crate) fn frame_staging(
         &mut self,
         memory: &mut PhysicalMemory<'_>,
@@ -564,8 +614,11 @@ impl Gpu {
         owner: u32,
         width: u32,
         height: u32,
+        depth: deados_abi::graphics::frame::DepthFormat,
     ) -> Result<u32, Error> {
-        self.run_frame(memory, |f, q, m| f.create_surface(q, m, owner, width, height))
+        self.run_frame(memory, |f, q, m| {
+            f.create_surface(q, m, owner, width, height, depth)
+        })
     }
 
     pub(crate) fn frame_release_surface(
@@ -577,17 +630,33 @@ impl Gpu {
         self.run_frame(memory, |f, q, m| f.release_surface(Some(q), m, owner, id))
     }
 
+    pub(crate) fn frame_copy_color(
+        &mut self,
+        memory: &mut PhysicalMemory<'_>,
+        owner: u32,
+        source: u32,
+        rect: [u32; 4],
+        destination: Option<[u32; 3]>,
+    ) -> Result<u32, Error> {
+        self.run_frame(memory, |f, q, _| {
+            f.copy_color(q, owner, source, rect, destination)
+        })
+    }
+
     pub(crate) fn frame_create_texture(
         &mut self,
         memory: &mut PhysicalMemory<'_>,
         owner: u32,
         size: [u32; 3],
+        format: deados_abi::graphics::frame::TextureFormat,
     ) -> Result<u32, Error> {
         let [w, h, levels] = size;
-        self.run_frame(memory, |f, q, _| f.create_texture(q, owner, w, h, levels))
+        self.run_frame(memory, |f, q, _| {
+            f.create_texture(q, owner, w, h, levels, format)
+        })
     }
 
-    /// Width, height and staged rows per chunk of one level.
+    /// Words per row, height and staged rows per chunk of one level.
     pub(crate) fn frame_texture_level(
         &mut self,
         memory: &mut PhysicalMemory<'_>,
@@ -638,7 +707,12 @@ impl Gpu {
         plane: u32,
     ) -> Result<&mut [u8], Error> {
         self.frames_ready(memory)?;
-        match self.frames.as_mut().unwrap().write_target(owner, surface, plane) {
+        match self
+            .frames
+            .as_mut()
+            .unwrap()
+            .write_target(owner, surface, plane)
+        {
             Ok(bytes) => Ok(bytes),
             Err(frame::Fault::Request(error)) => Err(error),
             Err(frame::Fault::Device(_)) => Err(Error::Lost),

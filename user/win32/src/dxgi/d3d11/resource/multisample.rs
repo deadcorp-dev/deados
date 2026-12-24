@@ -53,7 +53,7 @@ pub(super) fn validate(t: TextureDesc, initial: bool) -> Result<(), i32> {
     Ok(())
 }
 
-fn average(samples: &[u32], format: u32) -> u32 {
+pub(super) fn average(samples: &[u32], format: u32) -> u32 {
     if format == RG16_FLOAT {
         return float::average_rg16(samples);
     }

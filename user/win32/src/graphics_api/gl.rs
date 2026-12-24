@@ -3,18 +3,6 @@ pub(super) use super::wgl::command;
 use super::wgl::{current, resize};
 use deados_softgl::Command;
 mod legacy;
-unsafe fn vector(name: u32, supported: u32, p: *const f32, cmd: impl FnOnce([f32; 4]) -> Command) {
-    current(|c, s| {
-        // Other parameter names can describe shorter vectors.
-        if name != supported {
-            c.error(0x500)
-        } else if p.is_null() {
-            c.error(0x501)
-        } else {
-            c.submit(s, cmd(unsafe { p.cast::<[f32; 4]>().read_unaligned() }))
-        }
-    })
-}
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn glClear(mask: u32) {
     command(Command::Clear(mask))
@@ -24,24 +12,12 @@ pub unsafe extern "system" fn glClearColor(r: f32, g: f32, b: f32, alpha: f32) {
     command(Command::ClearRgba([r, g, b, alpha]))
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
-pub unsafe extern "system" fn glColor3f(r: f32, g: f32, b: f32) {
-    command(Command::Color([r, g, b]))
-}
-#[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn glBegin(mode: u32) {
     command(Command::Begin(mode))
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn glEnd() {
     command(Command::End)
-}
-#[cfg_attr(feature = "exports", unsafe(no_mangle))]
-pub unsafe extern "system" fn glNormal3f(x: f32, y: f32, z: f32) {
-    command(Command::Normal([x, y, z]))
-}
-#[cfg_attr(feature = "exports", unsafe(no_mangle))]
-pub unsafe extern "system" fn glVertex3f(x: f32, y: f32, z: f32) {
-    command(Command::Vertex([x, y, z]))
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn glTranslatef(x: f32, y: f32, z: f32) {
@@ -88,21 +64,26 @@ pub unsafe extern "system" fn glCallList(id: u32) {
     command(Command::Call(id))
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn glListBase(base: u32) {
+    command(Command::ListBase(base))
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn glCallLists(n: i32, kind: u32, lists: *const u8) {
+    // SAFETY: the client supplies n offsets of the selected type.
+    super::wgl::grouped(|c, s| unsafe { c.call_lists(s, n, kind, lists) })
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn glViewport(x: i32, y: i32, w: i32, h: i32) {
     resize();
     command(Command::Viewport([x, y, w, h]))
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
-pub unsafe extern "system" fn glLightfv(light: u32, name: u32, p: *const f32) {
-    unsafe { vector(name, 0x1203, p, |v| Command::Light(light, name, v)) }
-}
-#[cfg_attr(feature = "exports", unsafe(no_mangle))]
-pub unsafe extern "system" fn glMaterialfv(face: u32, name: u32, p: *const f32) {
-    unsafe { vector(name, 0x1602, p, |v| Command::Material(face, name, v)) }
-}
-#[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn glGenLists(count: i32) -> u32 {
     current(|c, _| c.gen_lists(count))
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn glIsList(id: u32) -> u8 {
+    current(|c, _| c.is_list(id) as u8)
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn glNewList(id: u32, mode: u32) {
@@ -133,7 +114,9 @@ pub unsafe extern "system" fn glGetString(name: u32) -> *const u8 {
                 .as_ptr()
                 .cast(),
             0x8b8c => c"1.20 DeadOS experimental subset".as_ptr().cast(),
-            0x1f03 => c"".as_ptr().cast(),
+            0x1f03 => c"GL_ARB_multitexture GL_ARB_transpose_matrix"
+                .as_ptr()
+                .cast(),
             _ => {
                 c.error(0x500);
                 core::ptr::null()

@@ -25,12 +25,23 @@ pub(super) fn pack(color: Color, encoded: bool) -> u32 {
     }))
 }
 
-pub(super) fn fixed(p: &Pixel, diffuse: Color, texel: Color) -> Color {
+pub(super) fn fixed(p: &Pixel, diffuse: Color, samples: [Color; 2]) -> Color {
+    let first = cascade(p, [p.color, p.alpha], diffuse, diffuse, samples[0]);
+    match p.second {
+        Some(ops) => cascade(p, ops, diffuse, first, samples[1]),
+        None => first,
+    }
+}
+
+// Both operations read the previous stage before either writes CURRENT.
+// Clamp each result, keeping the intermediate channels in linear light.
+fn cascade(p: &Pixel, ops: [Stage; 2], diffuse: Color, current: Color, texel: Color) -> Color {
     let factor = p.factor.map(|v| v as f32 / 255.);
     let stage = |s: Stage, i: usize| {
         let argument = |arg: u32| {
             let v = match arg & 15 {
-                0 | 1 => diffuse,
+                0 => diffuse,
+                1 => current,
                 2 => texel,
                 _ => factor,
             };
@@ -57,6 +68,7 @@ pub(super) fn fixed(p: &Pixel, diffuse: Color, texel: Color) -> Color {
                 let t = match s.op {
                     13 => texel[3],
                     14 => factor[3],
+                    16 => current[3],
                     _ => diffuse[3],
                 };
                 b + (a - b) * t
@@ -64,7 +76,7 @@ pub(super) fn fixed(p: &Pixel, diffuse: Color, texel: Color) -> Color {
         }
         .clamp(0., 1.)
     };
-    core::array::from_fn(|i| stage(if i == 3 { p.alpha } else { p.color }, i))
+    core::array::from_fn(|i| stage(ops[usize::from(i == 3)], i))
 }
 
 fn blend(b: Blend, src: Color, dst: Color) -> Color {

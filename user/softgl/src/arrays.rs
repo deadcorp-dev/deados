@@ -1,6 +1,28 @@
 //! Client pointers remain borrowed until replaced. Dereference only at the
 //! unsafe draw boundary. Display lists record values, never borrowed pointers.
-use super::{Command, Context, INVALID_ENUM, INVALID_OPERATION, INVALID_VALUE, Surface};
+use super::{
+    Command, Context, FIXED_UNITS, INVALID_ENUM, INVALID_OPERATION, INVALID_VALUE, Surface,
+};
+/// Offsets belong to one subdraw, independent of the bound vertex array.
+#[derive(Clone, Copy)]
+pub struct DrawParameters {
+    pub instances: i32,
+    pub base_vertex: i32,
+    pub base_instance: u32,
+    pub draw_id: u32,
+}
+
+impl Default for DrawParameters {
+    fn default() -> Self {
+        Self {
+            instances: 1,
+            base_vertex: 0,
+            base_instance: 0,
+            draw_id: 0,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Default)]
 pub(super) struct Array {
     pub enabled: bool,
@@ -10,12 +32,14 @@ pub(super) struct Array {
     count: usize,
     stride: usize,
 }
-pub(super) fn slot(name: u32) -> Option<usize> {
+// Position, color, normal, followed by one array per coordinate set.
+const COORD: usize = 3;
+pub(super) fn slot(name: u32, client_unit: usize) -> Option<usize> {
     match name {
         0x8074 => Some(0),
         0x8076 => Some(1),
-        0x8078 => Some(2),
-        0x8075 => Some(3),
+        0x8078 => Some(COORD + client_unit),
+        0x8075 => Some(2),
         _ => None,
     }
 }
@@ -29,8 +53,16 @@ fn width(kind: u32) -> usize {
     }
 }
 impl Array {
+    fn step(self) -> usize {
+        if self.stride == 0 {
+            width(self.kind) * self.count
+        } else {
+            self.stride
+        }
+    }
+
     unsafe fn fetch(self, i: usize, normalized: bool) -> Option<[f32; 4]> {
-        let at = i.checked_mul(self.stride)?;
+        let at = i.checked_mul(self.step())?;
         let step = width(self.kind);
         if self.ptr.is_null() || at.checked_add(step * self.count)? > isize::MAX as usize {
             return None;
@@ -59,11 +91,127 @@ impl Array {
     }
 }
 impl Context {
+    pub fn client_active_texture(&mut self, unit: u32) {
+        if !self.outside() {
+            return;
+        }
+        let index = unit.wrapping_sub(0x84c0) as usize;
+        if index >= FIXED_UNITS {
+            return self.error(INVALID_ENUM);
+        }
+        self.client_unit = index;
+    }
+
+    pub(super) fn array_query(&self, name: u32) -> i32 {
+        let slot = match name {
+            0x807a..=0x807c | 0x8896 => 0,
+            0x807e..=0x807f | 0x8897 => 2,
+            0x8081..=0x8083 | 0x8898 => 1,
+            0x8088..=0x808a | 0x889a => COORD + self.client_unit,
+            _ => unreachable!(),
+        };
+        let a = self.buffers.active.fixed[slot];
+        match name {
+            0x807a | 0x8081 | 0x8088 => {
+                if a.count == 0 {
+                    4
+                } else {
+                    a.count as i32
+                }
+            }
+            0x807b | 0x807e | 0x8082 | 0x8089 => {
+                if a.kind == 0 {
+                    0x1406
+                } else {
+                    a.kind as i32
+                }
+            }
+            0x807c | 0x807f | 0x8083 | 0x808a => a.stride as i32,
+            _ => self.buffers.name(a.buffer) as i32,
+        }
+    }
+
+    /// The fields are stored in texture, color, normal, position order.
+    /// Only the selected client texture unit participates. Disabled
+    /// arrays keep both their pointer and their buffer reference.
+    pub fn interleaved_arrays(&mut self, format: u32, stride: i32, ptr: *const u8) {
+        if !self.outside() {
+            return;
+        }
+        let counts: [usize; 4] = match format {
+            0x2a20 => [0, 0, 0, 2], // V2F
+            0x2a21 => [0, 0, 0, 3], // V3F
+            0x2a22 => [0, 4, 0, 2], // C4UB_V2F
+            0x2a23 => [0, 4, 0, 3], // C4UB_V3F
+            0x2a24 => [0, 3, 0, 3], // C3F_V3F
+            0x2a25 => [0, 0, 3, 3], // N3F_V3F
+            0x2a26 => [0, 4, 3, 3], // C4F_N3F_V3F
+            0x2a27 => [2, 0, 0, 3], // T2F_V3F
+            0x2a28 => [4, 0, 0, 4], // T4F_V4F
+            0x2a29 => [2, 4, 0, 3], // T2F_C4UB_V3F
+            0x2a2a => [2, 3, 0, 3], // T2F_C3F_V3F
+            0x2a2b => [2, 0, 3, 3], // T2F_N3F_V3F
+            0x2a2c => [2, 4, 3, 3], // T2F_C4F_N3F_V3F
+            0x2a2d => [4, 4, 3, 4], // T4F_C4F_N3F_V4F
+            _ => return self.error(INVALID_ENUM),
+        };
+        if stride < 0 {
+            return self.error(INVALID_VALUE);
+        }
+        let bytes = matches!(format, 0x2a22 | 0x2a23 | 0x2a29);
+        let slots = [COORD + self.client_unit, 1, 2, 0];
+        let mut arrays = slots.map(|i| self.buffers.active.fixed[i]);
+        let mut offset = 0;
+        for (i, a) in arrays.iter_mut().enumerate() {
+            a.enabled = counts[i] != 0;
+            if a.enabled {
+                // Buffer offsets are encoded as pointers. Do not require
+                // live client memory until the draw actually fetches it.
+                if (ptr as usize).checked_add(offset).is_none() {
+                    return self.error(INVALID_OPERATION);
+                }
+                a.ptr = ptr.wrapping_add(offset);
+                if !self.buffers.accepts_pointer(a.ptr) {
+                    return self.error(INVALID_OPERATION);
+                }
+                a.buffer = self.buffers.array;
+                a.count = counts[i];
+                a.kind = if i == 1 && bytes { 0x1401 } else { 0x1406 };
+                offset += a.count * width(a.kind);
+            }
+        }
+        // Validate the entire record before replacing any live binding.
+        for (slot, mut a) in slots.into_iter().zip(arrays) {
+            if a.enabled {
+                a.stride = if stride == 0 { offset } else { stride as usize };
+            }
+            let old = core::mem::replace(&mut self.buffers.active.fixed[slot], a);
+            self.buffers.release_deleted(old.buffer);
+        }
+    }
+
+    pub fn array_pointer(&mut self, name: u32) -> Option<*const u8> {
+        if !self.outside() {
+            return None;
+        }
+        let i = match name {
+            0x808e => 0,
+            0x8090 => 1,
+            0x808f => 2,
+            0x8092 => COORD + self.client_unit,
+            _ => {
+                self.error(INVALID_ENUM);
+                return None;
+            }
+        };
+        Some(self.buffers.active.fixed[i].ptr)
+    }
+
     pub fn client(&mut self, name: u32, enabled: bool) {
         if !self.outside() {
             return;
         }
-        let Some(i) = slot(name) else {
+        let Some(i) = slot(name, self.client_unit) else {
             return self.error(INVALID_ENUM);
         };
         self.buffers.active.fixed[i].enabled = enabled;
@@ -72,16 +220,22 @@ impl Context {
         if !self.outside() {
             return;
         }
-        let Some(i) = slot(name) else {
+        let Some(i) = slot(name, self.client_unit) else {
             return self.error(INVALID_ENUM);
         };
-        if stride < 0 || !([2, 3, 1, 3][i]..=[4, 4, 4, 3][i]).contains(&size) {
+        let sizes = match i {
+            0 => 2..=4,
+            1 => 3..=4,
+            2 => 3..=3,
+            _ => 1..=4,
+        };
+        if stride < 0 || !sizes.contains(&size) {
             return self.error(INVALID_VALUE);
         }
         if width(kind) == 0
             || i != 1
                 && !matches!(kind, 0x1402 | 0x1404 | 0x1406 | 0x140a)
-                && !(i == 3 && kind == 0x1400)
+                && !(i == 2 && kind == 0x1400)
         {
             return self.error(INVALID_ENUM);
         }
@@ -95,32 +249,29 @@ impl Context {
             count: size as usize,
             kind,
             enabled: self.buffers.active.fixed[i].enabled,
-            stride: if stride == 0 {
-                width(kind) * size as usize
-            } else {
-                stride as usize
-            },
+            stride: stride as usize,
         };
         self.buffers.release_deleted(old);
     }
     /// # Safety
     /// All enabled arrays must contain a live, initialized element at i.
     pub unsafe fn element(&mut self, s: &mut Surface, i: usize) {
-        for j in [1, 2, 3, 0] {
+        for j in (1..COORD + FIXED_UNITS).chain([0]) {
             let a = self.buffers.active.fixed[j];
             if !a.enabled {
                 continue;
             }
-            let Some(v) = (unsafe { self.buffers.read(a, i, j == 1 || j == 3) }) else {
+            let Some(v) = (unsafe { self.buffers.read(a, i, j == 1 || j == 2) }) else {
                 return self.error(INVALID_OPERATION);
             };
             self.submit(
                 s,
                 match j {
                     1 => Command::Rgba(v),
-                    2 => Command::Tex(v),
-                    3 => Command::Normal([v[0], v[1], v[2]]),
-                    _ => Command::Position(v),
+                    2 => Command::Normal([v[0], v[1], v[2]]),
+                    0 => Command::Position(v),
+                    COORD => Command::Tex(v),
+                    _ => Command::MultiTex(0x84c0 + (j - COORD) as u32, v),
                 },
             )
         }
@@ -152,10 +303,39 @@ impl Context {
         indices: Option<(u32, *const u8)>,
         instances: i32,
     ) {
+        // SAFETY: this entry point uses zero offsets for all arrays.
+        unsafe {
+            self.draw_with(
+                s,
+                mode,
+                first,
+                count,
+                indices,
+                DrawParameters {
+                    instances,
+                    ..Default::default()
+                },
+            )
+        }
+    }
+
+    /// # Safety
+    /// As for draw_instanced, including the base offset in each client
+    /// array. The index stream itself is read without a base offset.
+    pub unsafe fn draw_with(
+        &mut self,
+        s: &mut Surface,
+        mode: u32,
+        first: i32,
+        count: i32,
+        indices: Option<(u32, *const u8)>,
+        params: DrawParameters,
+    ) {
+        let instances = params.instances;
         if self.targets.draw != 0 && !s.offscreen() && self.recording.is_none() {
             // SAFETY: this synchronous call changes only the destination.
             return self.with_target(s, crate::framebuffer::Access::Draw, |c, target| unsafe {
-                c.draw_instanced(target, mode, first, count, indices, instances)
+                c.draw_with(target, mode, first, count, indices, params)
             });
         }
         if !self.outside() || self.recording.as_ref().is_some_and(|l| l.inside) {
@@ -174,19 +354,26 @@ impl Context {
             return;
         }
         // Reject the entire draw before fetching the first vertex.
-        if self.buffers.active.inputs().any(|a| {
-            a.enabled && a.buffer != 0 && self.buffers.objects[a.buffer - 1].mapping.is_some()
-        }) {
+        if self
+            .buffers
+            .active
+            .enabled_sources()
+            .any(|slot| slot != 0 && self.buffers.objects[slot - 1].busy())
+        {
             return self.error(INVALID_OPERATION);
         }
         if self.programs.capturing.is_some()
             && (self
                 .buffers
                 .active
-                .inputs()
-                .any(|a| a.enabled && self.buffers.capture.references(a.buffer))
+                .enabled_sources()
+                .any(|slot| self.buffers.capture.bound.references(slot))
                 || indices.is_some()
-                    && self.buffers.capture.references(self.buffers.active.element))
+                    && self
+                        .buffers
+                        .capture
+                        .bound
+                        .references(self.buffers.active.element))
         {
             return self.error(INVALID_OPERATION);
         }
@@ -212,6 +399,17 @@ impl Context {
         if programmed && self.recording.is_some() {
             return self.error(INVALID_OPERATION);
         }
+        // Fixed restart takes precedence and only affects indexed draws.
+        // The Windows compatibility context compares first+n for custom restart.
+        let restart = if self.flags & super::state::FIXED_RESTART != 0 {
+            indices.map(|(kind, _)| match kind {
+                0x1401 => u8::MAX as usize,
+                0x1403 => u16::MAX as usize,
+                _ => u32::MAX as usize,
+            })
+        } else {
+            (self.flags & super::state::RESTART != 0).then_some(self.restart_index as usize)
+        };
         // An identical index can produce different vertices in different
         // instances. Retain the allocation but reset the cache each time.
         // Feedback needs the complete vertex register file, including
@@ -238,14 +436,23 @@ impl Context {
                         Some((0x1403, p)) => p.cast::<u16>().add(n).read_unaligned() as usize,
                         Some((_, p)) => p.cast::<u32>().add(n).read_unaligned() as usize,
                     };
-                    // The Windows compatibility context also compares
-                    // first+n on non-indexed draws. Split before fetch,
-                    // resetting strip parity and closing line loops.
-                    if self.flags & super::state::RESTART != 0 && i == self.restart_index as usize {
+                    // Compare the original index before adding the signed
+                    // base. Narrow indices promote to u32 before wrapping.
+                    if restart == Some(i) {
                         self.submit(s, Command::End);
                         self.submit(s, Command::Begin(mode));
                         continue;
                     }
+                    let i = if indices.is_some() {
+                        if (i as i64 + params.base_vertex as i64) < 0 {
+                            self.buffers.cache.clear();
+                            self.submit(s, Command::End);
+                            return self.error(INVALID_OPERATION);
+                        }
+                        (i as u32).wrapping_add_signed(params.base_vertex) as usize
+                    } else {
+                        i
+                    };
                     if let Some(exe) = self.programs.active() {
                         let slot = i & 31;
                         let hit = if cache {
@@ -256,9 +463,21 @@ impl Context {
                         let v = if let Some((_, v)) = hit {
                             v
                         } else {
-                            let Some(v) = exe.vertex(&self.textures, i, instance, |slot| {
-                                self.buffers.fetch(slot, i, instance, self.generic[slot])
-                            }) else {
+                            let Some(v) = exe.vertex(
+                                (&self.textures, &self.buffers),
+                                i,
+                                instance,
+                                params,
+                                |slot| {
+                                    self.buffers.fetch(
+                                        slot,
+                                        i,
+                                        instance,
+                                        params.base_instance,
+                                        self.generic[slot],
+                                    )
+                                },
+                            ) else {
                                 self.buffers.cache.clear();
                                 self.submit(s, Command::End);
                                 return self.error(INVALID_OPERATION);
@@ -280,63 +499,60 @@ impl Context {
     }
 }
 
+mod compute;
+pub use compute::ComputeGrid;
 mod feedback;
+mod indexed;
+mod indirect;
 mod mapping;
-mod vertex;
+pub(crate) mod storage;
+pub use storage::BufferTarget;
+pub(crate) mod vertex;
 use crate::OUT_OF_MEMORY;
 use alloc::vec::Vec;
 use mapping::Mapping;
 use vertex::VertexArray;
+pub use vertex::VertexInput;
 
 // A binding addresses a stable one-based slot. GL names may be reused
 // while an inactive vertex array still references the previous store.
 type BufferSlot = usize;
 
 struct Buffer {
+    parked: usize,
+    texture_views: usize,
     usage: u32,
     access: u32,
     mapping: Option<Mapping>,
+    immutable: bool,
+    flags: u32,
     name: u32,
     deleted: bool,
     bound: bool,
-    bytes: Vec<u8>,
+    bytes: storage::Store,
 }
 impl Default for Buffer {
     fn default() -> Self {
         Self {
             name: 0,
+            parked: 0,
+            texture_views: 0,
             deleted: false,
             bound: false,
-            bytes: Vec::new(),
+            bytes: storage::Store::default(),
+            immutable: false,
+            flags: 0,
             usage: 0x88e4,
             access: 0x88ba,
             mapping: None,
         }
     }
 }
-#[derive(Clone, Copy)]
-struct Attribute {
-    array: Array,
-    divisor: u32,
-    normalized: bool,
-    stride: i32,
-}
-impl Default for Attribute {
-    fn default() -> Self {
-        Self {
-            array: Array {
-                count: 4,
-                kind: 0x1406,
-                ..Default::default()
-            },
-            normalized: false,
-            divisor: 0,
-            stride: 0,
-        }
-    }
-}
 pub(super) const UNIFORM_SLOTS: usize = 24;
 pub(super) const UNIFORM_ALIGNMENT: usize = 16;
+pub(super) const STORAGE_SLOTS: usize = 16;
+pub(super) const STORAGE_ALIGNMENT: usize = 4;
+pub(super) const COUNTER_SLOTS: usize = 8;
 
 #[derive(Clone, Copy, Default)]
 struct IndexedBinding {
@@ -351,67 +567,146 @@ pub(super) struct Buffers {
     capture: feedback::Capture,
     pub feedback: BufferSlot,
     pub uniform: BufferSlot,
-    indexed: [IndexedBinding; UNIFORM_SLOTS],
+    uniforms: [IndexedBinding; UNIFORM_SLOTS],
+    pub storage: BufferSlot,
+    storage_ranges: [IndexedBinding; STORAGE_SLOTS],
+    pub counter: BufferSlot,
+    counter_ranges: [IndexedBinding; COUNTER_SLOTS],
     objects: Vec<Buffer>,
     cache: Vec<Option<(usize, crate::Vertex)>>,
     pub array: BufferSlot,
+    pub pack: BufferSlot,
+    pub unpack: BufferSlot,
     pub copy_read: BufferSlot,
     pub copy_write: BufferSlot,
+    pub indirect: BufferSlot,
+    pub parameter: BufferSlot,
+    pub dispatch: BufferSlot,
+    pub texture: BufferSlot,
     pub active: VertexArray,
     inactive: Vec<VertexArray>,
     reserved: Vec<u32>,
 }
 impl Buffers {
+    pub(super) fn shareable_empty(&self) -> bool {
+        self.objects.iter().all(|b| b.name == 0)
+    }
+
+    // Slots are stable until the last binding is gone. Count every
+    // reference, including duplicate bindings and disabled VAO inputs.
+    fn parked_bindings(&mut self, add: bool) {
+        let objects = &mut self.objects;
+        let mut visit = |slot: BufferSlot| {
+            if slot != 0 {
+                let b = &mut objects[slot - 1];
+                if add {
+                    b.parked += 1;
+                } else {
+                    b.parked -= 1;
+                }
+            }
+        };
+        for slot in [
+            self.feedback,
+            self.uniform,
+            self.storage,
+            self.counter,
+            self.array,
+            self.pack,
+            self.unpack,
+            self.copy_read,
+            self.copy_write,
+            self.indirect,
+            self.parameter,
+            self.dispatch,
+            self.texture,
+        ] {
+            visit(slot);
+        }
+        for b in self
+            .uniforms
+            .iter()
+            .chain(&self.storage_ranges)
+            .chain(&self.counter_ranges)
+            .chain(self.capture.objects().flat_map(|o| &o.bindings))
+        {
+            visit(b.slot);
+        }
+        for vao in self.inactive.iter().chain([&self.active]) {
+            visit(vao.element);
+            for slot in vao.stores() {
+                visit(slot);
+            }
+        }
+    }
+
+    pub(super) fn transfer(&mut self, to: &mut Self, retiring: bool) {
+        if !retiring {
+            self.parked_bindings(true);
+        }
+        core::mem::swap(&mut self.objects, &mut to.objects);
+        to.parked_bindings(false);
+        if retiring {
+            for slot in 1..=to.objects.len() {
+                to.release_deleted(slot);
+            }
+        }
+    }
+
+    // A texture keeps the storage generation alive independently of
+    // the buffer name, generic binding and active texture unit.
+    pub(super) fn texture_store(&self, name: u32) -> Option<(BufferSlot, usize)> {
+        let slot = self.lookup(name)?;
+        let b = &self.objects[slot - 1];
+        b.bound.then_some((slot, b.bytes.len()))
+    }
+
+    pub(super) fn retain_view(&mut self, slot: BufferSlot) {
+        self.objects[slot - 1].texture_views += 1;
+    }
+
+    pub(super) fn release_view(&mut self, slot: BufferSlot) {
+        self.objects[slot - 1].texture_views -= 1;
+        self.release_deleted(slot);
+    }
+
+    pub(super) fn view_size(&self, slot: BufferSlot) -> usize {
+        self.objects[slot - 1].bytes.len()
+    }
+
+    pub(super) fn view_bytes(
+        &self,
+        slot: BufferSlot,
+        range: core::ops::Range<usize>,
+    ) -> Option<&[u8]> {
+        let b = &self.objects[slot - 1];
+        if b.busy() {
+            return None;
+        }
+        b.bytes.get(range)
+    }
+
     pub(super) fn uniform_bytes(&self, index: usize, size: usize) -> Option<&[u8]> {
-        let binding = self.indexed.get(index)?;
+        let binding = self.uniforms.get(index)?;
         let b = self.objects.get(binding.slot.checked_sub(1)?)?;
-        if b.mapping.is_some() || binding.size != 0 && binding.size < size {
+        if b.busy() || binding.size != 0 && binding.size < size {
             return None;
         }
         b.bytes.get(binding.start..binding.start.checked_add(size)?)
     }
 
-    pub(super) fn uniform_query(&self, key: u32, index: usize) -> Option<i32> {
-        let b = self.indexed.get(index)?;
-        Some(match key {
-            0x8a28 => self.name(b.slot) as i32,
-            0x8a29 => b.start as i32,
-            0x8a2a => b.size as i32,
-            _ => return None,
-        })
-    }
-
     fn range(&self, slot: BufferSlot, start: usize, len: usize) -> Option<*const u8> {
         let b = self.objects.get(slot.checked_sub(1)?)?;
-        if b.mapping.is_some() {
+        if b.busy() {
             return None;
         }
         Some(b.bytes.get(start..start.checked_add(len)?)?.as_ptr())
-    }
-    unsafe fn fetch(
-        &self,
-        slot: usize,
-        i: usize,
-        instance: u32,
-        current: [f32; 4],
-    ) -> Option<[f32; 4]> {
-        let Attribute {
-            array,
-            normalized,
-            divisor,
-            ..
-        } = self.active.attributes[slot];
-        if !array.enabled {
-            return Some(current);
-        }
-        let element = instance.checked_div(divisor).map_or(i, |n| n as usize);
-        unsafe { self.read(array, element, normalized) }
     }
     unsafe fn read(&self, mut array: Array, i: usize, normalized: bool) -> Option<[f32; 4]> {
         let buffer = array.buffer;
         let mut index = i;
         if buffer != 0 {
-            let start = (array.ptr as usize).checked_add(i.checked_mul(array.stride)?)?;
+            let start = (array.ptr as usize).checked_add(i.checked_mul(array.step())?)?;
             array.ptr = self.range(buffer, start, width(array.kind) * array.count)?;
             index = 0;
         }
@@ -424,23 +719,61 @@ impl Buffers {
             )
         }
     }
+    // A transfer is synchronous. The caller does not retain the pointer
+    // or touch buffer storage while the pixel routine consumes it.
+    pub(super) fn pixel_address(
+        &mut self,
+        pack: bool,
+        ptr: *mut u8,
+        len: usize,
+        datum: usize,
+    ) -> Option<*mut u8> {
+        let slot = if pack { self.pack } else { self.unpack };
+        if slot == 0 || len == 0 {
+            return Some(ptr);
+        }
+        let b = &mut self.objects[slot - 1];
+        let offset = ptr as usize;
+        if b.busy() || !offset.is_multiple_of(datum) {
+            return None;
+        }
+        Some(
+            b.bytes
+                .get_mut(offset..offset.checked_add(len)?)?
+                .as_mut_ptr(),
+        )
+    }
+
     fn target(&mut self, target: u32) -> Result<&mut BufferSlot, u32> {
         match target {
-            0x8c8e => Ok(&mut self.feedback),
-            0x8a11 => Ok(&mut self.uniform),
             0x8892 => Ok(&mut self.array),
             0x8893 => Ok(&mut self.active.element),
+            0x88eb => Ok(&mut self.pack),
+            0x88ec => Ok(&mut self.unpack),
             0x8f36 => Ok(&mut self.copy_read),
             0x8f37 => Ok(&mut self.copy_write),
-            _ => Err(INVALID_ENUM),
+            0x8f3f => Ok(&mut self.indirect),
+            0x80ee => Ok(&mut self.parameter),
+            0x90ee => Ok(&mut self.dispatch),
+            crate::texture::TEXTURE_BUFFER => Ok(&mut self.texture),
+            _ => self.indexed_target(target).map(|(slot, _)| slot),
         }
     }
-    fn object(&mut self, target: u32) -> Result<&mut Buffer, u32> {
+    fn object(&mut self, target: impl Into<BufferTarget>) -> Result<&mut Buffer, u32> {
         let index = self.index(target)?;
         Ok(&mut self.objects[index])
     }
-    fn index(&mut self, target: u32) -> Result<usize, u32> {
-        self.target(target)?.checked_sub(1).ok_or(INVALID_OPERATION)
+    fn index(&mut self, target: impl Into<BufferTarget>) -> Result<usize, u32> {
+        match target.into() {
+            BufferTarget::Bound(target) => {
+                self.target(target)?.checked_sub(1).ok_or(INVALID_OPERATION)
+            }
+            BufferTarget::Named(id) => self
+                .lookup(id)
+                .map(|slot| slot - 1)
+                .filter(|&i| self.objects[i].bound)
+                .ok_or(INVALID_OPERATION),
+        }
     }
     pub(super) fn name(&self, slot: BufferSlot) -> u32 {
         if slot == 0 {
@@ -480,7 +813,15 @@ impl Context {
         }
         self.textures.unit = (unit - 0x84c0) as usize
     }
-    pub fn gen_buffers(&mut self, n: i32, mut out: impl FnMut(usize, u32)) {
+    pub fn gen_buffers(&mut self, n: i32, out: impl FnMut(usize, u32)) {
+        self.new_buffers(n, false, out)
+    }
+
+    pub fn create_buffers(&mut self, n: i32, out: impl FnMut(usize, u32)) {
+        self.new_buffers(n, true, out)
+    }
+
+    fn new_buffers(&mut self, n: i32, create: bool, mut out: impl FnMut(usize, u32)) {
         if !self.outside() {
             return;
         }
@@ -502,7 +843,8 @@ impl Context {
                     break;
                 }
             }
-            buffers.insert(id);
+            let slot = buffers.insert(id);
+            buffers.objects[slot - 1].bound = create;
             out(i, id)
         }
     }
@@ -534,44 +876,6 @@ impl Context {
             b.release_deleted(old);
         }
     }
-    pub fn bind_indexed_buffer(
-        &mut self,
-        target: u32,
-        index: u32,
-        id: u32,
-        range: Option<(isize, isize)>,
-    ) {
-        if !self.outside() {
-            return;
-        }
-        if target == 0x8c8e {
-            return self.bind_feedback_buffer(index, id, range);
-        }
-        if target != 0x8a11 {
-            return self.error(INVALID_ENUM);
-        }
-        if index as usize >= UNIFORM_SLOTS {
-            return self.error(INVALID_VALUE);
-        }
-        let mut binding = IndexedBinding::default();
-        if id != 0 {
-            let Some(slot) = self.buffers.lookup(id) else {
-                return self.error(INVALID_OPERATION);
-            };
-            binding.slot = slot;
-            if let Some((offset, size)) = range {
-                if offset < 0 || offset as usize % UNIFORM_ALIGNMENT != 0 || size <= 0 {
-                    return self.error(INVALID_VALUE);
-                }
-                binding.start = offset as usize;
-                binding.size = size as usize;
-            }
-            self.buffers.objects[slot - 1].bound = true;
-        }
-        self.buffers.uniform = binding.slot;
-        self.buffers.indexed[index as usize] = binding;
-    }
-
     pub fn is_buffer(&self, id: u32) -> bool {
         self.buffers
             .lookup(id)
@@ -583,10 +887,16 @@ impl Context {
         }
         let b = &mut self.buffers;
         let Some(slot) = b.lookup(id) else { return };
-        if self.programs.capturing.is_some() && b.capture.references(slot) {
+        if b.capture.bound.active() && b.capture.bound.references(slot) {
             return self.error(INVALID_OPERATION);
         }
-        for entry in b.indexed.iter_mut().chain(&mut b.capture.bindings) {
+        for entry in b
+            .uniforms
+            .iter_mut()
+            .chain(&mut b.storage_ranges)
+            .chain(&mut b.counter_ranges)
+            .chain(&mut b.capture.bound.bindings)
+        {
             if entry.slot == slot {
                 *entry = IndexedBinding::default();
             }
@@ -594,168 +904,26 @@ impl Context {
         for binding in [
             &mut b.feedback,
             &mut b.uniform,
+            &mut b.storage,
+            &mut b.counter,
             &mut b.array,
+            &mut b.pack,
+            &mut b.unpack,
             &mut b.copy_read,
             &mut b.copy_write,
+            &mut b.indirect,
+            &mut b.parameter,
+            &mut b.dispatch,
+            &mut b.texture,
             &mut b.active.element,
         ] {
             if *binding == slot {
                 *binding = 0;
             }
         }
-        for a in b
-            .active
-            .fixed
-            .iter_mut()
-            .chain(b.active.attributes.iter_mut().map(|a| &mut a.array))
-        {
-            if a.buffer == slot {
-                a.buffer = 0;
-                a.ptr = core::ptr::null();
-            }
-        }
+        b.active.detach(slot);
         b.objects[slot - 1].deleted = true;
         b.objects[slot - 1].mapping = None;
         b.release_deleted(slot);
-    }
-    pub fn buffer_data(
-        &mut self,
-        target: u32,
-        size: isize,
-        usage: u32,
-        fill: impl FnOnce(&mut [u8]),
-    ) {
-        if !self.outside() {
-            return;
-        }
-        if size < 0 {
-            return self.error(INVALID_VALUE);
-        }
-        if !matches!(usage,0x88e0..=0x88e2|0x88e4..=0x88e6|0x88e8..=0x88ea) {
-            return self.error(INVALID_ENUM);
-        }
-        let b = match self.buffers.object(target) {
-            Ok(b) => b,
-            Err(e) => return self.error(e),
-        };
-        let n = size as usize;
-        if b.bytes
-            .try_reserve_exact(n.saturating_sub(b.bytes.len()))
-            .is_err()
-        {
-            return self.error(OUT_OF_MEMORY);
-        }
-        b.mapping = None;
-        b.access = 0x88ba;
-        b.bytes.resize(n, 0);
-        b.usage = usage;
-        fill(&mut b.bytes);
-    }
-    pub fn buffer_parameter(&mut self, target: u32, pname: u32) -> Option<i32> {
-        if !self.outside() {
-            return None;
-        }
-        let b = match self.buffers.object(target) {
-            Ok(b) => b,
-            Err(e) => {
-                self.error(e);
-                return None;
-            }
-        };
-        match pname {
-            0x8764 => Some(b.bytes.len().min(i32::MAX as usize) as i32),
-            0x8765 => Some(b.usage as i32),
-            0x88bb => Some(b.access as i32),
-            0x88bc => Some(b.mapping.is_some() as i32),
-            0x911f => Some(b.mapping.map_or(0, |m| m.flags as i32)),
-            0x9120 => Some(
-                b.mapping
-                    .map_or(0, |m| m.length.min(i32::MAX as usize) as i32),
-            ),
-            0x9121 => Some(
-                b.mapping
-                    .map_or(0, |m| m.offset.min(i32::MAX as usize) as i32),
-            ),
-            _ => {
-                self.error(INVALID_ENUM);
-                None
-            }
-        }
-    }
-    pub fn buffer_sub_data(
-        &mut self,
-        target: u32,
-        start: isize,
-        size: isize,
-        fill: impl FnOnce(&mut [u8]),
-    ) {
-        if !self.outside() {
-            return;
-        }
-        let b = match self.buffers.object(target) {
-            Ok(b) => b,
-            Err(e) => return self.error(e),
-        };
-        if b.mapping.is_some() {
-            return self.error(INVALID_OPERATION);
-        }
-        if start < 0 || size < 0 {
-            return self.error(INVALID_VALUE);
-        }
-        let Some(range) = b
-            .bytes
-            .get_mut(start as usize..start as usize + size as usize)
-        else {
-            return self.error(INVALID_VALUE);
-        };
-        fill(range)
-    }
-    pub fn enable_attrib(&mut self, index: u32, enabled: bool) {
-        if !self.outside() {
-            return;
-        }
-        let Some(a) = self.buffers.active.attributes.get_mut(index as usize) else {
-            return self.error(INVALID_VALUE);
-        };
-        a.array.enabled = enabled;
-    }
-    pub fn attrib_pointer(
-        &mut self,
-        index: u32,
-        size: i32,
-        kind: u32,
-        normalized: bool,
-        stride: i32,
-        ptr: *const u8,
-    ) {
-        if !self.outside() {
-            return;
-        }
-        if stride < 0 || !(1..=4).contains(&size) || index >= 16 {
-            return self.error(INVALID_VALUE);
-        }
-        if width(kind) == 0 {
-            return self.error(INVALID_ENUM);
-        }
-        if !self.buffers.accepts_pointer(ptr) {
-            return self.error(INVALID_OPERATION);
-        }
-        let a = &mut self.buffers.active.attributes[index as usize];
-        let old = a.array.buffer;
-        a.normalized = normalized;
-        a.stride = stride;
-        a.array = Array {
-            buffer: self.buffers.array,
-            enabled: a.array.enabled,
-            ptr,
-            kind,
-            count: size as usize,
-            stride: if stride == 0 {
-                width(kind) * size as usize
-            } else {
-                stride as usize
-            },
-        };
-        self.buffers.release_deleted(old);
     }
 }

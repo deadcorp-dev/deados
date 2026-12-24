@@ -11,10 +11,12 @@ const LINEAR: u32 = 0x2601;
 
 struct Endpoint {
     window: bool,
+    samples: usize,
     colors: [Attachment; COLORS],
     depth: Attachment,
     stencil: Attachment,
     depth_format: u32,
+    stencil_format: u32,
 }
 
 impl Endpoint {
@@ -22,10 +24,12 @@ impl Endpoint {
         if name == 0 {
             return Ok(Self {
                 window: true,
+                samples: 0,
                 colors: [Attachment::Empty; COLORS],
                 depth: Attachment::Empty,
                 stencil: Attachment::Empty,
-                depth_format: 0x8cac,
+                depth_format: if c.window_stencil { 0x88f0 } else { 0x8cac },
+                stencil_format: if c.window_stencil { 0x88f0 } else { 0 },
             });
         }
         let f = c.targets.frames.iter().find(|f| f.name == name).unwrap();
@@ -35,10 +39,12 @@ impl Endpoint {
         let depth_format = c.depth_format(f.depth);
         Ok(Self {
             window: false,
+            samples: c.frame_samples(f),
             colors: modes.map(|m| f.color(m)),
             depth: f.depth,
             stencil: f.stencil,
             depth_format,
+            stencil_format: c.depth_format(f.stencil),
         })
     }
 
@@ -95,7 +101,7 @@ impl Endpoint {
             } else {
                 Attachment::Empty
             };
-            c.with_images(colors, depth, stencil, size, |_, s| op(s));
+            c.with_images(colors, depth, stencil, size, self.samples, |_, s| op(s));
         }
     }
 }
@@ -189,12 +195,19 @@ impl Context {
             }
             let read = Endpoint::new(c, c.targets.read, outputs(c.state.read))?;
             let draw = Endpoint::new(c, c.targets.draw, c.state.draw)?;
+            let multisampled = read.samples != 0 || draw.samples != 0;
+            if multisampled
+                && (read.samples != 0 && draw.samples != 0 && read.samples != draw.samples
+                    || src[0].abs_diff(src[2]) != dst[0].abs_diff(dst[2])
+                    || src[1].abs_diff(src[3]) != dst[1].abs_diff(dst[3]))
+            {
+                return Err(INVALID_OPERATION);
+            }
             let color = mask & COLOR_BIT != 0 && c.state.read != 0 && c.state.draw != [0; COLORS];
             let depth = mask & DEPTH_BIT != 0 && read.depth_format != 0 && draw.depth_format != 0;
-            let stencil = mask & STENCIL_BIT != 0
-                && read.stencil != Attachment::Empty
-                && draw.stencil != Attachment::Empty;
-            if stencil && c.depth_format(read.stencil) != c.depth_format(draw.stencil) {
+            let stencil =
+                mask & STENCIL_BIT != 0 && read.stencil_format != 0 && draw.stencil_format != 0;
+            if stencil && read.stencil_format != draw.stencil_format {
                 return Err(INVALID_OPERATION);
             }
             if !color && !depth && !stencil {
@@ -203,11 +216,10 @@ impl Context {
             if depth && read.depth_format != draw.depth_format {
                 return Err(INVALID_OPERATION);
             }
-            if read.window {
-                window.device_read([color, depth]);
-            }
-            if draw.window {
-                window.device_demote();
+            if read.window && !window.device_read([color, depth || stencil])
+                || draw.window && !window.device_demote()
+            {
+                return Err(INVALID_OPERATION);
             }
             let decode = color
                 && c.flags & crate::state::FRAMEBUFFER_SRGB != 0
@@ -234,22 +246,43 @@ impl Context {
             };
             // Direct zero-allocation fast path when reading from an FBO into
             // the window (or vice versa) with non-sRGB nearest color filtering.
-            if color && !depth && !stencil && filter == NEAREST && !decode && read.window != draw.window {
+            if !multisampled
+                && color
+                && !depth
+                && !stencil
+                && filter == NEAREST
+                && !decode
+                && read.window != draw.window
+            {
                 let mut done = false;
                 if !read.window && draw.window {
-                    c.with_images(read.colors, Attachment::Empty, Attachment::Empty, rs, |_, src_surf| {
-                        done = window.blit_nearest_color_from(
-                            src_surf, x.start, x.end, x.from, x.to, x.scale, x.limit,
-                            y.start, y.end, y.from, y.to, y.scale, y.limit,
-                        );
-                    });
+                    c.with_images(
+                        read.colors,
+                        Attachment::Empty,
+                        Attachment::Empty,
+                        rs,
+                        0,
+                        |_, src_surf| {
+                            done = window.blit_nearest_color_from(
+                                src_surf, x.start, x.end, x.from, x.to, x.scale, x.limit, y.start,
+                                y.end, y.from, y.to, y.scale, y.limit,
+                            );
+                        },
+                    );
                 } else if read.window && !draw.window {
-                    c.with_images(draw.colors, Attachment::Empty, Attachment::Empty, ds, |_, dst_surf| {
-                        done = dst_surf.blit_nearest_color_from(
-                            window, x.start, x.end, x.from, x.to, x.scale, x.limit,
-                            y.start, y.end, y.from, y.to, y.scale, y.limit,
-                        );
-                    });
+                    c.with_images(
+                        draw.colors,
+                        Attachment::Empty,
+                        Attachment::Empty,
+                        ds,
+                        0,
+                        |_, dst_surf| {
+                            done = dst_surf.blit_nearest_color_from(
+                                window, x.start, x.end, x.from, x.to, x.scale, x.limit, y.start,
+                                y.end, y.from, y.to, y.scale, y.limit,
+                            );
+                        },
+                    );
                 }
                 if done {
                     return Ok(());
@@ -258,7 +291,8 @@ impl Context {
             // Stage a single clipped row so even two bindings of the same
             // storage never alias. Overlapping self-blits are unspecified.
             let mut row = Vec::new();
-            row.try_reserve_exact((x.end - x.start) as usize)
+            let copies = draw.samples.max(1);
+            row.try_reserve_exact((x.end - x.start) as usize * copies)
                 .map_err(|_| OUT_OF_MEMORY)?;
             for dy in y.start..y.end {
                 let Some(sy) = y.sample(dy) else {
@@ -270,20 +304,38 @@ impl Context {
                         let Some(sx) = x.sample(dx) else {
                             continue;
                         };
-                        let rgba = color.then(|| {
-                            if filter == LINEAR {
-                                linear(s, sx, sy, decode)
-                            } else {
-                                sample(s, sx as i32, sy as i32, decode)
-                            }
-                        });
-                        let z = depth.then(|| s.depth_at(sx as i32, sy as i32));
-                        let st = stencil.then(|| s.stencil_at(sx as i32, sy as i32));
-                        row.push((dx as usize, rgba, z, st));
+                        for i in 0..copies {
+                            // Copy equal sample counts directly or replicate a
+                            // single source. Resolve depth and stencil together
+                            // from sample zero and average color in linear space
+                            // when FRAMEBUFFER_SRGB requests decoding.
+                            s.select_sample(if read.samples == 0 { 0 } else { i });
+                            let z = depth.then(|| s.depth_at(sx as i32, sy as i32));
+                            let st = stencil.then(|| s.stencil_at(sx as i32, sy as i32));
+                            let rgba = color.then(|| {
+                                if read.samples != 0 && draw.samples == 0 {
+                                    let mut sum = [0.; 4];
+                                    for j in 0..read.samples {
+                                        s.select_sample(j);
+                                        let value = sample(s, sx as i32, sy as i32, decode);
+                                        for k in 0..4 {
+                                            sum[k] += value[k];
+                                        }
+                                    }
+                                    sum.map(|v| v / read.samples as f64)
+                                } else if filter == LINEAR && !multisampled {
+                                    linear(s, sx, sy, decode)
+                                } else {
+                                    sample(s, sx as i32, sy as i32, decode)
+                                }
+                            });
+                            row.push((dx as usize, i, rgba, z, st));
+                        }
                     }
                 });
                 draw.with(c, window, ds, color, depth, stencil, |s| {
-                    for &(dx, rgba, z, st) in &row {
+                    for &(dx, i, rgba, z, st) in &row {
+                        s.select_sample(i);
                         s.store_blit(dx, dy as usize, rgba, z, st);
                     }
                 });

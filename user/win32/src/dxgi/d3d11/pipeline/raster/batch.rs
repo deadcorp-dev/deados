@@ -1,15 +1,21 @@
-//! Accumulate adjacent opaque draws until a target is needed. Only copied
-//! vertices survive a draw. The context keeps its ordinary pipeline pins.
+//! Accumulate adjacent draws until a target is needed. Only copied
+//! vertices and a bounded texture cache survive a draw. The context
+//! keeps its ordinary pipeline pins until replay is no longer needed.
 use super::*;
+mod copies;
 use crate::graphics_api::triangles;
 use alloc::vec::Vec;
 use deados_abi::graphics::{TRIANGLE_SIDE, TRIANGLE_VERTICES};
 
 // Bound replay storage even if the application flushes after every draw.
-const REPLAY_VERTICES: usize = 4 * TRIANGLE_VERTICES;
+pub(super) const REPLAY_VERTICES: usize = 4 * TRIANGLE_VERTICES;
 
 pub(in crate::dxgi::d3d11) struct Batch {
     available: bool,
+    ordered: Option<frame::Frame>,
+    colors: Vec<copies::Color>,
+    image: [Option<texture::Image>; 2],
+    stats: frame::Stats,
     size: [usize; 2],
     target: triangles::Target,
     background: Option<[u32; 3]>,
@@ -24,6 +30,10 @@ impl Batch {
     pub(in crate::dxgi::d3d11) fn new() -> Self {
         Self {
             available: triangles::available(),
+            ordered: None,
+            colors: Vec::new(),
+            image: [None, None],
+            stats: frame::Stats::default(),
             size: [0; 2],
             target: triangles::Target::default(),
             background: None,
@@ -35,15 +45,59 @@ impl Batch {
         }
     }
 
-    pub(super) fn accepts(&mut self, r: &Raster<'_>, count: u32) -> bool {
+    pub(in crate::dxgi::d3d11) fn sampled_slots(&self) -> impl Iterator<Item = (usize, usize)> {
+        self.ordered
+            .as_ref()
+            .and_then(|frame| frame.binding)
+            .into_iter()
+            .flat_map(|(first, second)| [Some(first), second].into_iter().flatten())
+    }
+
+    pub(in crate::dxgi::d3d11) fn clear_image(&mut self) {
+        debug_assert!(self.ordered.is_none());
+        self.image = [None, None];
+    }
+
+    pub(super) fn select(&mut self, r: &Raster<'_>, count: u32) -> Option<DrawBatch<'_>> {
+        // Replay does not retain pixel shader buffer contents.
+        if !r.buffers.is_empty() || count as usize > REPLAY_VERTICES {
+            return None;
+        }
+        if r.targets[1..].iter().any(Option::is_some) {
+            // Resolve these at the end of this draw, while all disjoint
+            // target slices are still borrowed by the rasterizer.
+            if !self.saved.is_empty() {
+                return None;
+            }
+            return Multiple::new(r, &mut self.stats, &mut self.planes).map(DrawBatch::Multiple);
+        }
+        self.accepts(r).then_some(DrawBatch::Single(self))
+    }
+
+    fn accepts(&mut self, r: &Raster<'_>) -> bool {
         let w = r.desc.width as usize;
         let h = r.desc.height as usize;
+        let blend = r.output.blend(0).copied().unwrap_or(TargetBlend::REPLACE);
+        // The fixed triangle targets stop at TRIANGLE_SIDE. Larger
+        // opaque draws can use the same frame surfaces as blended ones.
+        if w > TRIANGLE_SIDE
+            || h > TRIANGLE_SIDE
+            || blend.enable != 0
+            || blend.mask != 15
+            || matches!(&r.depth, Some((D16 | D24S8, _)))
+            // Only the ordered path can multiply two interpolated planes.
+            || r.ps.is_some_and(|p| p.textures != 0 || p.affine(&[ZERO; 3], &r.pc).is_none())
+            || matches!(r.desc.format, R8_UNORM | RG8_UNORM | A8_UNORM)
+        {
+            if self.saved.is_empty() {
+                self.ordered =
+                    frame::Frame::new(r, None, &mut self.planes, &mut self.image, &mut self.stats);
+            }
+            return self.ordered.is_some();
+        }
         if !self.available
-            // Replay does not retain pixel shader buffer contents.
-            || !r.buffers.is_empty()
-            || count as usize > REPLAY_VERTICES
-            || !(1..=TRIANGLE_SIDE).contains(&w)
-            || !(1..=TRIANGLE_SIDE).contains(&h)
+            || w == 0
+            || h == 0
             || r.rules != RasterizerDesc::default()
             || r.viewport.x < 0.
             || r.viewport.y < 0.
@@ -52,16 +106,10 @@ impl Batch {
             || r.viewport.x + r.viewport.width > w as f32
             || r.viewport.y + r.viewport.height > h as f32
             || !matches!(&r.targets[0], Some((t, pixels)) if matches!(t.format, 28 | BGRA) && pixels.len() == w*h)
-            || r.targets[1..].iter().any(Option::is_some)
             || !matches!(&r.depth, Some((D32, z)) if z.len() == w*h)
             || r.output
                 .depth
-                .depth()
                 .is_some_and(|s| s.enable == 0 || s.write != 1 || s.function != 2 || s.stencil != 0)
-            || r.output
-                .blend
-                .blend(0)
-                .is_some_and(|b| b.enable != 0 || b.mask != 15)
         {
             return false;
         }
@@ -87,10 +135,17 @@ impl Batch {
     }
 
     pub(super) fn fits(&self, count: u32) -> bool {
-        self.pending_color.is_none() && self.saved.len() * 3 + count as usize <= REPLAY_VERTICES
+        // The next draw can read any copied image, even through a shader
+        // view that was bound before the copy.
+        self.colors.is_empty()
+            && self.pending_color.is_none()
+            && self.saved.len() * 3 + count as usize <= REPLAY_VERTICES
     }
 
     fn stage(&mut self) -> bool {
+        if let Some(surface) = &mut self.ordered {
+            return surface.stage(&mut self.stats);
+        }
         if self.vertices.is_empty() {
             return true;
         }
@@ -115,15 +170,24 @@ impl Batch {
         back: *mut Resource,
         window: u32,
     ) -> bool {
-        let Some(rgb) = self.background else {
-            return false;
-        };
+        if let Some(color) = self.colors.iter().find(|c| c.resource.0 == back) {
+            return color.surface.present(window, &mut self.stats);
+        }
         if self.saved.is_empty()
             || self.pending_color.is_some()
             || !unsafe { s.targets[0].0.as_ref() }.is_some_and(|v| v.resource == back)
-            || !self
-                .target
-                .stage(&self.vertices, self.size, rgb, Some(window))
+        {
+            return false;
+        }
+        if let Some(surface) = &mut self.ordered {
+            return surface.present(window, &mut self.stats);
+        }
+        let Some(rgb) = self.background else {
+            return false;
+        };
+        if !self
+            .target
+            .stage(&self.vertices, self.size, rgb, Some(window))
         {
             return false;
         }
@@ -175,10 +239,15 @@ impl Batch {
     }
 
     // SAFETY: resolve before changing the pinned outputs, shaders, pixel
-    // constants, viewport or output state, and before borrowing any pixels.
-    // Earlier vertex inputs can already be gone. An affine PS has no SRVs.
+    // constants, sampled view or sampler, viewport or output state, and
+    // before borrowing any pixels. Earlier vertex inputs can already be gone.
     pub(in crate::dxgi::d3d11) unsafe fn resolve(&mut self, s: &Pipeline) -> Option<()> {
+        if !self.colors.is_empty() {
+            return self.resolve_copies();
+        }
         if self.saved.is_empty() {
+            // The first primitive can be culled after allocating a frame.
+            self.ordered = None;
             return Some(());
         }
         unsafe { self.finish(s, false) }
@@ -194,6 +263,7 @@ impl Batch {
     fn reset(&mut self) {
         // Even a broken binding must never route work to the next target.
         self.target.discard();
+        self.ordered = None;
         self.saved.clear();
         self.vertices.clear();
         self.published = false;
@@ -203,10 +273,28 @@ impl Batch {
         unsafe {
             // Draws with a geometry shader bypass batching.
             let (desc, pixels) = s.targets[0].0.as_ref()?.target(0)?;
-            let (depth_desc, depth) = s.depth.0.as_ref()?.target(0)?;
-            if !replay && self.submit() {
-                merge(desc.format, pixels, depth, &self.planes);
-                return Some(());
+            let mut depth = match s.depth.0.as_ref() {
+                Some(view) => {
+                    let (t, z) = view.target(0)?;
+                    Some((t.format, z))
+                }
+                None => None,
+            };
+            if !replay {
+                if let Some(surface) = &mut self.ordered {
+                    if surface.resolve(
+                        desc,
+                        pixels,
+                        depth.as_mut().map(|(_, z)| &mut z[..]),
+                        &mut self.planes,
+                        &mut self.stats,
+                    ) {
+                        return Some(());
+                    }
+                } else if self.submit() {
+                    merge(desc.format, pixels, depth?.1, &self.planes);
+                    return Some(());
+                }
             }
             // No sample query can span the queued work. Reuse the normal
             // rasterizer with software coverage and the original bindings.
@@ -216,6 +304,17 @@ impl Batch {
             let Payload::Code(vs) = &s.shaders[1].0.as_ref()?.payload else {
                 return None;
             };
+            // The context resolves before replacing either sampled view or
+            // sampler and before mutating texture storage. Check disjointness
+            // again before borrowing the pinned mip chain for CPU replay.
+            let mut textures = [None; program::GRAPHICS_SLOTS];
+            for (slot, _) in self.sampled_slots() {
+                let view = s.ps_srv.slots[slot].0;
+                if s.output_overlaps(view) {
+                    return None;
+                }
+                textures[slot] = Some(view.as_ref()?.source()?);
+            }
             let rules = s.rasterizer.rasterizer();
             // accepts() restricts batches to one color view in slot zero.
             let mut targets = Targets::default();
@@ -239,10 +338,10 @@ impl Batch {
                 viewport_index: 0,
                 primitive_id: 0,
                 buffers: &[],
-                textures: &[None; program::GRAPHICS_SLOTS],
-                samplers: &s.samplers[0],
-                depth: Some((depth_desc.format, depth)),
-                output: &s.output,
+                textures: &textures,
+                samplers: s.samplers[0].each_ref().map(Slot::sampler),
+                depth,
+                output: s.output.merger(),
             }
             .replay(self);
         }
@@ -272,18 +371,25 @@ impl Batch {
         true
     }
 
-    pub(super) fn push(
-        &mut self,
-        v: [Registers; 3],
-        screen: [[f32; 2]; 3],
-        position: usize,
-        inverse: f32,
-        colors: [Vector; 3],
-    ) -> bool {
-        if self.saved.len() * 3 + 3 > REPLAY_VERTICES
-            || self.vertices.len() == TRIANGLE_VERTICES && !self.stage()
+    pub(super) fn push(&mut self, r: &Raster<'_>, v: [Registers; 3], screen: [Screen; 3]) -> bool {
+        if self.saved.len() * 3 + 3 > REPLAY_VERTICES || self.saved.try_reserve(1).is_err() {
+            return false;
+        }
+        if let Some(surface) = &mut self.ordered {
+            if !surface.push(r, &v, screen) {
+                return false;
+            }
+            self.saved.push(v);
+            return true;
+        }
+        if screen[0].inverse != screen[1].inverse || screen[0].inverse != screen[2].inverse {
+            return false;
+        }
+        let Some(colors) = r.ps.and_then(|ps| ps.affine(&v, &r.pc)) else {
+            return false;
+        };
+        if self.vertices.len() == TRIANGLE_VERTICES && !self.stage()
             || self.vertices.try_reserve(3).is_err()
-            || self.saved.try_reserve(1).is_err()
         {
             return false;
         }
@@ -292,8 +398,8 @@ impl Batch {
         let scale = 2. / TRIANGLE_SIDE as f32;
         let mut tri = [[0; 8]; 3];
         for i in 0..3 {
-            let [x, y] = screen[i];
-            let z = v[i][position][2] * inverse;
+            let [x, y] = screen[i].xy.map(|n| n as f32 / 256.);
+            let z = screen[i].depth;
             let [r, g, b, a] = colors[i];
             if a != 1. || ![r, g, b, z].iter().all(|c| (0.0..=1.0).contains(c)) {
                 return false;
@@ -315,6 +421,9 @@ impl Batch {
 impl Raster<'_> {
     pub(super) fn replay(&mut self, batch: &mut Batch) {
         // Vertex execution, clipping and stream bookkeeping already happened.
+        if batch.ordered.take().is_some() && !batch.saved.is_empty() {
+            batch.stats.replays += 1;
+        }
         batch.published = false;
         batch.target.discard();
         batch.vertices.clear();

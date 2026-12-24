@@ -5,7 +5,7 @@ pub const BAR_BYTES: u64 = 16 * 1024;
 pub mod cadence;
 mod control;
 pub mod frames;
-pub use control::{CHAINS, Control};
+pub use control::{CHAINS, Control, Request};
 pub mod virgl;
 
 #[derive(Debug, PartialEq)]
@@ -14,6 +14,8 @@ pub struct Registers {
     pub notify: u32,
     pub length: u32,
     pub multiplier: u32,
+    /// Optional aligned offset of virtio_gpu_config.num_capsets.
+    pub capsets: Option<u32>,
 }
 
 #[cfg(test)]
@@ -27,6 +29,7 @@ impl Registers {
         let mut seen = 0u64;
         let mut common = None;
         let mut notify = None;
+        let mut device = None;
         while next != 0 {
             let at = u16::from(next);
             let bit = 1u64 << (at / 4);
@@ -36,6 +39,20 @@ impl Registers {
             seen |= bit;
             let [id, link, len, kind] = read(at).to_le_bytes();
             next = link;
+            // Computing is optional. A missing device configuration
+            // capability must not disable the existing display transport.
+            if id == 9
+                && kind == 4
+                && len >= 16
+                && at + u16::from(len) <= 256
+                && read(at + 4) as u8 == 2
+                && read(at + 12) >= 16
+            {
+                let offset = read(at + 8);
+                if offset % 4 == 0 && offset <= BAR_BYTES as u32 - 16 {
+                    device = Some(offset);
+                }
+            }
             if id != 9 || !matches!(kind, 1 | 2) {
                 continue;
             }
@@ -77,6 +94,11 @@ impl Registers {
             notify,
             length,
             multiplier,
+            capsets: device
+                .filter(|&d| {
+                    (d + 16 <= common || d >= end) && (d + 16 <= notify || d >= notify + length)
+                })
+                .map(|d| d + 12),
         })
     }
 
@@ -118,6 +140,28 @@ impl Region {
 
 pub const HEADER: usize = 6;
 pub const DISPLAY_WORDS: usize = HEADER + 16 * 6;
+/// Two chains share one page. Leave room for a growing VirGL v2 reply.
+pub const REPLY_WORDS: usize = 448;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Virgl2 {
+    version: u32,
+    size: usize,
+}
+
+impl Virgl2 {
+    fn info(data: &[u32]) -> Option<Self> {
+        let &[2, version, bytes, _] = data else {
+            return None;
+        };
+        let size = HEADER + (bytes / 4) as usize;
+        (bytes % 4 == 0 && size > HEADER && size <= REPLY_WORDS).then_some(Self { version, size })
+    }
+}
+
+// virgl_caps_v1 has a version, four format masks, one flags word
+// and eleven 32-bit limits. It fits in the display response area.
+const VIRGL_WORDS: usize = HEADER + 1 + 4 * 16 + 1 + 11;
+const _: () = assert!(VIRGL_WORDS <= DISPLAY_WORDS);
 pub const REQUEST_WORDS: usize = HEADER + 8;
 const FENCE: u32 = 1;
 const RESOURCE: u32 = 1;
@@ -126,6 +170,9 @@ const B8G8R8X8_UNORM: u32 = 2;
 #[derive(Clone, Copy, Debug)]
 pub enum Command {
     DisplayInfo,
+    VirglCaps,
+    CapsetInfo(u32),
+    VirglCaps2(Virgl2),
     Create,
     Attach(u64),
     Bind,
@@ -138,10 +185,12 @@ pub enum Command {
 
 impl Command {
     pub fn response_words(self) -> usize {
-        if matches!(self, Self::DisplayInfo) {
-            DISPLAY_WORDS
-        } else {
-            HEADER
+        match self {
+            Self::DisplayInfo => DISPLAY_WORDS,
+            Self::VirglCaps => VIRGL_WORDS,
+            Self::CapsetInfo(_) => HEADER + 4,
+            Self::VirglCaps2(caps) => caps.size,
+            _ => HEADER,
         }
     }
 
@@ -159,6 +208,19 @@ impl Command {
         let payload = &mut words[HEADER..];
         let (opcode, count) = match self {
             Self::DisplayInfo => (0x100, 0),
+            Self::CapsetInfo(index) => {
+                payload[..2].copy_from_slice(&[index, 0]);
+                (0x108, 2)
+            }
+            Self::VirglCaps2(caps) => {
+                payload[..2].copy_from_slice(&[2, caps.version]);
+                (0x109, 2)
+            }
+            Self::VirglCaps => {
+                // VIRTIO_GPU_CMD_GET_CAPSET, CAPSET_VIRGL, version 1.
+                payload[..2].copy_from_slice(&[1, 1]);
+                (0x109, 2)
+            }
             Self::Create => {
                 payload[..4].copy_from_slice(&[RESOURCE, B8G8R8X8_UNORM, width, height]);
                 (0x101, 4)
@@ -219,6 +281,25 @@ impl Command {
     }
 
     pub fn completed(self, fence: u64, response: &[u32]) -> bool {
+        if matches!(
+            self,
+            Self::VirglCaps | Self::CapsetInfo(_) | Self::VirglCaps2(_)
+        ) {
+            let code = if matches!(self, Self::CapsetInfo(_)) {
+                0x1102
+            } else {
+                0x1103
+            };
+            // A fenced error for the optional capability query disables it.
+            // Malformed replies still invalidate the queue.
+            return match response.len() {
+                n if n == self.response_words() => response[0] == code && fenced(fence, response),
+                HEADER => {
+                    matches!(response[0], 0x1200 | 0x1201 | 0x1205) && fenced(fence, response)
+                }
+                _ => false,
+            };
+        }
         completed(matches!(self, Self::DisplayInfo), fence, response)
     }
 }
@@ -226,8 +307,10 @@ impl Command {
 pub fn completed(info: bool, fence: u64, response: &[u32]) -> bool {
     response.len() == if info { DISPLAY_WORDS } else { HEADER }
         && response[0] == if info { 0x1101 } else { 0x1100 }
-        && response[1] & FENCE != 0
-        && response[2] == fence as u32
-        && response[3] == (fence >> 32) as u32
+        && fenced(fence, response)
         && (!info || response[HEADER + 4] != 0)
+}
+
+fn fenced(fence: u64, response: &[u32]) -> bool {
+    response[1] & FENCE != 0 && response[2] == fence as u32 && response[3] == (fence >> 32) as u32
 }

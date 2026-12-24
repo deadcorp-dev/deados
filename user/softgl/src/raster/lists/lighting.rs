@@ -1,7 +1,15 @@
 //! Fixed-function object-space lists. Snapshot all shader inputs before
 //! the caller pops its matrices or a later list changes the material.
-use super::{CULL, Context, LIGHT0, LIGHTING, LitGroup, NORMALIZE, Surface, TEXTURE, Vertex};
+use super::{CULL, Context, LIGHTING, LitGroup, NORMALIZE, Surface, Vertex};
 use crate::math::{self, ID};
+use deados_abi::graphics::{TRIANGLE_LIGHTS, TRIANGLE_MULTI_WORDS};
+
+// The first two vectors straddle the constant ambient row of the
+// original one-light record. Subsequent pairs are contiguous.
+fn light_rows(index: usize) -> (usize, usize) {
+    let diffuse = 9 + 2 * index;
+    (if index == 0 { 7 } else { diffuse - 1 }, diffuse)
+}
 
 pub(super) fn group(
     c: &Context,
@@ -10,33 +18,36 @@ pub(super) fn group(
     start: usize,
     limit: usize,
 ) -> Option<LitGroup> {
-    let required = LIGHTING | LIGHT0 | NORMALIZE | CULL;
+    let required = LIGHTING | NORMALIZE | CULL;
     if c.flags & required != required
         || c.state.front != 0x901
         || c.state.cull != 0x405
         || c.state.range != [0., 1.]
         || c.viewport != [0, 0, w as i32, h as i32]
-        || c.flags & TEXTURE != 0 && c.matrices[2] != ID
+        || c.textures.fixed_mask() != 0 && c.matrices[2] != ID
         || c.programs.capturing.is_some()
     {
         return None;
     }
     let end = start.checked_add(plan.vertices).filter(|&n| n <= limit)?;
-    let (ambient, diffuse) = plan.material.map_or((c.ambient, c.diffuse), |m| (m, m));
-    let mut words = [0; 41];
+    let (ambient, terms) = c.lighting.list_rows(plan.material)?;
+    let mut words = [0; TRIANGLE_MULTI_WORDS];
     words[0] = end as u32;
     let mvp = math::mul(c.matrices[1], c.matrices[0]);
     let axes =
         [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]].map(|axis| math::normal(c.matrices[0], axis));
-    let mut rows = [[0.; 4]; 10];
+    let mut rows = [[0.; 4]; (TRIANGLE_MULTI_WORDS - 1) / 4];
     rows[..4].copy_from_slice(&mvp);
     for i in 0..3 {
         for j in 0..3 {
             rows[4 + i][j] = axes[j][i];
         }
-        rows[7][i] = c.light[i];
-        rows[8][i] = ambient[i] * c.legacy.global[i];
-        rows[9][i] = diffuse[i];
+        rows[8][i] = ambient[i];
+    }
+    for (i, (direction, diffuse)) in terms.into_iter().enumerate() {
+        let (l, d) = light_rows(i);
+        rows[l][..3].copy_from_slice(&direction);
+        rows[d][..3].copy_from_slice(&diffuse);
     }
     rows[8][3] = 1.;
     for (dst, f) in words[1..].iter_mut().zip(rows.into_iter().flatten()) {
@@ -67,13 +78,18 @@ impl Surface {
                     let [x, y, z, w, a, b, d, _] = self.batch.saved[i + j];
                     let dot = |r: [f32; 4]| r[0] * a + r[1] * b + r[2] * d;
                     let n = math::unit([dot(row(4)), dot(row(5)), dot(row(6))]);
-                    let l = row(7);
-                    let lambert = (l[0] * n[0] + l[1] * n[1] + l[2] * n[2]).max(0.);
+                    let mut rgb = row(8);
+                    for i in 0..TRIANGLE_LIGHTS {
+                        let (light, diffuse) = light_rows(i);
+                        let l = row(light);
+                        let lambert = (l[0] * n[0] + l[1] * n[1] + l[2] * n[2]).max(0.);
+                        for k in 0..3 {
+                            rgb[k] += lambert * row(diffuse)[k];
+                        }
+                    }
                     Vertex {
                         p: math::transform(mvp, [x, y, z, w]),
-                        rgb: core::array::from_fn(|k| {
-                            (row(8)[k] + lambert * row(9)[k]).clamp(0., 1.)
-                        }),
+                        rgb: core::array::from_fn(|k| rgb[k].clamp(0., 1.)),
                         uv: if self.batch.textured {
                             self.batch.uv[i + j]
                         } else {

@@ -3845,24 +3845,105 @@ uses the division of responsibilities in Microsoft's
 The current implementation is a CPU engine with a small Windows ABI
 subset. It cannot load Windows display drivers.
 
-The experimental OpenGL provider exposes one double-buffered generic
-RGB window format with depth. GDI32 owns pixel format selection and
+The experimental OpenGL provider exposes two double-buffered generic
+RGB window formats. GDI32 owns pixel format selection and
 `SwapBuffers`. A window keeps its format and buffers until destruction.
+A context can move between windows with the same pixel format.
 WGL binds one current context per thread. Failed switches unbind the
 caller. A context cannot be bound or deleted by a competing thread.
 The runtime releases bindings on normal thread exit and window destruction.
 
+On x86 and x64, [WGL context creation](../docs/audits/ioquake3.md#context-creation-and-sharing)
+supports the main layer through wglCreateContext and wglCreateLayerContext.
+wglGetProcAddress exposes ARB and EXT WGL extension strings, the ARB
+pixel format queries and chooser, and wglCreateContextAttribsARB.
+wglChoosePixelFormatARB filters both formats by exact flags, enums
+and minimum bit counts. A valid request with no match succeeds with a
+count of zero. Both have 24 RGB bits, no alpha plane and a copy swap.
+Format 1 has 32 depth bits. Format 2 has [24 depth bits and eight
+stencil bits](../docs/audits/ioquake3.md#window-depth-and-stencil).
+ChoosePixelFormat selects format 2 for a nonzero stencil request.
+Both report WGL_NO_ACCELERATION_ARB because there is no Windows ICD
+or MCD for the formats. Individual draws can use the device paths below.
+
+Null or empty context attributes and defined
+OpenGL 1.x and 2.x requests select the existing experimental 2.1 subset.
+Requests above 2.1, nonzero layers and nonzero flags fail. No core,
+debug or forward-compatible context is available. A failed creation
+leaves the calling thread's current context intact.
+
+The share argument or wglShareLists joins contexts into one group.
+An independent destination of wglShareLists must own no shareable objects
+and be outside primitive and display list recording. Groups cannot merge.
+A call with the same valid handle twice succeeds. For distinct handles
+an existing share group must still be empty for a repeated join to succeed.
+Display lists, textures, samplers, buffers, renderbuffers, shaders,
+programs and fences survive the creating context while another member
+remains. Bindings, texture zero, vertex arrays, framebuffers, queries,
+viewport and error state remain local. Deleting a name leaves other
+contexts' references to that generation intact, including attachments
+to an unbound framebuffer. The provider serializes GL calls across threads.
+
+[Raster positions and bitmaps](../docs/audits/ioquake3.md#raster-positions-and-bitmaps)
+use the current context's raster state. glRasterPos transforms and clips
+a position, capturing lighting and texture coordinates. glWindowPos
+sets window coordinates directly and applies the depth range. Its
+OpenGL 1.4 and ARB spellings resolve through wglGetProcAddress.
+glBitmap accepts client memory and unpack-buffer offsets, including
+row alignment, row length, skipped rows and pixels, and either bit order.
+A compiled bitmap owns its source bits. Replay uses the current raster
+position, fragment state and draw framebuffer. An empty bitmap moves
+a valid position. An invalid position suppresses drawing and movement.
+Visible runs can use the retained device frame path.
+
+[Pixel rectangles](../docs/audits/ioquake3.md#pixel-draws-zoom-and-framebuffer-copies)
+support glDrawPixels, glCopyPixels and glPixelZoom. Draws unpack
+color, depth, stencil or packed depth and stencil. Display lists own
+the unpacked input. Copies snapshot the selected read buffer on each
+execution, before resolving the draw attachment. Zoom is local to the
+context, supports either sign and leaves the raster position unchanged.
+Stencil transfers obey scissor and the front write mask. Combined
+transfers also obey the depth write mask.
+
+An eligible byte-color rectangle uses a nearest-filtered texture and
+two device triangles. Replaying a compiled draw can reuse its texture.
+A [VirGL color copy](../docs/audits/ioquake3.md#virgl-color-snapshots)
+can sample an independent snapshot of the current window. This requires
+a device-resident window, an in-bounds source, integer endpoints and
+zoom, compatible fragment state and a BGRA sampler. Unsupported copies
+and depth or stencil transfers still capture the source on the CPU.
+Other draws can submit runs through the existing fragment path. Color-index
+rendering, pixel transfer maps, nondefault transfer scales and biases,
+and selection mode remain unsupported.
+
+[Display lists](../docs/audits/ioquake3.md#display-list-offsets-and-replay)
+support GL_COMPILE and GL_COMPILE_AND_EXECUTE for recordable commands,
+with up to 64 nested calls. glCallLists accepts all ten offset types.
+A recorded call copies the input offsets and resolves the list names
+on replay. The list base is local to the context and sampled once per
+call. Floating offsets truncate toward zero. The tested Intel Windows
+driver rounds negative fractional offsets down. A direct glCallList
+of zero gives GL_INVALID_VALUE. Unassigned names in a group are ignored.
+
 On a verified [VirtIO-VGA GL device](../docs/HARDWARE.md#desktop-display),
-the standard x64 WGL provider batches eligible opaque fixed-function
-display lists on default drawables up to 512 by 512. VirGL interpolates
+the standard x86 and x64 WGL providers batch eligible opaque fixed-function
+display lists on format 1 drawables up to 512 by 512. VirGL interpolates
 colors and rasterizes filled triangles with LESS depth testing and depth
 writes. Consecutive eligible lists can share one submission across matrix
 pushes, pops, translations and rotations.
 
 For up to eight compatible lists, VirGL transforms object positions and
-normals, applies normalization, global ambient and directional LIGHT0
-diffuse lighting, then clips and culls. Each list has a separate draw
-range with its own matrices and material. This requires GL_NORMALIZE,
+normals, normalizes them, and clips and culls after lighting. The
+vertex program accepts up to eight directional lights. Each light has
+its own direction and diffuse product. The constant term includes
+emission, scene ambient and all enabled light ambient products. The
+shader discards negative normal-light dot products and clamps the
+color only after adding all diffuse terms. Positional lights, spotlights,
+active specular products and nonopaque diffuse materials use CPU
+vertex lighting.
+
+Each list has a separate draw range with its own matrices and
+material. The object-space path requires GL_NORMALIZE,
 CCW front faces, back-face culling, a full drawable viewport, default
 depth range, unit vertex W and an identity texture matrix when textured.
 The material must stay constant across primitives within each list.
@@ -3895,70 +3976,229 @@ transforms, lights, fogs, clips and culls each vertex. The device
 reproduces depth tests and writes, alpha tests, separate blend factors
 and equations, blend color, RGB write masks, scissor and polygon
 offset. It samples one unit-zero 2D texture up to 2048 by 2048 with
-the CPU's environment and format rules, repeat, edge or GL_CLAMP border
-wrapping, nearest, linear or mip filtering and a mip LOD bias in
-sixteenths. Window alpha stays one.
+the CPU's environment and format rules. The retained sampler supports
+repeat, mirrored repeat, [mirror clamp to edge](../docs/audits/d3d11.md#mirror-once-addressing),
+edge clamp, [border colors](../docs/audits/d3d11.md#sampler-border-colors),
+nearest, linear or mip filtering and a mip LOD bias in sixteenths.
+Gen6 requires a transparent black border after format expansion.
+The [LOD limits](../docs/audits/d3d11.md#sampler-lod-limits) can select
+part of the mip chain. After bias and limits, positive LOD selects
+minification. Zero and negative LOD select magnification. This
+[filter choice](../docs/audits/d3d11.md#device-minification-and-magnification)
+applies to both levels of a mip blend. Bias must be exact in signed
+sixteenths from -8 to 7.9375. Limits inside the chain must be exact in
+sixteenths.
+[VirGL sRGB sampling](../docs/audits/d3d11.md#virgl-srgb-sampling)
+uses the device's RGBA8 sRGB sampler format when advertised. The CPU
+expands S3TC blocks before upload. RGB decoding precedes filtering and
+alpha stays linear. [RGTC](../docs/audits/ioquake3.md#rgtc-textures)
+uses R16G16_UNORM for unsigned data and R32G32_FLOAT for signed data
+after CPU decoding. The Intel retained frame backend and devices without
+the corresponding sampler format use software for these reads. Window
+alpha stays one.
 GLSL triangles use device frames when their fragment program reduces
 to a fixed combine for that triangle. Uniforms, and varyings equal at
 the three vertices, act as constants, so branches on them fold. The
 program must not write depth or several outputs. The result must be
-interpolated color, or one 2D read at interpolated coordinates times
-interpolated color in every channel or only in alpha, or its RGB with
-interpolated alpha. Colors must stay in [0, 1]. A discard that compares
+interpolated color, a [component-wise product](../docs/audits/d3d11.md#fragment-color-products)
+of two interpolated colors, or one 1D or 2D read at interpolated coordinates
+times interpolated color in every channel or only in alpha, or its RGB
+with interpolated alpha. A [pair of reads](../docs/audits/d3d11.md#two-texture-draws)
+can also feed a component-wise add or multiply. Both lookups use
+unmodified RGBA and independent perspective UV coordinates.
+The product can include an interpolated RGBA factor in [0, 1].
+The factor can multiply either sample before the other sample enters
+the product, or multiply the completed product. The device preserves
+that [multiplication order](../docs/audits/d3d11.md#color-modulation-of-two-samples).
+[Independent samplers](../docs/audits/d3d11.md#independent-samplers)
+on VirGL can use separate wrapping, spatial filtering and bias.
+The [two units](../docs/audits/ioquake3.md#nearest-mip-selection-on-two-units)
+can independently use the base level, select the nearest mip or
+[interpolate between mip levels](../docs/audits/d3d12.md#independent-mip-filtering-and-limits).
+Each sampler can limit the LOD range in sixteenths of a level.
+Both units can set [different borders and coordinate limits](../docs/audits/d3d11.md#independent-addressing-on-two-textures).
+GL_MIRROR_CLAMP_TO_EDGE reflects once. For GL_CLAMP, two nearest
+spatial filters use the edge and two linear filters include half
+the border at the edge. Mixed GL_CLAMP filters still use software.
+[Gen6](../docs/audits/d3d11.md#independent-samplers-on-gen6) accepts
+separate filters, mip ranges and mirror-once axes with transparent
+black borders. Linear GL_CLAMP uses software on Gen6.
+Devices lacking independent sampler support require matching sampler
+state for both units. For untextured products each
+channel can use its own pair of factors. A lone value uses one as the other factor. Both
+inputs must stay in [0, 1]. This works for windows and eligible
+framebuffer attachments. Shader colors must stay in [0, 1]. The device
+receives [floating-point vertex colors](../docs/audits/d3d11.md#floating-point-vertex-colors)
+when any channel would lose precision in RGBA8. Interpolation and
+modulation precede conversion to the target format. A discard that compares
 the result alpha with a constant in [0, 1] becomes the alpha test unless
 fixed alpha testing is also on. A triangle that discards on every path
-draws nothing. Flat shading, gl_FragCoord, derivatives, nonlinear
-functions of varying values and other texture uses stay on the CPU.
-Full clears use device clears. Scissored or masked clears draw a quad.
+draws nothing. Discard based on a product in alpha, flat shading,
+gl_FragCoord, derivatives, other nonlinear functions of varying values
+and other texture uses stay on the CPU.
+Format 2 uses retained frames for eligible lists and ordinary draws
+when the device supports D24S8. Otherwise window rendering uses the CPU.
+The packed plane supports two-sided stencil with or without depth testing.
+Full clears use device clears. Scissored or masked clears and upper-half
+odd D24 codes below the maximum use a quad to preserve precision.
 On the EliteBook, `SwapBuffers` has the render engine copy color into
 the panel plane when the window is a top-level client of the drawable's
 size with no paint in progress, nothing covers it, no cursor ink touches
-it and the desktop has no pending composition. Otherwise, and always on
-VirGL, it reads color back once and presents it through GDI. The desktop
-gets the presented pixels back before it composes, reads or covers the
-client; `SetCursorPos` counts as pointer motion for this.
+it and the desktop has no pending composition.
+[VirGL](../docs/audits/d3d11.md#retained-frame-presentation-on-virgl)
+can present a visible, unobstructed client wholly on screen when its
+size matches the retained drawable, up to 2,048 pixels per side. It
+copies the published color to a separate device image and overlays
+cursor ink on the scanout. Clients above 512 pixels on either axis
+share a [larger snapshot](../docs/audits/d3d11.md#large-retained-windows)
+allocated on first use. If the guest cannot reserve that storage or
+the client is ineligible, the renderer reads color back for GDI.
+The desktop restores the published pixels before composition, pixel
+reads or coverage by another window.
 Window reads, copies and blits first bring back the planes they use.
 Lines, points, line or point polygon modes, other GLSL programs, sample
-queries, depth or sRGB textures, `GL_BLEND` with alpha textures and
+queries, depth textures, unsupported sRGB reads, `GL_BLEND` with alpha textures and
 unknown enums return both planes to the CPU. The CPU then keeps the
 drawable for 1, 2, 4 and up to 256 swaps after successive demotions.
-A failed transfer or submission returns every drawable in the process
-to the CPU for good; frames drawn since the last readback are lost.
+A failed transfer disables the device path for that drawable. A failed
+stream submission disables it across the process. Frames drawn since
+the last readback can be lost. A window read or framebuffer blit that
+cannot retrieve the requested planes reports INVALID_OPERATION and
+leaves the destination untouched.
 Retired texture copies are released after the last recorded stream
 that can sample them. Every stream sets state before its first
 triangles, and the kernel rejects a malformed stream as a whole.
 
-In x64 and x86 processes, Direct3D 9 records the same frames for its
-back buffer. It does this for triangle lists, strips and fans with no
+WGL exposes [OpenGL fence sync objects](../docs/audits/ioquake3.md#fences-and-device-submission)
+through wglGetProcAddress. glFlush, glFinish and glFenceSync resolve
+pending display lists and submit any retained frame commands. The
+transport waits for completion without transferring color or depth.
+A failed device submission raises INVALID_OPERATION and the fence call
+returns null. Fences belong to the creating context's share group.
+Every successfully created fence is already signaled.
+Client waits validate flags and return ALREADY_SIGNALED, including
+zero-timeout polls. Server waits require zero flags and TIMEOUT_IGNORED.
+The maximum server wait is the largest signed 64-bit nanosecond value.
+glGetInteger64v also widens the supported integer state queries.
+
+Direct3D 1, 2, 3, 7 and 8 on x86 and Direct3D 9 and 9Ex on x86 and x64 record the
+same frames for eligible color targets. This covers triangle lists, strips and fans with no
 shaders and no stencil whose color and alpha stages select or modulate
 diffuse and one stage-zero 2D texture. The texture's levels are copied
-to the device on first use and again after any write to it. Wrap and
-clamp addressing, point and linear filters, mip filtering and the mip
-LOD bias carry over; mirror and border addressing, sRGB reads, a
-maximum mip level, SetLOD and texture-coordinate transforms other than
-D3DTTFF_COUNT2 stay on the CPU. With linear vertex fog the CPU still
-computes each vertex's factor; the device blends RGB toward
-D3DRS_FOGCOLOR after the texture stages and keeps alpha. It interpolates
-the factor with perspective correction, where the CPU interpolates it
-linearly in screen space. A bound D16, D24S8 or D24X8
-surface of the back buffer's size keeps its depth on the device. The
-device reproduces culling, flat shading, the depth test and write,
-alpha test, D3DBLEND factors one through ten with all five blend
-operations, write masks, and the viewport and scissor bounds. X8 alpha
-stays opaque. Clears without stencil and without sRGB conversion stay on
-the device. `Present` copies color directly as `SwapBuffers` does when
-the client has the back buffer's size. Lock, StretchRect, ColorFill,
-UpdateSurface, GetRenderTargetData and GDI presentation first bring
-back the plane they touch, and SetDepthStencilSurface brings back the
-depth of the surface it unbinds. Other draws and clears return both
-planes and stay on the CPU with the same backoff. An occlusion query
-keeps that device on the CPU, and Reset discards the device planes.
+to the device on first use and again after any write to it. Wrap,
+clamp, [mirror and border addressing](../docs/audits/d3d11.md#retained-texture-addressing),
+point and linear filters, mip filtering and the mip LOD bias carry over.
+Direct3D 8 and 9 support [mirror-once](../docs/audits/d3d11.md#mirror-once-addressing)
+on either axis and report D3DPTADDRESSCAPS_MIRRORONCE.
+VirGL accepts [custom border colors](../docs/audits/d3d11.md#sampler-border-colors)
+in D3D8 and D3D9. D3DSAMP_SRGBTEXTURE decodes stored texels and
+leaves the border in linear space.
+In Direct3D 9 and 9Ex, changing D3DSAMP_SRGBTEXTURE replaces the
+cached texture on its next device draw. VirGL requires the sRGB
+sampler format for these reads. Direct3D 8 and 9 support
+[MAXMIPLEVEL and managed SetLOD](../docs/audits/d3d11.md#sampler-lod-limits)
+on the device with matching spatial filters. With mip filtering off,
+only SetLOD restricts the level. With mip filtering on, bias must be
+exact in signed sixteenths from -8 to 7.9375. Gen6 uses software for
+nonzero border colors. Texture-coordinate transforms other than
+D3DTTFF_COUNT2 stay on the CPU.
 
-WGL and the x64 Direct3D 10, 10.1 and 11 device share the synchronous
-VirGL triangle submission and readback checks. Both require the exact
-byte count and a complete depth plane with values in [0, 1] before
-merging any pixels. Retained geometry, texture streams and direct
-presentation are currently specific to WGL.
+[Direct3D 3 and 7](../docs/audits/d3d11.md#direct3d-3-and-7-light-maps)
+and [Direct3D 8, 9 and 9Ex](../docs/audits/d3d11.md#direct3d-8-and-9-light-maps)
+can use both 2D bindings in one frame command. Stage zero can copy
+the texel or modulate it by white. Stage one can add or multiply
+CURRENT and TEXTURE in all channels. For multiplication, stage zero
+can also modulate the texel by [diffuse color](../docs/audits/d3d11.md#color-modulation-of-two-samples)
+in RGB, alpha or both. The frame carries floating-point colors
+when the selected components cannot round-trip through bytes.
+Stage one can also
+[add RGB and multiply alpha](../docs/audits/d3d11.md#rgb-addition-with-multiplied-alpha)
+with saturation before alpha testing and blending. The pair excludes
+fog. VirGL supports independent spatial filters and
+[distinct border colors](../docs/audits/d3d11.md#independent-addressing-on-two-textures)
+on both stages. Direct3D 8 and 9 can also use mirror-once on
+either axis of either stage. The
+[Direct3D 9Ex comparison](../docs/audits/d3d11.md#direct3d-9ex-shared-mip-chain)
+covers point mip selection, interpolation and level limits on
+one or both stages. A shared texture supplies the longer mip chain.
+[Gen6](../docs/audits/d3d11.md#independent-samplers-on-gen6) also
+accepts independent filters, mirror-once axes and mip limits.
+Both borders must be zero on Gen6.
+An RGBA sum with blending or alpha testing, or two views of one
+resource with different sRGB decoding, uses the CPU. Devices without
+the pair capability keep the single-texture path and use software
+for the cascade.
+
+The ps_2_0 and ps_3_0 device paths accept a single direct sample
+and a sum or product of two unmodified samples. Each read may use
+a different sampler slot and coordinate register. A [color factor](../docs/audits/d3d11.md#direct3d-9-shader-modulation)
+can multiply one sample, either sample before a product, or the
+product itself. The sample operations use full-register MOV and
+MUL without saturation. A factor can select diffuse components or
+come from DEF and the current device constants. The CPU evaluates
+full-register, unsaturated arithmetic on constants once per draw.
+The [Shader Model 3 control flow](../docs/audits/d3d11.md#direct3d-9-shader-control-flow)
+path can resolve conditions and iteration counts before a draw when
+their operands are known. The selected tint can change while both
+textures stay resident. Pixel-dependent branches use the interpreter. Constant channels must be zero or normal floats in
+[0, 1]. A two-sample draw with this factor needs the additional
+frame capability for color modulation. Other supported shader operations
+use the CPU.
+
+On VirGL, eligible fixed-function single-texture draws with base-level
+linear filtering use [rounded interpolation](../docs/audits/d3d11.md#perspective-filtering)
+in the fragment shader. This preserves the observed Windows byte
+rounding on the perspective ramp. Paired, mipmapped, sRGB and fogged
+draws retain their existing filters.
+
+With linear vertex fog the CPU computes each vertex's factor. The device
+blends RGB toward D3DRS_FOGCOLOR after the texture stages and keeps alpha. It interpolates
+the factor with perspective correction, where the CPU interpolates it
+linearly in screen space. A bound D16, D24S8 or D24X8 surface must
+match the active color target for device rendering. [D16](../docs/audits/d3d11.md#virgl-depth-formats)
+uses a device UNORM16 plane when supported and otherwise uses software.
+[D24X8 and D24S8](../docs/audits/d3d11.md#packed-depth-and-stencil)
+require a packed device plane with 24-bit UNORM depth. D24S8 supports
+masked stencil comparisons and writes, including separate clockwise
+and counterclockwise operations. The device reproduces culling,
+flat shading, the depth test and write, alpha test, D3DBLEND factors
+one through ten with all five blend operations, write masks, and
+the viewport and scissor bounds. X8 alpha stays opaque. Full and
+rectangular clears can select depth and stencil independently. Clears
+requiring sRGB conversion use software.
+`Present` copies color directly as `SwapBuffers` does when the
+client has the back buffer's size.
+
+[Direct3D 9 and 9Ex render targets](../docs/audits/d3d11.md#direct3d-9-render-target-copies)
+can keep independent device color planes for the back buffer, standalone
+targets and renderable texture levels. Switching either attachment
+returns the shared depth plane to its CPU image. A whole or rectangular
+`ColorFill` on an eligible default-pool target or offscreen plain
+surface ignores the current viewport, scissor and draw state.
+`StretchRect` accepts distinct default-pool A8R8G8B8 or X8R8G8B8
+surfaces. A texture, render target or offscreen plain surface can feed a
+render target. Two offscreen plain surfaces require equal rectangle
+extents. Depth, multisampling and in-place copies are unsupported.
+
+On VirGL, same-format copies between eligible images transfer the
+rectangle directly. Scaling uses an independent snapshot of the
+source rectangle, with edge clamping and point or bilinear filtering.
+The same snapshot mechanism supplies a reusable base-level view of a
+rendered texture for linear-color sampling. Writes invalidate that view.
+The CPU handles format changes, unavailable device operations, and
+preparing sRGB and mipmapped views of rendered textures. Locks,
+`UpdateSurface`, `GetRenderTargetData` and GDI presentation read back
+the planes they need. Repeated reads reuse current CPU copies. Other
+draws and clears can return both planes and stay on the CPU with the
+same backoff. Occlusion queries use the CPU. Reset replaces implicit
+surfaces. Referenced targets can survive ResetEx.
+
+On x86 and x64, the WGL list renderer and the Direct3D 10, 10.1 and 11
+devices share the synchronous VirGL triangle transport.
+They require the exact byte count and a complete depth plane with values
+in [0, 1] before merging pixels. WGL uses retained geometry and texture
+streams. Direct3D can retain color and depth across batches and present
+eligible DXGI windows. The separate Gen6 tile path remains x64 only.
 
 The private `TRIANGLE_LIMIT` query returns zero or a maximum of 3072
 vertices. `DRAW_TRIANGLES` takes the input pointer in low and high words,
@@ -3997,14 +4237,22 @@ discards its ticket.
 
 `DRAW_TRIANGLES` and `PRESENT_TRIANGLES` can append three words after any texture arguments
 to select object-space lighting. These give the low and high pointer words
-and a count of 1..=8 records. Each record starts with an increasing,
-exclusive vertex end divisible by three. The last end must equal the
-vertex count. Ten binary32 vectors of four components follow in row order.
-They hold four model-view-projection rows, three padded inverse-transpose
-normal rows, a light direction, ambient product and diffuse material.
-Ambient alpha is one and diffuse alpha is zero. In this mode each vertex
-contains object XYZ, one, normal XYZ and zero. All vertex and constant
-components must be finite with magnitude at most 65536.
+and a count of 1..=8 records with an optional flag in bit 31.
+Each record starts with an increasing, exclusive vertex end divisible
+by three. The last end must equal the vertex count. Ten binary32
+vectors of four components follow in row order. They hold four
+model-view-projection rows, three padded inverse-transpose normal
+rows, a light direction, the constant color and a diffuse product.
+Constant alpha is one and diffuse alpha is zero.
+
+With bit 31 clear, each record occupies 41 words. With
+`TRIANGLE_MULTI_LIGHT` set, every record in the batch occupies 97
+words. The additional seven pairs each hold a direction and diffuse
+product, with both fourth components zero. WGL zeroes unused pairs.
+The kernel checks the count and selected size before copying the
+table and validates every record before submission. Each object
+vertex contains XYZ, one, normal XYZ and zero. All vertex and
+constant components must be finite with magnitude at most 65536.
 
 The pointer forms of both requests capture complete expanded geometry.
 The kernel compares each corner with the preceding triangle. Reuse
@@ -4059,6 +4307,9 @@ On a shorter or divergent sequence, SoftGL recovers the matching prefix
 from the saved object vertices and UVs before completing the new batch.
 The same copies support software replay if the renderer rejects the
 draw. Deleting a list or reusing its name cannot change pending work.
+The drawable counts geometry reuse separately from successful
+resident readbacks, accepted direct swaps and software replays of
+object-space groups.
 
 For a whole, on-screen top-level client on an unscaled display,
 `SwapBuffers` can use `PRESENT_TRIANGLES` during a single active paint.
@@ -4132,12 +4383,13 @@ draw captures its own pixels. The kernel captures UVs at geometry
 registration or pointer submission. Each UV component must be finite
 and in [-65536, 65536].
 
-WGL caches two registrations per context by texture object generation
+WGL caches two registrations per share group by texture object generation
 and sampled level count. Texture edits, mip generation, mutable
 framebuffer access and deletion invalidate that object's registrations.
-`RELEASE_IMAGE` takes one handle. Context teardown releases cached
-handles and process exit retires any remaining ones. Two handles per
-process and three per device leave at least one of the four image slots
+`RELEASE_IMAGE` takes one handle. Switching between group members
+invalidates the private texture-zero registration. Group teardown
+releases cached handles and process exit retires any remaining ones.
+Two handles per process and three per device leave at least one of the four image slots
 available for pointer draws. WGL uses that path if registration fails.
 
 An upload can share an existing slot with identical dimensions, level
@@ -4168,19 +4420,22 @@ it needs the framebuffer in application memory.
 
 A clean desktop can keep the published client on the GPU across
 queued keys and button-free pointer input.
-While only the published frame is active, the cursor can enter, move
-within and leave the client. The driver queues the erase and redraw
-on the GPU. Rapid movement can replace a pending cursor destination
+The cursor can enter, move within and leave the client while a
+[replacement paint is staged](../docs/audits/graphics.md#cursor-movement-during-a-staged-paint)
+for the same owner, window and region. The driver queues the erase
+and redraw against the last published color on the GPU. Rapid
+movement can replace a pending cursor destination
 before it reaches the screen. A new frame may render offscreen during
 a cursor update. Its presentation follows the cursor flush and can
 include the latest pending destination. This affects only the visual
 update. Before CPU cursor operations resume, the driver finishes
 queued work and the desktop restores the published color and
 refreshes the saved pixels beneath the current glyph.
-With a replacement paint staged, both endpoints must still leave room
-for every supported cursor shape. Changing the shape restores the
-client before replacing the glyph. Capture, drag, button transitions,
-lost input and pointer overflow force a restore before dispatch.
+If a paint is staged before the first frame is published, both
+endpoints must still leave room for every supported cursor shape.
+Changing the shape restores the client before replacing the glyph.
+Capture, drag, button transitions, lost input and pointer overflow
+force a restore before dispatch.
 If dispatch requests desktop composition, the kernel restores the
 client before presenting the change.
 
@@ -4382,9 +4637,14 @@ The x64 runtime exposes private process counters to `dxdiag`. They count
 Gen6 tiles and VirGL triangle readbacks separately. Successful intermediate
 VirGL submissions add no readbacks. Rejected submissions and failed
 readbacks increment the rejection count. Counter 5 records successful
-direct DXGI presents. Window ineligibility adds no rejection. Desktop
-restoration and WGL presentation are outside these counters. A VirGL
-host can itself use a software renderer.
+direct DXGI presents. Counters 6 through 9 cover retained device surfaces
+used by D3D9 and WGL. They count accepted command streams, completed
+color reads, direct surface presents and rejected submissions or plane
+transfers. An extra depth read adds no color read. DxDiag reports
+device frames separately from tiles and triangle batches. An interval
+with multiple transports has no single counter result. Window
+ineligibility adds no rejection. Desktop restoration and GDI copies
+are outside these counters. A VirGL host can itself use a software renderer.
 A later sequence check or a failed neighboring tile can still force software
 rendering. These counts cannot establish GPU utilization or how many whole
 frames ran on hardware. Older runtimes can run the tests without counters.
@@ -4443,24 +4703,100 @@ to pass with GPU activity and no rejections, and both files to save.
 `opengl32.dll` exposes the Windows 1.1 entry points implemented by the
 software renderer. The fixed-function subset supports immediate
 geometry, indexed and sequential client arrays, compile-only geometry lists,
-modelview, projection and texture matrices, a directional light, one user
+modelview, projection and texture matrices, fixed-function lighting, one user
 clip plane, scissoring, face culling, alpha and depth tests, RGB masks,
-blending and back-buffer readback. A context owns its texture names, images
-and array descriptors. The application owns the client array data until
+blending and back-buffer readback. Each context owns its array descriptors
+and texture bindings. The application owns the client array data until
 the draw consumes it. Display lists retain the submitted vertex values.
-Legacy state includes vertex fog (linear, exponential and squared exponential),
-linear texture coordinate generation and a single directional light with
-ambient and color material controls. Fog is approximated at vertices.
-Layer buffer swaps support the main plane only.
+Legacy state includes linear texture coordinate generation and
+vertex fog (linear, exponential and squared exponential). The fog
+parameter calls accept scalar and vector inputs. Fog color takes
+four components. Fog is approximated at vertices. Layer buffer swaps
+support the main plane only.
 
-With a current context, `wglGetProcAddress` also resolves selected OpenGL
-2.0 commands and later buffer, vertex array and framebuffer commands. The
-version strings report OpenGL 2.1 and GLSL 1.20, both labelled experimental.
-Pixel buffer objects and non-square matrices are not implemented, and the
-extension string is empty. A context owns its shader
-and program objects, buffer storage and vertex array objects. A linked
-program retains its compiled stages across shader deletion. Deletion of
-a current program takes effect on unbind.
+[Fixed-function lighting](../docs/audits/ioquake3.md#fixed-function-lighting-and-materials)
+supports eight independent lights with ambient, diffuse and specular
+colors, positional attenuation and spotlight cutoff and exponent.
+Positions and directions are stored in eye coordinates at execution.
+The model supports scene ambient, local or infinite viewing and
+one-sided or two-sided lighting. Material calls set front and back
+properties independently, including between vertices. Color material
+tracking can override the selected properties of either or both
+faces. Diffuse material supplies lit alpha. Clipping interpolates both
+face colors before selection. Points and lines use the front color.
+Light and material getters return one, three or four components
+according to the selector. Color indexes are queryable state on
+RGBA drawables. Color-index rendering and separate specular color
+remain unsupported. Vertex lighting uses single-precision arithmetic
+with approximate powers for specular highlights and spotlights.
+
+[VirGL vertex lighting](../docs/audits/ioquake3.md#directional-lighting-for-immediate-and-array-draws)
+can process up to eight directional lights on filled window primitives.
+This includes rectangles, immediate vertices and array draws with
+constant front material, no specular contribution and at most texture
+unit zero. The device transforms normals, optionally normalizes them
+and keeps floating-point color through interpolation. The CPU still
+transforms positions. Clipping or a material update between vertices
+returns the rest of the primitive sequence to CPU lighting. Two-sided
+lighting, color material, fog and positional lights also use the CPU.
+
+[Matrix operations](../docs/audits/ioquake3.md#fixed-function-matrix-operations)
+load or post-multiply the top of the selected modelview, projection or
+texture stack. Calls accept float or double inputs and store single-precision
+matrices. Each stack holds up to 32 entries including its initial identity.
+The conventional calls use column order. The OpenGL 1.3 transpose forms
+and ARB aliases use row order with the same stacks. Queries accept either
+order, including for the current server texture unit. The imaging subset
+and color matrix remain unsupported.
+
+[Immediate submission](../docs/audits/ioquake3.md#immediate-vertices-and-interleaved-arrays)
+accepts the scalar and vector forms of glColor, glNormal, glVertex and
+glRect. Vectors are copied at the call. A rectangle emits one quad and
+cannot interrupt an open primitive, including on list replay. Conventional
+state uses single precision. Floating-point current colors may be outside
+the unit interval. glGetDoublev widens supported real state and converts
+integer queries directly. glInterleavedArrays accepts all 14 Windows 1.1
+layouts in client memory or a bound array buffer. It changes the vertex,
+normal, color and selected client texture arrays together. Disabled fields
+retain their descriptors and references. Edge flags, color-index arrays
+and client attribute stacks remain unsupported.
+
+[Fixed-function multitexturing](../docs/audits/ioquake3.md#fixed-function-multitexturing)
+supports eight conventional 2D units. Each has a texture enable, current
+coordinates, linear coordinate generation, a matrix stack and a texture
+environment. `glActiveTexture` selects server state and the texture binding.
+The additional eight shader image units have no conventional coordinate
+sets. `glClientActiveTexture` selects the coordinate array for pointer,
+enable and query commands. Each vertex array retains its captured buffers.
+`glTexCoord` sets unit zero. `glMultiTexCoord` selects an explicit set.
+The scalar and vector forms accept short, integer, float and double inputs
+and store single-precision coordinates.
+
+Complete enabled units run in increasing order. The environments support
+REPLACE, MODULATE, DECAL, BLEND, ADD and COMBINE. The latter supports separate
+RGB and alpha functions, scales, operands, environment constants, primary
+and previous colors, and direct references to other enabled units' filtered
+texels. DOT3_RGB and DOT3_RGBA use the RGB operands. The frame device can
+draw two compatible unprojected 2D reads. The first stage can modulate
+its texel by primary color before the second multiplies by its texel.
+RGB replacement on a format without alpha preserves primary alpha.
+Signed RGTC on the first stage uses software. When the first stage
+supplies the texel alone, the second supports RGBA products, RGBA sums
+and RGB addition with multiplied alpha. The latter covers
+GL_ADD on RGBA and luminance-alpha textures and the equivalent
+unscaled GL_COMBINE operations on TEXTURE and PREVIOUS.
+General combinations, longer cascades and incompatible sampler states use
+software. Whole-list device reuse is limited to unit zero.
+
+With a current context, `wglGetProcAddress` resolves the OpenGL 1.3
+multitexture commands and ARB aliases, selected OpenGL 2.0 commands and later
+buffer, vertex array and framebuffer commands. The version strings report
+OpenGL 2.1 and GLSL 1.20, both labelled experimental. The GL extension string
+lists `GL_ARB_multitexture` and `GL_ARB_transpose_matrix`. WGL reports its
+own extensions separately.
+A linked program retains its compiled stages across shader deletion.
+Deletion of a current program takes effect after the last context unbinds
+the program or is destroyed.
 Array pointers capture the array buffer binding. An element buffer makes
 the indices argument a byte offset. Buffer-backed reads check the range
 against the current storage at draw time. `glGetBufferSubData` supports
@@ -4468,65 +4804,211 @@ bounded readback. `glGetBufferParameteriv` reports size, usage, access
 and mapping state. Indexed draws may reuse a transformed vertex within
 the same instance of a draw call.
 
+[Pixel buffer objects](../docs/audits/ioquake3.md#pixel-buffer-transfers)
+use the ordinary shareable buffer storage. Pack and unpack bindings and
+pixel store settings are local to the context. With a buffer bound, the
+pixel pointer is a byte offset, including offset zero. The 1D and 2D image,
+subimage, texture retrieval and framebuffer read commands check the full
+range through the last pixel before transfer. A nonpersistent mapping,
+misaligned datum or range beyond storage produces `GL_INVALID_OPERATION`.
+Transfers use synchronous CPU access.
+
+`glPixelStorei` and `glPixelStoref` control row length, skipped rows and
+pixels, byte swapping and alignment of 1, 2, 4 or 8 bytes. Image height,
+skipped images and bitmap bit order are queryable and have no effect on
+these 1D and 2D transfers. Color transfers accept unsigned bytes for red, green,
+blue, alpha, luminance, luminance-alpha, RG, RGB, BGR, RGBA and BGRA.
+RGBA and BGRA also accept unsigned 8:8:8:8 words in either order.
+Texture and framebuffer color readback accepts FLOAT for these formats
+except luminance and luminance-alpha. A float pack buffer offset must
+be divisible by four. Byte swapping applies to individual components.
+`glGetTexImage` reads stored 1D and 2D levels before sampling. Compressed image
+commands transfer contiguous blocks without compressed pixel store modes.
+`glReadnPixels`, `glGetnTexImage` and `glGetnCompressedTexImage` and their
+ARB aliases check the supplied byte limit. A negative limit produces
+`GL_INVALID_VALUE` and a short buffer produces `GL_INVALID_OPERATION`.
+These commands do not provide full context robustness support.
+
 `glDrawArraysInstanced` and `glDrawElementsInstanced` repeat the primitive
 sequence with a zero-based instance ID. `glVertexAttribDivisor` sets
-per-array attribute stepping. A nonzero divisor fetches the instance ID
-divided by that value with the fraction discarded. Ordinary draws use
-instance zero. All three commands have ARB aliases. There is no base
-instance or indirect draw support.
+per-array attribute stepping. All three commands have ARB aliases. When
+the divisor is nonzero, the attribute index is the base instance plus the
+integer quotient of the instance ID and divisor. The base instance defaults
+to zero. Ordinary draws use instance zero. The [base and indirect draw
+checks](../docs/audits/ioquake3.md#base-offsets-and-indirect-drawing)
+cover the array and element base-instance commands and signed base
+vertices on indexed, range, instanced and multi-draw commands.
 
 `glMultiDrawArrays` and `glMultiDrawElements` submit separate primitive
 sequences and skip zero counts. `glDrawRangeElements` rejects a reversed
 range and uses the ordinary indexed storage checks. `glIsEnabled` reports
 supported fixed-function capabilities, client arrays and primitive restart.
-The restart enable and index belong to the context. A matching index ends
-the current primitive before attribute fetch and starts a fresh sequence
-within the same instance. Non-indexed draws compare the index with
+The restart enable and index belong to the context. A matching raw index
+ends the primitive before addition of the signed base vertex or attribute
+fetch. The resulting vertex index uses 32-bit unsigned arithmetic. DeadOS
+rejects a negative result. Fixed restart takes precedence and uses the
+maximum value of the element type. It ignores non-indexed draws. With
+only custom restart enabled, non-indexed draws compare the index with
 `first + n` as observed on the [tested Windows driver](../docs/audits/ioquake3.md#primitive-restart-and-multiple-draws).
+
+Indirect array and element draws read four or five 32-bit words from
+client memory or the context's draw indirect buffer. Indexed commands
+require an element buffer and count the first index in elements. Multiple
+draws accept packed records or a positive byte stride divisible by four.
+The count variants and their ARB aliases read a four-byte count from
+the context's parameter buffer and clamp it to the caller's limit.
+Offsets into command and parameter storage must be four-byte aligned.
+The CPU reads the commands before submitting the corresponding draws.
+Nonpersistent mappings and active capture destinations cannot supply
+commands or counts.
+Nonempty commands require vertex counts, instance counts and non-indexed
+starts that fit signed 32-bit values. Command records can share storage
+with [compute output](../docs/audits/ioquake3.md#opengl-compute-dispatch).
 
 The default vertex array and named arrays each store their element
 binding, generic attributes and supported fixed-function array descriptors.
-`glGenVertexArrays` reserves a name until its first bind. Deleting the
-current array restores the default. A named array rejects non-null client
-pointers without an array buffer. Deleting a buffer detaches it from the
-current array. Other arrays retain the old store until their final
-reference is replaced or deleted, even if the buffer name is reused.
+`glGenVertexArrays` reserves a name until its first bind.
+`glCreateVertexArrays` creates initialized arrays immediately. The named
+commands can edit or query inactive arrays, including array zero.
+Deleting the current array restores the default. A named array rejects
+non-null client pointers without an array buffer. Deleting a buffer
+detaches it from the current array. Other arrays retain the old store
+until their final binding is replaced or deleted, even if no attribute
+uses it or the buffer name is reused.
+
+[Separate vertex bindings](../docs/audits/ioquake3.md#separate-vertex-bindings)
+support 16 attributes and 16 binding points, with byte strides up to
+2048 and relative field offsets up to 2047. Each binding supplies one
+buffer, base offset, stride and instance divisor. Attributes select
+bindings independently. The multi-bind calls validate the complete
+range before processing individual entries. An invalid entry leaves
+that binding unchanged. A null buffer list restores buffer zero, byte
+offset zero and stride 16 while preserving divisors.
+
+A zero binding stride repeats one record. `glVertexAttribPointer`,
+`glVertexAttribIPointer` and `glVertexAttribLPointer` instead derive a
+tightly packed stride for zero and record the original arguments for
+queries. Each restores the attribute's same-numbered binding and resets
+its relative offset. `glVertexAttribDivisor` also restores the
+same-numbered binding. Use `glVertexBindingDivisor` to change the rate
+for all fields on a shared binding.
+
+Generic formats include signed and unsigned 8, 16 and 32-bit components,
+fixed 16.16, half, float, double, packed 2:10:10:10 and unsigned 10F:11F:11F.
+BGRA component order requires normalized unsigned bytes or packed
+2:10:10:10. Pure integer formats sign-extend or zero-extend each
+component to 32 bits and fill missing components from (0, 0, 0, 1).
+Long attribute descriptors and queries do not imply double-precision
+GLSL support.
 
 `glVertexAttrib1f` through `glVertexAttrib4f` and their vector forms
-supply context-wide floating-point values for disabled inputs. Attribute
-zero submits a vertex in immediate mode. The integer, float, double and
+supply context-wide floating-point values for disabled inputs.
+[Pure integer inputs](../docs/audits/ioquake3.md#integer-vertex-inputs)
+accept `glVertexAttribI1i` through `glVertexAttribI4i`, unsigned forms,
+their vector forms and four-component byte and short vectors.
+`glGetVertexAttribIiv` and `glGetVertexAttribIuiv` read the matching
+signed and unsigned words. Attribute zero submits a vertex in immediate mode. The integer, float, double and
 pointer attribute queries read descriptors from the active array. The
 current-value query reads context state instead. Slot zero has no
 queryable current position. Legacy attribute aliases on some Windows
 drivers differ from this model. See the [vertex input checks](../docs/audits/ioquake3.md#vertex-input-checks).
 
-Whole-store and range mappings point directly into CPU storage. Each
-buffer can have one live mapping across all its bindings. The mapping
-pointer expires on unmap, successful store replacement, buffer deletion
-or context destruction. Explicit flushes validate offsets relative to the
-mapped range. Uploads, readbacks, copies and draws consuming a mapped
-buffer fail. The array, element and two copy targets support bounded
-copies between unmapped stores and nonoverlapping copies within one
-store. Persistent mappings and GPU-backed GL storage are unsupported.
+[Indexed buffer bindings](../docs/audits/ioquake3.md#indexed-buffer-bindings)
+support 16 shader storage and eight atomic counter slots with four-byte
+offset alignment. Uniform buffers and transform feedback use the same
+single and multi-bind calls. A single bind sets the general target too.
+Multi-bind preserves the general target, validates the whole span first
+and updates valid entries even when another entry fails. A null
+buffer list detaches the selected slots.
+A base binding tracks store replacement. A range retains its byte
+offset and size independently of the current allocation. Indexed
+64-bit queries preserve native-width ranges. These targets share the
+existing CPU stores. Shader atomic operations remain unsupported.
 
-Each context can run one query per target concurrently. A name keeps
-its first target. Deleting an active name fails. Results are synchronous
-at `glEndQuery`. `GL_SAMPLES_PASSED` counts samples surviving coverage,
-discard, alpha and depth tests even with color and depth writes disabled.
-`GL_PRIMITIVES_GENERATED` counts assembled primitives before clipping.
-`GL_TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN` counts complete primitives
-stored across all selected outputs.
+[OpenGL compute dispatch](../docs/audits/ioquake3.md#opengl-compute-dispatch)
+accepts a single GLSL 4.30 compute shader. Each invocation can read
+scalar std430 runtime arrays and write one uint or float element.
+Supported expressions include scalar uniforms and temporaries, 3D
+invocation and work group coordinates, unsigned comparisons for one
+early return, arithmetic and unsigned bit operations. Direct and
+indirect grids allow up to 65,535 groups per axis, local dimensions
+up to 1,024 by 1,024 by 64, at most 1,024 invocations per group and
+1,048,576 total invocations. The indirect buffer supplies three packed
+32-bit counts at a nonnegative four-byte-aligned offset.
+
+Execution is synchronous. Reads use the original stores until every
+address and result is ready. Missing storage, out-of-range accesses
+and nonpersistent mappings fail without partial writes. The runtime
+can offload eligible arithmetic to the graphics word provider. A device
+failure replays the dispatch on the CPU. Shared work group memory,
+shader barriers, general control flow, vector storage, graphics-stage
+storage blocks and image load/store remain unsupported.
+
+[Immutable buffer storage](../docs/audits/ioquake3.md#immutable-buffer-storage)
+supports `glBufferStorage`, `glCreateBuffers` and direct state access for
+allocation, transfers, copies, mapping, flushing and buffer queries.
+Named calls require an existing object and preserve bindings. Immutable
+stores reject reallocation. They permit direct subdata updates only with
+`GL_DYNAMIC_STORAGE_BIT`. Readback and server copies do not require this
+bit. Copies within one store require disjoint ranges.
+
+Whole-store and range mappings point into 64-byte aligned CPU storage.
+One mapping can be live per object across all bindings. It expires on
+unmap, successful store replacement, deletion or final share group
+destruction. Enable persistent access on both storage and range mapping
+to use a buffer during a draw, capture, copy or pixel transfer while
+mapped. Ordinary mappings block these operations. Explicit flush offsets
+are relative to the mapping. The application must synchronize conflicting
+accesses. `glMemoryBarrier` orders the synchronous CPU buffer operations.
+The renderer copies draw inputs before device submission. GPU-resident
+GL buffer storage and general shader memory writes remain unsupported.
+
+Each context owns its query names. `glGenQueries` reserves names and
+`glCreateQueries` creates typed objects with a zero result. A name keeps
+its target except that the two Boolean occlusion targets can reuse each
+other's names. Deleting an active query frees the name immediately.
+Ending the old query discards its result even if the name has been reused.
+Results are available synchronously at end through the 32-bit and 64-bit
+client-memory getters. `GL_QUERY_RESULT_NO_WAIT` therefore returns the
+completed value. Query result buffers and timer queries remain unsupported.
+
+The three occlusion targets share one active slot. `GL_SAMPLES_PASSED`
+counts samples surviving coverage, discard, alpha and depth tests even
+with color and depth writes disabled. The two `ANY_SAMPLES_PASSED` modes
+return zero or one. Occlusion queries require software rasterization.
+
+[Indexed primitive queries](../docs/audits/ioquake3.md#indexed-queries-and-compatibility-capture)
+track generated primitives, complete primitives written and overflow
+independently for each of four streams. Ordinary begin and end calls
+select stream zero. Only stream zero receives vertex output. The global
+overflow query covers every stream. An overflow result stays set until
+the query ends, including across captures. Paused draws and incomplete
+primitives cannot set it.
 
 Transform feedback captures `gl_Position` and supported user vertex
 outputs into CPU buffer storage. Selection takes effect on successful
 link. Interleaved records allow 64 components. Separate records allow
 four buffers with up to four components each. Indexed ranges require
 four-byte alignment. Points, lines and triangles include expanded
-strips, loops and fans. A primitive that would overflow any selected
-range writes nothing and consumes no space. Active capture prevents
-program changes, relinking the active program and indexed output
-rebinding. Vertex-only draws require rasterizer discard, which also
-suppresses clears. There are no feedback objects, pause or resume.
+strips, loops and fans. Triangle capture also tessellates quads, quad
+strips and polygons. A primitive that would overflow any selected range
+writes nothing and consumes no space. Vertex-only draws require
+rasterizer discard, which also suppresses clears.
+
+The default and named transform feedback objects are local to a context.
+Each keeps its indexed buffer bindings, append offsets and the vertex
+count from its last completed capture. Named buffer updates leave the
+generic binding unchanged. Pausing lets callers switch objects and
+programs. Resume requires the original program. Active objects, including
+paused ones, prevent deletion of the object, changes to its indexed
+bindings and relinking the program. Ending a paused capture commits
+the count without resuming draws.
+
+`glDrawTransformFeedback` and its stream and instanced variants use the
+current vertex arrays and the last completed count, including during
+a new capture. Geometry shaders and device-side capture remain
+unsupported. Eligible replay draws use the same device path as array
+draws. See the [replay checks](../docs/audits/ioquake3.md#transform-feedback-objects-and-replay).
 
 Blend state supports constant colors,
 separate RGB and alpha factors and equations, addition, both subtraction
@@ -4534,40 +5016,125 @@ orders, minimum and maximum. The RGB drawable treats destination alpha
 as one and does not store the alpha result.
 
 The GLSL interpreter accepts a subset of 1.10 and 1.20 including numeric
-expressions, vectors, square matrices and, from 1.20, their transpose,
-constant-size arrays, functions, conditionals, counted loops, 2D sampling
-and fragment discard. Preprocessor conditions are 32-bit integer
-expressions with the C operators; an undefined name counts as zero. Selected
+expressions, vectors, square matrices, constant-size arrays, functions,
+conditionals, counted loops, 1D and 2D sampling and fragment discard.
+Preprocessor conditions are 32-bit integer expressions with the C
+operators. An undefined name counts as zero. Selected
 1.30 and 1.40 syntax adds stage inputs and outputs, named vec4 fragment
-outputs, `texture` for sampler2D and sampler2DShadow, `gl_VertexID` and, from 1.40,
+outputs, `texture` for sampler1D, sampler2D and sampler2DShadow,
+`gl_VertexID` and, from 1.40,
 `gl_InstanceID`. Enabling GL_ARB_draw_instanced also provides
 `gl_InstanceIDARB`. See the [instancing checks](../docs/audits/ioquake3.md#instancing-checks).
+With `GL_ARB_shader_draw_parameters` enabled, vertex shaders can read
+`gl_BaseVertexARB`, `gl_BaseInstanceARB` and `gl_DrawIDARB`. The draw ID
+uses the original zero-based multi-draw slot, including skipped records.
+It is zero outside multi-draw. Active built-ins appear in attribute
+reflection without consuming generic locations. Integer shader inputs
+share the interpreter's binary32 precision limits.
+
+From GLSL 1.20, [rectangular matrices](../docs/audits/ioquake3.md#rectangular-matrices)
+cover all combinations of two to four rows and columns. The first
+dimension is the column count. The interpreter supports matrix and
+vector products in both orders, transpose, outer products and
+component-wise matrix multiplication. A matrix vertex input needs one
+consecutive attribute location per column. From GLSL 1.50, vertex
+input arrays use consecutive locations for all elements. For a matrix
+array, the stride in locations is its column count. All nine float
+matrix setters accept column-major or transposed input. `glGetUniformfv`,
+`glGetUniformiv` and `glGetUniformuiv` read one default-block element in
+column-major order, including an element of a uniform array.
+The bounded `glGetnUniform*` forms require enough bytes for the whole
+element. The float and signed getters also have ARB aliases.
+The current-program setters and corresponding `glProgramUniform*` setters
+accept one to four floats, signed integers or unsigned integers per
+element, or a supported float matrix. A named update leaves the current
+program unchanged. [Integer uniforms](../docs/audits/ioquake3.md#integer-uniforms)
+preserve all 32 bits on upload and matching integer readback. A vector
+array update starting at a valid location stops at the last element.
+
+The compiler accepts selected [GLSL 3.30 interface declarations](../docs/audits/ioquake3.md#explicit-shader-locations)
+with a plain, core or compatibility version directive. Vertex inputs
+and named vec4 fragment outputs can specify `layout(location = N)`.
+Earlier shaders can enable `GL_ARB_explicit_attrib_location` for their
+supported input and output types. Source locations override API
+bindings on each link. The linker reserves active ranges before placing
+unbound variables. Overlaps and out-of-range active locations fail the
+link. Location values are integer literals, including expanded macros.
+These declarations do not change the WGL context versions or the
+reported OpenGL and GLSL versions.
+
+From GLSL 1.30 the scalar interpreter accepts `textureSize` and
+`texelFetch` with an explicit level relative to the texture base.
+The size and fetch coordinate use `int` for 1D and `ivec2` for 2D.
+Selected GLSL 1.50 shaders and shaders enabling
+GL_ARB_texture_multisample can use `sampler2DMS`. Here `textureSize`
+takes no level and the last argument to `texelFetch` selects one sample.
+A program cannot use different active sampler types on the same unit.
 The interpreter supports
 one compiled shader per stage, 16 generic attribute locations and 12
 four-component varying slots. Compilation and linking have separate
 status and diagnostic logs. Execution is bounded to 65,536 instructions
 per invocation. A failed vertex invocation stops the draw and a failed
 fragment invocation drops the fragment. Type checking and preprocessing
-are partial. Integer calculations use float registers. Derivatives, math
-functions, mip selection and line coverage are approximate.
+are partial. Derivatives, math functions, mip selection and line coverage
+are approximate.
+
+From GLSL 1.30 the vertex stage accepts signed and unsigned scalar and
+vector integer inputs. Both graphics stages preserve 32-bit words through
+swizzles, arithmetic, shifts, bit masks and comparisons. Explicit casts
+convert between integer and floating values. Integer vertex outputs can
+feed transform feedback. [Flat shader inputs](../docs/audits/ioquake3.md#flat-shader-inputs)
+use matching `flat out` and `flat in` declarations for signed and
+unsigned integers, floats, vectors and arrays of those types.
+Integer fragment inputs require `flat`. The original provoking vertex
+supplies the value even if clipping removes it. Only the default
+last-vertex convention is supported. When fragment integer expressions
+are constant over a triangle, the CPU can evaluate them before device
+submission. Per-fragment integer operations run in the interpreter.
 
 GLSL 1.40 accepts uninstanced uniform blocks with shared or std140
-layout. Both use std140 offsets. The supported members are float,
-int, bool, floating-point vectors, square matrices and fixed arrays
-of those types. Matrix order may be specified on a block or member.
+layout. Both use std140 offsets. GLSL 1.50 adds named instances and
+one-dimensional instance arrays. Array access accepts literal indices
+and, from GLSL 4.00, dynamically uniform integer indices. The interpreter
+does not check uniformity across invocations. Members include bool,
+float, int, uint, floating-point and integer vectors, square and
+rectangular float matrices and fixed arrays of those types. Matrix order may be specified on a
+block or member.
 Each stage accepts up to 12 blocks of 16 KiB, subject to the compiler
 limits. There are 24 indexed uniform buffer slots with 16-byte offset
 alignment. Base bindings follow storage replacement. Explicit ranges
-keep their offset and length. A draw needs an unmapped, sufficiently
-large store for each referenced block. The provider reports
+keep their offset and length. A draw needs a sufficiently large store
+without a nonpersistent mapping for each referenced block. The provider reports
 INVALID_OPERATION if data is unavailable. This is a local guard for
 undersized ranges, whose rendering results are undefined in GL.
 
 The program exposes block names, member indices, offsets, strides,
 matrix order and per-stage references. Members have no uniform
-location. A successful link resets block bindings to slot zero.
-Packed layouts, structures and block instances remain unsupported.
+location. Instanced members use `Block.member` in reflection. Array
+elements share member indices and have separate block indices and
+bindings. Packed layouts and structures remain unsupported.
 See the [uniform buffer checks](../docs/audits/ioquake3.md#uniform-buffer-checks).
+
+Selected GLSL 4.00, 4.10, 4.20 and 4.30 shaders use the same interpreter.
+GLSL 4.20 or `GL_ARB_shading_language_420pack` (from 1.30) permits
+[`layout(binding = N)`](../docs/audits/ioquake3.md#shader-resource-bindings)
+on supported samplers and uniform blocks. The binding is an integer
+literal, possibly from a macro. An explicit binding assigns consecutive
+slots to array elements. A successful link restores the shader bindings
+and initializes unqualified resources to zero. Applications can override
+sampler units with `glUniform1i` or `glUniform1iv` and block slots with
+`glUniformBlockBinding`. Invalid sampler units fail the entire update.
+
+GLSL 4.30 and shaders enabling `GL_ARB_explicit_uniform_location` accept
+[explicit locations](../docs/audits/ioquake3.md#explicit-uniform-locations)
+on supported default-block uniforms. There are 4,096 locations shared
+by both stages. A matrix occupies one location. Arrays use one per
+element. The linker reserves explicit ranges before assigning automatic
+ones, including ranges for inactive uniforms. These inactive uniforms
+are absent from reflection. Writes to their reserved locations are
+ignored. Reads and writes to unassigned gaps fail. Sampler locations
+and texture unit bindings are independent. Subroutines, nested arrays
+and full 4.x language and context support remain outside this subset.
 
 Eligible fragment shaders run in groups of up to 16 covered samples
 from one triangle. The compiler tracks individual components and drops
@@ -4576,29 +5143,116 @@ Loops, indirect indexing, transformed texture coordinates and unsupported
 batch operations retain the per-fragment interpreter. Both paths use
 the same textures and final color and depth operations.
 
-Surfaces and 2D textures are limited to 4096 per dimension. The programmable
-path has 16 texture bindings. Fixed-function sampling uses unit zero.
+Surfaces and ordinary texture images are limited to 4096 per dimension.
+Each of the 16 programmable units has independent bindings for
+TEXTURE_1D, TEXTURE_2D, TEXTURE_2D_MULTISAMPLE and TEXTURE_BUFFER.
+On each of eight fixed-function units, enabling 2D takes priority over
+1D. Disabling 2D restores an enabled 1D target on that unit.
+
+[Buffer textures](../docs/audits/ioquake3.md#buffer-textures) expose a
+whole buffer through `glTexBuffer` or `glTextureBuffer`. The `Range`
+variants take a byte offset aligned to 16 and a positive byte count.
+A view contains at most 16,777,216 complete texels. The generic buffer
+binding and the active unit's texture binding are independent. Changing a store
+updates its views. Deleting its name preserves existing views until
+they detach or the texture is destroyed.
+
+From GLSL 1.40, `textureSize` and `texelFetch` accept `samplerBuffer`,
+`isamplerBuffer` and `usamplerBuffer` without a mip level. The formats
+cover OpenGL 4.6 table 8.16. [Integer buffer reads](../docs/audits/ioquake3.md#integer-buffer-texels)
+sign-extend or zero-extend 8- and 16-bit components and preserve all
+32 bits of wider components in both graphics stages. Missing color
+components are zero and missing alpha is one in the sampler's type.
+Normalized and floating-point views return floating-point components.
+The CPU reads vertex inputs and buffer texels. When a fragment address
+is constant over a triangle, the device path can include the fetched
+value in its submitted colors. Varying addresses use the interpreter.
+
+[One-dimensional textures](../docs/audits/ioquake3.md#one-dimensional-textures)
+use one row per level. Fixed-function sampling uses projected S and
+ignores changes in T for mip selection. GLSL `texture1D` and the
+`sampler1D` overload of `texture` take a scalar coordinate. A 1D
+subregion read requires a zero Y offset and a height of one.
+`glFramebufferTexture1D` attaches a level to a framebuffer.
+Proxy targets, nonzero image borders, compressed 1D images, 1D arrays
+and 1D shadow samplers remain unsupported.
+
 Color textures accept unsigned-byte uploads, partial updates, framebuffer
 copies, nearest and linear sampling and supplied mip levels.
-TEXTURE_BASE_LEVEL and TEXTURE_MAX_LEVEL select the sampled levels; a
-base level above the maximum level leaves the texture incomplete.
-For TEXTURE_2D, glGenerateMipmap and glGenerateMipmapEXT replace
-the levels after the base level through the 1 by 1 tail of the active
-texture, stopping at the maximum level. Generation
-filters color from the previous level at normalized destination centers.
+[RED and RG](../docs/audits/ioquake3.md#red-and-rg-textures) use eight
+normalized bits per stored channel. Sampling and RGBA readback supply
+zero for missing color channels and one for missing alpha. These rules
+also apply to border taps before filtering. The device sampler uses
+expanded texels and falls back for borders it cannot represent.
+Texture level queries report component sizes and types for uncompressed
+R, RG, RGB and RGBA storage and for RGTC. Uncompressed R and RG color
+storage does not yet support integer, signed normalized or floating-point
+components.
+
+[Framebuffer texture copies](../docs/audits/ioquake3.md#framebuffer-texture-copies)
+support borderless glCopyTexImage1D and glCopyTexImage2D definitions
+and bound or named subimage updates. The bound copy commands in a
+display list use the texture binding and read framebuffer at execution.
+The named copies execute immediately during list compilation.
+Pixel pack and unpack buffers do not participate. Definitions require a symbolic
+uncompressed format, a mutable destination and, for color, matching
+linear or sRGB encoding. Copies can read color, depth or packed depth
+and stencil from a single-sample source.
+
+VirGL can keep an in-bounds window copy on the device when it
+defines or replaces a whole linear RGB or RGBA level. Further window
+copies can update rectangles in that level while it stays resident.
+A single-level sampler can use the result without a CPU transfer.
+CPU access, mip generation and framebuffer use resolve the captured
+bytes. Other formats, framebuffer sources and unsupported devices
+use the ordinary read path.
+
+[Immutable texture storage](../docs/audits/ioquake3.md#immutable-textures-and-display-lists)
+supports 2D R8, RG8, RGB8, RGBA8, SRGB8, SRGB8_ALPHA8, D16, D24, D32F,
+D24S8, D32FS8, linear and sRGB S3TC and all four RGTC formats.
+1D storage accepts the same uncompressed formats. Multisample 2D storage
+accepts those uncompressed formats at one level. `glTexStorage1D`,
+`glTextureStorage1D`, `glTexStorage2D` and `glTextureStorage2D` allocate
+the specified levels together. The multisample forms use the existing
+sample layouts.
+An allocation failure preserves the previous images. Immutable storage
+rejects a second allocation or image definition. Subimage edits and
+framebuffer writes still update the corresponding levels.
+
+`glCreateTextures` creates typed 1D, 2D or multisample objects immediately.
+A name from `glGenTextures` needs its first bind before named access.
+Named parameter and level queries, parameter setters, 1D and 2D subimage
+uploads and copies, mipmap generation and bounded full or rectangular
+reads preserve unit bindings. Compressed reads use complete blocks,
+except for a dimension covering the entire level. Texture units accept
+`glBindTextureUnit` and `glBindTextures`. Zero resets all three
+targets. An invalid name in a valid range leaves its unit unchanged
+while the other entries take effect.
+
+TEXTURE_BASE_LEVEL and TEXTURE_MAX_LEVEL select the sampled levels. On
+mutable storage a base above the maximum leaves the texture incomplete.
+Immutable storage clamps both effective levels to the allocation and
+raises the effective maximum to at least the effective base. Queries
+return the requested values. For TEXTURE_1D and TEXTURE_2D,
+glGenerateMipmap,
+glGenerateMipmapEXT and glGenerateTextureMipmap replace the descendants
+of the base through the 1 by 1 tail or effective maximum, whichever
+comes first. Generation filters color from the previous level at
+normalized destination centers.
 Depth levels average the previous level's texels in each destination
 footprint, then round to the destination precision.
 The base and any levels beyond the tail survive. Existing framebuffer
 attachments follow the new image at the same level. Generation is
 explicit and unsupported during display-list compilation.
-RGB window drawables have depth storage and no stencil or destination
-alpha plane.
+RGB window drawables have depth storage and optional stencil. Destination
+alpha reads as one.
 
 A context can bind separate read and draw framebuffers. Each named
 framebuffer has eight color attachment points, an optional depth
 texture level or renderbuffer and an optional stencil renderbuffer.
-Color accepts a 2D RGB or RGBA texture level or an
-8-bit-per-channel RGB or RGBA renderbuffer, including SRGB8_ALPHA8.
+Color accepts R8, RG8, RGB8 and RGBA8 texture levels and renderbuffers,
+including SRGB8_ALPHA8. Clears, draws and blits write only the channels
+present in each destination.
 RGBA targets retain destination alpha for masking, blending,
 sampling and readback. Depth storage uses floats
 with quantization for 16-bit and 24-bit targets. Both 32-bit depth
@@ -4606,9 +5260,33 @@ formats use the available float precision. Depth-only rendering requires
 all color selectors set to `GL_NONE`. `glReadPixels` supports
 `GL_DEPTH_COMPONENT` independently of the color selector.
 
+[Offscreen triangles](../docs/audits/ioquake3.md#offscreen-color-draws)
+can use the window's frame transport for single-sample framebuffer
+draws up to 2048 by 2048. Up to eight [color outputs](../docs/audits/ioquake3.md#multiple-output-device-draws)
+can target textures or renderbuffers. These can also supply [D16 or D32F depth](../docs/audits/d3d11.md#virgl-depth-formats)
+or [D24 depth and eight-bit stencil](../docs/audits/d3d11.md#packed-depth-and-stencil).
+The device must support the matching depth format. A stencil test
+can run alone or with D24 depth, with separate masks, operations and
+references for each face. Combining stencil testing with D16 or D32F
+depth testing uses software. Eligible draws use
+the same fixed-function and GLSL texture combinations as window draws, with
+packed or floating-point vertex colors, masked channel writes and destination
+alpha where present. Each writable draw slot gets a separate pass with
+its linked color, blend state, write mask and original destination.
+Every pass starts from the same depth and stencil values. Only the
+last pass returns changes to that shared plane. The provider commits
+all results together. A failed transfer or unsupported output replays
+the projected triangles once against the original attachments.
+Active sample queries, sRGB conversion, GLSL draws with alpha testing
+and writable slots beyond zero, and offscreen clears use the CPU.
+
 Named renderbuffers support STENCIL_INDEX8, DEPTH24_STENCIL8 and
 DEPTH32F_STENCIL8. A combined attachment sets both points. Replacing
-one keeps the other alive. Separate front and back stencil state covers
+one keeps the other alive. For renderbuffers and packed textures, the
+[component type query](../docs/audits/ioquake3.md#stencil-component-queries)
+reports UNSIGNED_INT for stencil, UNSIGNED_NORMALIZED for 24-bit depth
+and FLOAT for 32F depth. Querying the type of the combined attachment
+raises INVALID_OPERATION. Separate front and back stencil state covers
 the comparison, reference, read and write masks and all eight operations.
 Discard and alpha rejection suppress stencil changes. Stencil failure,
 depth failure and passage select distinct operations before color writes
@@ -4626,9 +5304,62 @@ DEPTH_COMPONENT32F. An unsized DEPTH_COMPONENT texture uses 24 bits.
 TexImage2D, TexSubImage2D and ReadPixels accept depth as unsigned
 bytes, unsigned shorts, unsigned integers or floats. CopyTexSubImage2D
 reads the bound depth plane for a depth destination. Level queries
-report depth size and type. Texture parameter queries cover the
-minification and magnification filters, S and T wrap, depth mode,
-comparison mode and comparison function.
+report depth size and type.
+
+[Sampler objects](../docs/audits/ioquake3.md#sampler-objects) belong to
+a share group. Names from glGenSamplers and glCreateSamplers can be queried
+before binding. Each of the 16 programmable texture units can override
+the sampling state of its 1D and 2D textures. Binding zero
+restores the texture's own settings. Deletion restores them on every
+unit using that sampler in the deleting context. Other contexts retain
+their bindings until they are replaced. The active and indexed queries report
+SAMPLER_BINDING. Multisample reads still address individual samples
+directly.
+
+glBindSamplers validates the full range before reading the names. An
+invalid name leaves that unit unchanged and reports INVALID_OPERATION.
+The other valid names still take effect. A null array clears the range.
+The active unit stays unchanged.
+
+Minification, magnification, S and T wrapping, border color, LOD limits,
+bias and depth comparison use the effective sampler. Wrap R is stored but
+has no effect on a 2D image. Base level, maximum level and depth mode stay
+on the texture. Bias is clamped to 16 in either direction when sampling.
+Signed and unsigned integer border colors can be stored and queried.
+Integer color textures and anisotropy are unsupported.
+
+Retained frames support repeat, mirrored repeat, edge clamp,
+[mirror clamp to edge](../docs/audits/d3d11.md#mirror-once-addressing)
+and [border colors](../docs/audits/d3d11.md#sampler-border-colors).
+GL_MIRROR_CLAMP_TO_EDGE reflects the negative tile around zero.
+Coordinates beyond that pair of tiles read the last texel.
+VirGL receives the expanded RGBA border with each sampler and can
+reuse the texture when only the color changes. Gen6 supports a zero
+border. Legacy GL_CLAMP uses edge addressing for nearest filtering.
+With two effective linear filters VirGL limits each GL_CLAMP coordinate
+to [0, 1] before sampling the border. Mixed spatial filters and linear
+GL_CLAMP on Gen6 use software. GL_CLAMP_TO_BORDER supports both filters
+on the device. Bias must be exact in signed sixteenths from -8 to 7.9375.
+Effective LOD limits within the uploaded range also use sixteenths.
+Unrepresentable values fall back to software.
+A base-only filter reuses an existing mip chain. A mipmapped filter
+requires a copy of the complete visible chain. Content changes and
+base or maximum level edits invalidate the copy. With texture LOD queries,
+direct replacement and modulation without fog can use the
+[shared mip filter](../docs/audits/d3d12.md#virgl-mip-filtering)
+even when the two spatial filters differ. Two compatible texture
+units can also [filter their mip levels independently](../docs/audits/d3d12.md#independent-mip-filtering-and-limits).
+
+[Packed depth-stencil textures](../docs/audits/ioquake3.md#packed-depth-stencil-textures)
+use DEPTH24_STENCIL8 (also for unsized DEPTH_STENCIL) or DEPTH32F_STENCIL8.
+TexImage2D and TexSubImage2D accept DEPTH_STENCIL with UNSIGNED_INT_24_8
+or FLOAT_32_UNSIGNED_INT_24_8_REV. The first places depth in the high
+24 bits. The second uses a float followed by a word with stencil in the
+low byte. A depth-only update preserves stencil. CopyTexSubImage2D to a
+packed destination reads both planes. Level queries include stencil size.
+Either plane can be attached separately or both through DEPTH_STENCIL_ATTACHMENT.
+Sampling uses depth alone. Generated mip levels average depth and initialize
+the undefined stencil values to zero.
 
 Raw depth sampling uses luminance by default and supports red, alpha
 and intensity modes. With COMPARE_REF_TO_TEXTURE enabled, the sampler
@@ -4659,20 +5390,58 @@ writes. See [fragment depth checks](../docs/audits/ioquake3.md#fragment-depth-wr
 
 `glDrawBuffers` routes up to eight simultaneous color outputs. Fixed
 function colors and `gl_FragColor` broadcast to all selected buffers.
-Constant indices into `gl_FragData` select individual outputs in the
-scalar interpreter. `glBindFragDataLocation` reserves locations for
-named outputs on the next link. `glGetFragDataLocation` returns the
-linked locations. Active output collisions fail linking. Each slot
-has a write mask and blend enable.
-Blend factors and equations are shared. Indexed Boolean and integer
-queries cover these masks and enables. `glClearBufferfv` clears one
+Constant indices into `gl_FragData` select individual outputs. `glBindFragDataLocation` reserves locations for
+named outputs on the next link. Output arrays occupy consecutive slots.
+`glGetFragDataLocation` returns the linked location of the requested
+element. `glGetFragDataIndex` returns zero for a linked single-source
+output and -1 for a missing one. GLSL 3.30 permits an explicit index
+of zero here. Active output collisions fail linking. Each slot
+has a write mask, blend enable and separate RGB and alpha factors and
+equations. [Indexed blending](../docs/audits/ioquake3.md#indexed-blending)
+uses `glBlendFunci`, `glBlendFuncSeparatei`, `glBlendEquationi` and
+`glBlendEquationSeparatei`, including the ARB aliases. The settings
+follow the draw slot when attachments change. Non-indexed setters
+update every slot. Non-indexed queries read slot zero. Indexed Boolean
+and integer queries read one slot. The blend constant remains shared.
+Dual-source blending is unsupported. `glClearBufferfv` clears one
 color output or the depth buffer without changing the saved clear values.
+[Offscreen depth comparisons](../docs/audits/ioquake3.md#offscreen-shader-depth-tests)
+use the attachment's row layout, sample index and depth precision,
+including when shading a batch of fragments.
 
 `glBlitFramebuffer` copies single-sample color to every selected output
 with nearest or linear filtering. Depth and stencil copies require nearest filtering
 and matching formats. Scaling, reversed axes and destination scissoring
 use the original rectangles. Missing planes are ignored. Overlapping
 copies of the same image have undefined results.
+
+[Multisample renderbuffers](../docs/audits/ioquake3.md#multisampled-renderbuffers)
+and [2D multisample textures](../docs/audits/ioquake3.md#multisample-textures-and-shader-reads)
+store two or four samples per pixel. A request for one or three rounds up.
+Zero selects ordinary renderbuffer storage and is invalid for multisample
+textures. Window buffers and ordinary 2D textures remain single-sample.
+All attachments must have the same sample count and fixed-location setting.
+Renderbuffers require fixed locations when mixed with multisample textures.
+The two texture targets have independent bindings on each of 16 units
+and share the same name space. A multisample texture has one level
+and no filtering. Color supports R8, RG8, RGB8 and RGBA8, plus the
+corresponding supported sRGB formats for RGB and RGBA.
+Depth accepts 16, 24 and 32F with packed stencil on 24 and 32F.
+
+The CPU rasterizer tests coverage, depth and stencil per sample. It
+supports sample coverage and inversion, alpha-to-coverage and alpha-to-one.
+GL_SAMPLE_MASK intersects the coverage with one 32-bit mask word.
+`glGetMultisamplefv` returns positions for the current draw framebuffer
+relative to the lower left of the pixel.
+Disabling GL_MULTISAMPLE applies center coverage to every sample.
+Clears affect all samples subject to scissoring and write masks.
+
+Blits involving multisample storage require equal rectangle sizes and
+matching counts when both sides are multisampled. They copy like-numbered
+samples, replicate a single source or resolve to one destination sample.
+Color resolves average the samples. Depth and stencil use sample zero.
+ReadPixels and texture copies from a multisampled read framebuffer fail
+with GL_INVALID_OPERATION. Resolve to a single-sample target first.
 
 Named framebuffer attachments expose GL_FRAMEBUFFER_ATTACHMENT_COLOR_ENCODING.
 GL_FRAMEBUFFER_SRGB defaults to disabled. When enabled, clears and draws
@@ -4692,13 +5461,18 @@ image while rendering into it is unsupported. See the [two-pass
 checks](../docs/audits/ioquake3.md#framebuffer-checks).
 
 Precompressed S3TC uploads support RGB and RGBA DXT1 and RGBA DXT3
-and DXT5 on TEXTURE_2D. CompressedTexImage2D, CompressedTexSubImage2D
+and DXT5 on TEXTURE_2D. [RGTC1 and RGTC2](../docs/audits/ioquake3.md#rgtc-textures)
+support unsigned and signed normalized red and red-green textures.
+The sampler preserves negative components through filtering. Floating-point
+texture reads return signed values. Unsigned-byte reads clamp to [0, 1]
+before conversion. CompressedTexImage2D, CompressedTexSubImage2D
 and GetCompressedTexImage accept the core and ARB names. Subimages
 start on block boundaries and can end in a partial block at the image
 edge. Readback returns the supplied blocks. GetTexLevelParameteriv
 and GetTexLevelParameterfv expose width, height, internal format,
 border, compression and compressed size. COMPRESSED_TEXTURE_FORMATS
-lists the four linear variants and their four sRGB counterparts.
+lists the four linear S3TC variants and their four sRGB counterparts.
+The general-purpose list omits RGTC.
 Compressed levels cannot serve as framebuffer targets. Automatic
 compression, ordinary subimage writes into compressed levels and
 generation of compressed mipmaps are unsupported.
@@ -4708,11 +5482,9 @@ Sampling converts RGB to linear light before interpolation and leaves
 alpha linear. Uncompressed mip generation uses the same conversion and
 stores encoded RGB. The same formats support framebuffer attachment.
 
-Texture uploads in display lists, texture borders, other compressed formats,
-general pixel transfer, fixed-function multitexturing, fragment output
-arrays declared by applications, multisampling, packed depth-stencil
-textures, cube maps, context sharing, GLX and
-installable client drivers remain unsupported. The extension string is empty.
+Texture uploads in display lists, stored border texels, other compressed formats,
+general pixel transfer, multisample arrays, cube maps, GLX and installable
+client drivers remain unsupported. See the [context sharing limits](../docs/audits/ioquake3.md#context-creation-and-sharing).
 See the [Gears comparison](../docs/audits/gears.md) and
 [ioquake3 renderer checks](../docs/audits/ioquake3.md#opengl-2-renderer).
 
@@ -4729,17 +5501,233 @@ software drawing, including a single source color key. A surface retains
 its attached 256-entry palette. Palette updates redraw an unlocked
 primary and take effect on unlock otherwise. GDI presents converted
 pixels to the client area. There is no physical display takeover,
-vertical blank synchronization, stretching or normal-mode primary surface.
+vertical blank synchronization or stretching.
 
-The separate D3D9 provider exposes Direct3DCreate9 with one
-adapter and a windowed device. It supports a single 32-bit back buffer,
-fixed-function vertices, one texture stage, scissoring and alpha blending.
-There are eight indexed slots for directional and point lights. The
-fixed-function path computes diffuse, ambient and emissive colors and
-supports linear vertex fog on untransformed triangles. Spotlights,
-specular highlights, range fog and table fog are unsupported.
-Present copies the rendered image to the client DC through GDI. Frame pacing
+DirectDrawCreate followed by QueryInterface exposes IDirectDraw2 and
+IDirectDraw4 on x86 and x64. DirectDrawCreateEx exposes IDirectDraw7.
+In normal cooperative mode the original draw interface and versions 2,
+4 and 7 support X8R8G8B8 off-screen
+color images, single-level textures and one primary. Lock accepts a whole
+off-screen image or a rectangle and returns the original pitch. Blt
+supports equal rectangles on distinct color surfaces from the same parent. A primary Blt
+takes a whole source image and a screen rectangle matching the window's
+client area. An attached HWND clipper selects the window. Arbitrary
+screen writes, primary locks, stretch, flip chains and exclusive modes
+are unsupported. The returned surfaces implement their creation
+version. Querying a surface for the other version is unsupported.
+
+[Original Direct3D](../docs/audits/d3d11.md#original-direct3d-execute-buffers)
+uses the x86 DirectDrawCreate path. Querying a video-memory 3DDEVICE
+surface for IID_IDirect3DHALDevice returns a device that shares the
+surface's lifetime. IDirect3DViewport accepts centered unit coordinates
+with half-width and half-height scales. Materials supply the background
+color. Execute takes an attached viewport and an unlocked buffer made
+by that device.
+
+Execute buffers use system memory with vertices starting at byte zero.
+Supported instructions include render states from the shared renderer,
+STATELIGHT for material handles and global ambient color, PROCESSVERTICES
+with TRANSFORMLIGHT, TRANSFORM or COPY, independent solid triangles,
+SETSTATUS for the status word, forward branches and EXIT. TRANSFORMLIGHT
+reads D3DVERTEX positions and normals and uses the lights of the viewport
+passed to Execute. Both execution flags accept the tested in-bounds
+triangles. Clipping outside the view is unverified. Nonzero vertex and
+homogeneous offsets, texture loads, picking, extents, Validate and
+Optimize are unsupported.
+
+[Matrix handles](../docs/audits/d3d11.md#execute-buffer-matrices) start
+at identity and live on the device. MATRIXMULTIPLY computes source one
+times source two, including an in-place result. STATETRANSFORM selects
+world, view or projection by handle. SetMatrix updates every selection
+of that handle. Deletion leaves its last transform installed. TRANSFORM
+and TRANSFORMLIGHT use these matrices. COPY uses screen coordinates directly.
+The tested Windows HAL copied a single MATRIXLOAD record and returned
+E_FAIL. DeadOS reproduces this result and rejects multi-record loads.
+A missing or deleted matrix handle returns E_INVALIDARG in DeadOS.
+
+[Direct3D 2](../docs/audits/d3d11.md#windowed-direct3d-2) uses the x86
+DirectDrawCreate path. The HAL takes an original IDirectDrawSurface
+with 3DDEVICE in video memory. IDirect3DViewport2 supports SetViewport2,
+GetViewport2, material backgrounds and Clear. Typed draws and immediate
+batches accept D3DVERTEX, D3DLVERTEX and D3DTLVERTEX. Lighting uses the
+shared fixed-function renderer. One opaque texture can be selected with
+D3DRENDERSTATE_TEXTUREHANDLE. The supported texture blend modes are
+MODULATE, DECAL and COPY. The handle is local to the device and does
+not keep the texture alive.
+
+IDirect3DMaterial, IDirect3DMaterial2 and IDirect3DMaterial3 store the color and power fields
+of D3DMATERIAL. Background clears read the current diffuse color. Setting
+D3DLIGHTSTATE_MATERIAL copies the material into the renderer. Material
+texture handles, ramps, swapping texture handles and the original
+viewport record on versions 2 and 3 are unsupported.
+
+[Viewport lights](../docs/audits/d3d11.md#legacy-light-objects) on x86
+Direct3D 1 through 3 support directional, point, spot and parallel point
+sources. Each IDirect3DLight can belong to one viewport of the same
+DirectDraw parent. AddLight retains it until DeleteLight or final viewport
+release. NextLight enumerates members in insertion order and returns a
+reference. An unset light contributes nothing. D3DLIGHT activates on set.
+D3DLIGHT2 uses D3DLIGHT_ACTIVE and applies the point or spot range cutoff.
+GetLight requires room for the stored record. Direct3D 2 and 3 draw with
+the current viewport's lights. Execute and ProcessVertices light on the
+CPU. Direct draws can use the [VirGL lighting path](../docs/audits/d3d11.md#virgl-directional-vertex-lighting)
+described below. Specular highlights are unsupported.
+
+[Direct3D 3](../docs/audits/d3d11.md#windowed-direct3d-3) uses the x86
+DirectDrawCreate path. The HAL takes an IDirectDrawSurface4 color target
+with 3DDEVICE in video memory. IDirect3DViewport3 supports attachment,
+ordered enumeration, selection and removal. SetViewport2 accepts the
+standard clip volume from (-1, 1) with width and height 2. Clear2 clips
+to the receiving viewport even when another viewport is selected.
+
+DrawPrimitive and DrawIndexedPrimitive share the Direct3D 7 fixed
+function path. Begin copies each packed Vertex. BeginIndexed borrows
+the vertex array through End and collects WORD indices. Indexed buffer
+draws address the whole IDirect3DVertexBuffer. The HAL can bind an
+IDirect3DTexture2 at each of two stages. Load copies a matching single-level texture
+from the same DirectDraw parent. This version binds texture interfaces
+directly. Texture handles are limited to the version 2 device.
+
+[Direct3D 7](../docs/audits/d3d11.md#windowed-direct3d-7) requires x86,
+DirectDrawCreateEx and a window. The HAL device uses one off-screen
+3DDEVICE surface in the video-memory pool. The shared renderer handles
+DrawPrimitive and DrawIndexedPrimitive with supported XYZ or XYZRHW
+flexible vertex formats, WORD indices and zero draw flags. A read-only lock
+or copy preserves the device image for presentation. A second device on
+that target, switching targets, state blocks and the combined ADDRESS
+selector on this interface remain unsupported.
+
+The [two texture stages](../docs/audits/d3d11.md#direct3d-3-and-7-light-maps)
+on Direct3D 3 and 7 have independent U and V addressing and filtering.
+Both initially select coordinate set zero. Set TEXCOORDINDEX to 1 to use
+the second set in a TEX2 vertex. Stage one starts disabled. The device
+retains each binding, refreshes the image after writes and shares its
+managed copy when both stages bind the same surface. Compatible pairs
+use the same base-level device path as Direct3D 8 and 9.
+
+[Direct3D 7 vertex buffers](../docs/audits/d3d11.md#direct3d-7-vertex-buffers)
+hold 1 through 65,535 packed XYZ or XYZRHW vertices in CPU memory.
+Lock returns the whole buffer. Nested locks must all be released before
+Optimize can freeze the data and cache the layout. DrawPrimitiveVB and
+DrawIndexedPrimitiveVB take a starting vertex and a vertex count. WORD
+indices are relative to that start. The device retains the last drawn
+buffer until a successful change of input or device destruction. The
+strided draw methods accept separate XYZ, normal, color and texture
+streams. Both input paths can submit eligible triangles to VirGL.
+
+ProcessVertices and ProcessVerticesStrided transform XYZ to XYZRHW on
+the CPU using the device transforms and viewport. They support diffuse
+lighting, copying matching attributes and D3DPV_DONOTCOPYDATA.
+Weighted positions, clip and extent operations, generated specular
+lighting and hardware vertex processing remain unsupported.
+
+[DirectDraw 7 depth surfaces](../docs/audits/d3d11.md#directdraw-depth-surfaces)
+support D16 and D24S8 on both architectures. One matching depth surface
+can be attached to a 3DDEVICE color surface. GetAttachedSurface and the
+enumeration callback each transfer a reference. D16 locks expose WORDs.
+D24S8 locks place stencil in the high byte, as observed on the Windows
+reference driver. Depth blits are unsupported.
+
+The x86 HAL captures the video-memory depth attachment at creation.
+Deleting or changing the attachment leaves that device's plane in use.
+Each depth surface supports one active device. Releasing the device
+returns both planes to their original surfaces. Depth tests and writes
+and [D24S8 stencil operations](../docs/audits/d3d11.md#packed-depth-and-stencil)
+can use the retained device path. A depth-only clear preserves the
+latest stencil and color values, including CPU writes.
+
+[Direct3D 8](../docs/audits/d3d11.md#windowed-direct3d-8) is an x86
+provider. The factory exposes one windowed HAL adapter and one 32-bit
+back buffer. Applications must specify the back-buffer format and use
+the default windowed presentation interval. The back buffer belongs to
+the device. A held back buffer blocks Reset with D3DERR_DEVICELOST.
+TestCooperativeLevel then reports D3DERR_DEVICENOTRESET until a successful
+reset. Managed textures survive the resize.
+
+D3D8 shares fixed-function drawing and frame submission with D3D9.
+Both expose two simultaneous textures and two blend stages. Stage
+zero starts with the diffuse color. Stage one can read the original
+diffuse color, the preceding result, the texture factor or its own
+texture. Both color and alpha use the preceding result before either
+updates it. Disabling a color operation ends the cascade. An active
+third stage exceeds the supported count. Temporary result registers
+and generated coordinates remain unsupported.
+
+SetVertexShader accepts supported flexible vertex formats. SetIndices
+binds the unsigned base vertex with the index buffer. Texture stage
+states include address and filter selection. SetRenderTarget changes
+color and depth together. A null color keeps the current target and a
+null depth detaches the depth surface. CopyRects supports full color
+target readback to a same-size system image and unscaled 32-bit color
+copies from system memory. Programmable shader handles, state blocks,
+volume and cube textures, additional swap chains, multisampling and
+exclusive mode remain unsupported.
+
+The x86 and x64 D3D9 providers expose Direct3DCreate9 and Direct3DCreate9Ex
+with one adapter and a windowed device. They support a single 32-bit back buffer,
+fixed-function vertices, two texture stages, scissoring and alpha blending.
+
+D3D7, D3D8, D3D9 and 9Ex support up to eight active directional lights,
+point lights and [spotlights](../docs/audits/d3d11.md#direct3d-spotlights)
+in total. Applications can store more definitions using
+[nonconsecutive indices](../docs/audits/d3d11.md#direct3d-light-indices).
+LightEnable on a new index defines a white directional light, including
+when disabling it. Enabling another light at capacity fails without
+changing the active set. Reset on 8 or 9 discards light definitions.
+ResetEx preserves them.
+The provider preserves the original light for GetLight and caches the
+normalized spotlight direction and cone cosines separately. Theta and
+Phi are full angles in radians. Ambient and diffuse contributions use
+the distance attenuation and the cone factor. Emission is independent
+of both. Inside the inner cone the factor is one. The tested Intel Windows
+driver can extrapolate the transition beyond one in this region.
+
+Direct3D 2, 3, 7, 8, 9 and 9Ex can send object-space normals to
+[VirGL](../docs/audits/d3d11.md#virgl-directional-vertex-lighting) with
+up to eight active directional lights and a constant material. The
+vertex program applies the inverse transpose of the world transform,
+optional normalization and diffuse lighting. The draw constants include
+ambient and emissive terms. The device rounds each vertex color to
+eight bits per channel before interpolation. The CPU still transforms
+positions and selects triangles.
+
+This path requires the directional lighting capability, finite bounded
+inputs and a fixed-function vertex declaration with normals. Varying
+material colors, positional lights, fog and two-texture draws retain
+CPU vertex lighting. Eligible triangles can still use VirGL for
+rasterization and readback. The CPU computes linear fog.
+Specular highlights, range fog and table fog are unsupported.
+Present tries a retained device frame when available and otherwise
+copies the rendered image to the client DC through GDI. Read-only
+render-target transfers through D3D8 CopyRects or D3D9 GetRenderTargetData
+keep both copies current for repeated reads and device presentation.
+CPU writes and locks take ownership. Device draws invalidate the CPU
+copy, and reset detaches surviving planes before reuse. Frame pacing
 uses a timer and does not synchronize with physical vertical blanking.
+
+The [9Ex factory](../docs/audits/d3d11.md#windowed-direct3d-9ex)
+exposes one progressive desktop mode and the graphics registry adapter
+LUID. Devices created through either factory method on that object expose
+IDirect3DDevice9Ex and an implicit IDirect3DSwapChain9Ex. The original
+Direct3DCreate9 factory only exposes the base interfaces. Ex devices
+reject managed textures, vertex buffers and index buffers. Ex surface
+creation supports the ordinary single-sample color and depth formats
+without sharing or additional usage flags.
+
+On Ex devices Reset and ResetEx replace the implicit surfaces, select
+the new back buffer and automatic depth if requested, and restore the
+full viewport and scissor. Other state, bound textures, live queries
+and external references to earlier surfaces survive. The old back
+buffer keeps its own storage until the caller releases it. Reset
+reserves replacement storage before dropping bindings and reads back
+retained planes that still have callers.
+
+PresentEx accepts a whole frame with zero flags. The synchronous
+presenter keeps the requested maximum frame latency and has no
+multi-frame queue. CheckDeviceState covers a valid window and
+minimization. Partial occlusion, device removal, full screen, FLIPEX,
+presentation statistics, GPU priority, resource residency, convolution
+and ComposeRects are outside this subset.
 
 Both D3D9 runtimes support full and partial 2D mip chains for
 A8R8G8B8, X8R8G8B8, R5G6B5, X1R5G5B5, A1R5G5B5 and A4R4G4B4.
@@ -4755,13 +5743,16 @@ accounts for all retained default and managed levels.
 
 D3D9 triangle draws support point and linear spatial and mip filters,
 sampler LOD bias, MAXMIPLEVEL and managed SetLOD. With mip filtering
-disabled the tested HAL ignores MAXMIPLEVEL. Perspective-dependent
-mip selection and blending between bilinearly filtered levels use
-software. Anisotropy, cube maps and volume textures remain unsupported.
+disabled the tested HAL ignores MAXMIPLEVEL. On VirGL, compatible
+two-stage draws can use [separate mip filters, bias and level limits](../docs/audits/d3d12.md#independent-mip-filtering-and-limits).
+Two stages reading the same texture must agree on sRGB decoding.
+A nonzero first level with different minification and magnification
+filters requires software. Anisotropy, cube maps and volume textures
+remain unsupported.
 
 D3DSAMP_SRGBTEXTURE decodes RGB for A8R8G8B8, X8R8G8B8 and DXT1
 through DXT5 before spatial and mip filtering. Alpha stays linear.
-Fixed-function draws and ps_2_0 shaders keep decoded samples in
+Fixed-function and programmable draws keep decoded samples in
 floating point through blending. D3DRS_SRGBWRITEENABLE encodes
 RGB for A8R8G8B8 and X8R8G8B8 clears and draws. When enabled,
 blending reads the destination in linear light and encodes the
@@ -4794,14 +5785,17 @@ for events, occlusion, timestamps, timestamp frequency and disjoint
 intervals. A null creation output tests availability. Zero-byte
 GetData calls poll status. End completes synchronously. Completed
 results can be read repeatedly, including shorter low-byte reads.
-Queries hold their device alive and must be released before Reset.
+Queries hold their device alive. Classic devices require release before Reset.
 A reset blocked by live default resources or queries invalidates
 query operations until a successful reset.
 
 The D3D9 occlusion count includes samples surviving coverage, alpha,
-depth and stencil tests, regardless of the color write mask. A new
-Begin resets the device count, including for other open occlusion
-queries, as observed on the tested Windows HAL. End snapshots a DWORD.
+depth and stencil tests, regardless of the color write mask. Each
+Begin captures an independent baseline. End snapshots the difference
+as a DWORD. The CPU counts samples during open intervals. Ending or
+releasing the last open query permits device draws again. Event and
+timestamp queries flush previously recorded device work before reporting
+completion, without requiring color readback.
 The [timing and visibility checks](../docs/audits/d3d11.md#direct3d-9-queries-and-command-timestamps)
 cover ordinary rendering and the private coverage path.
 
@@ -4817,9 +5811,9 @@ frequency division and fixed-function instancing are unsupported.
 User-pointer draws accept only stream zero with frequency one.
 SetFVF and explicit declarations share one binding. The renderer reads
 FLOAT3 or FLOAT4 positions, FLOAT4 transformed positions, packed diffuse
-color and one selected set of float texture coordinates. Fixed-function
-stage zero supports D3DTTFF_COUNT2 for two-component coordinates on
-untransformed vertices. Explicit
+color and up to two selected sets of float texture coordinates.
+Each fixed-function stage supports D3DTTFF_COUNT2 for two-component
+coordinates on untransformed vertices. Explicit
 declarations may include aligned gaps. The layout must fit in the
 stream stride. An empty declaration cannot draw.
 Indexed draws accept a signed base vertex and validate the index window
@@ -4832,43 +5826,85 @@ one sample. They must cover the color target. D24S8 supports separate
 depth and stencil clears, both winding directions, masks and all eight
 stencil operations. Depth and stencil tests run after alpha rejection.
 
-The CPU vertex stage accepts a subset of vs_2_0 programs with
+The CPU vertex stage accepts subsets of vs_2_0 and vs_3_0 with
 POSITION0, NORMAL0, COLOR0/1 and TEXCOORD0 through TEXCOORD7 inputs.
-It maps declarations by semantic and supports 12 temporaries and 256
-float constants. Clip-space position, diffuse color and the first two UV
-pairs feed the existing clipper and rasterizer. Transformed positions
-require fixed-function processing.
+It maps declarations by semantic and supports 256 float constants.
+Shader Model 2 has 12 temporaries in each stage. Clip-space position,
+diffuse color and the first two UV pairs feed the clipper and rasterizer.
+Transformed positions require fixed-function processing.
 
-The pixel stage accepts a subset of ps_2_0 bytecode with either
-vertex stage. It supports interpolated diffuse color, 12 temporary
-registers, 32 float constants, local DEF, MOV, ADD, SUB, MAD, MUL,
-DP3, DP4, MIN and MAX. Up to two direct 2D TEXLD instructions can
-read t0 or t1 with any declared sampler from s0 through s15. They
-can share coordinates, samplers or textures. Both reads require
+Both stages accept DEF, MOV, ADD, SUB, MAD, MUL, DP3, DP4, MIN,
+MAX, ABS, FRC, RCP, RSQ, LRP, CRS and NRM. The vertex stage also
+accepts SLT, SGE and DST. The pixel stage adds CMP and DP2ADD.
+The [shader arithmetic checks](../docs/audits/d3d11.md#direct3d-9-shader-arithmetic)
+cover register masks, scalar swizzles and the Shader Model 2 limits
+of 256 vertex and 64 pixel arithmetic instruction slots.
+
+The ps_2_0 subset works with fixed vertex processing and vs_2_0.
+It reads interpolated diffuse color and 32 float constants. A software
+vertex processing device can also pair vs_3_0 with ps_2_0.
+
+[Shader Model 3](../docs/audits/d3d11.md#direct3d-9-shader-model-3)
+supports programs with 32 temporaries and 512 instruction
+slots per stage. The pixel stage can read c0 through c223. Switching
+shaders keeps device constants separate from local DEF values.
+A ps_3_0 program needs a vs_3_0 partner. POSITION0 supplies clip
+coordinates. The rasterizer links COLOR0 and TEXCOORD0/1 by semantic
+and checks the requested component masks before a draw. COLOR0 can
+carry negative values and values above one. Both stages support
+absolute and negated absolute sources and saturation. The pixel shader
+can write oC0 in multiple steps and must define all four channels.
+
+Each stage has 16 Boolean and 16 four-component integer constants.
+The device retains their values across shader changes. Local DEFB and
+DEFI instructions override them within one program. Both 3.0 stages
+support IF, IFC, ELSE, ENDIF, REP, LOOP, BREAK and BREAKC with matching
+block ends. Static and dynamic branches each nest up to 24 levels.
+REP and LOOP share four levels. The vertex stage accepts arithmetic
+sources indexed by the loop counter, including signed strides.
+
+The decoder requires initialized components on both sides of a branch
+and allows a loop to run zero times. Draw validation limits each loop
+to 255 iterations and conservatively bounds expanded code at 65,535
+decoded operations per invocation, counting both arms and ignoring
+early exits. Unsupported cases include packed semantics, predicates,
+subroutines, general relative addressing and vertex texture fetch.
+
+Up to two direct 2D TEXLD instructions can use t0 or t1 in ps_2_0
+or an input declared as TEXCOORD0 or TEXCOORD1 in ps_3_0. Each uses
+a declared sampler from s0 through s15. The reads can share coordinates,
+samplers or textures. Both reads require
 bound, unlocked resources distinct from the render target. Dependent
-reads are unsupported. The fixed-function combiner still has one
-stage. Shader colors stay in floating point until the output merger.
+reads are unsupported. The shader receives interpolated diffuse
+color without rounding it to bytes at each pixel. Shader colors
+stay in floating point until the output merger.
 The single color output goes through alpha, depth, stencil and blending.
-Unsupported programs fail creation. The device does not advertise
-Shader Model 2.0. Depth locking, W buffers, depth bias,
-full-screen swap chains and multisampling remain unsupported. See the
+Unsupported bytecode fails creation. Incompatible stage pairs fail
+draw validation. The device does not advertise Shader Model 2 or 3.
+Depth locking, W buffers, depth bias, full-screen swap chains and
+multisampling remain unsupported. See the
 [depth and index checks](../docs/audits/d3d11.md#direct3d-9-depth-and-indexed-draws),
 [declaration and shader checks](../docs/audits/d3d11.md#direct3d-9-declarations-and-pixel-shaders)
 and [two-sampler checks](../docs/audits/d3d11.md#direct3d-9-two-sampler-shaders).
 
-DXGI factory and factory1 objects enumerate this boot's graphics registry.
-Adapter and adapter1 descriptions use the same LUIDs as D3DKMT. PCI IDs and
-memory budgets are not exposed and those fields are zero. Adapters keep a
-reference to the parent factory. Hotplug, output interfaces, window
-association, private data storage and hardware D3D drivers remain
-unsupported. The x64 runtime can create a windowed swap chain for the
-CPU device described below. On x86, otherwise valid Direct3D 10, 10.1
-and 11 device requests return `DXGI_ERROR_UNSUPPORTED`. See the
-[graphics development plan](../docs/GRAPHICS.md).
+The three DXGI creation exports accept factory interfaces through
+`IDXGIFactory4`. Use zero flags with `CreateDXGIFactory2`. Enumeration
+uses the boot graphics registry. `EnumWarpAdapter` selects BasicRender
+and `EnumAdapterByLuid` uses the same identifiers as D3DKMT. Adapter
+and adapter1 descriptions report zero PCI IDs and memory budgets.
+Adapters retain their parent factory. Debug factories, hotplug and
+notification registration, output interfaces, window association,
+private data storage and hardware D3D drivers remain unsupported.
+See the [graphics development plan](../docs/GRAPHICS.md).
 
 #### Direct3D 10 and 11 devices
 
-The standard x64 runtime includes a CPU test device.
+The [x86 and x64 providers](../docs/audits/d3d11.md#x86-and-x64-devices)
+share a CPU test device. The native pointer width determines input layout,
+stream output, initial data, mapping and swap chain record sizes. Resource
+validation includes all slices, planes, mip levels and decoded copies in
+the 512 MiB texture limit. Row and depth pitches must address the final
+texel within the process address space.
 For `D3D11CreateDevice` and `D3D11CreateDeviceAndSwapChain`, pass SDK 7,
 a null software module and zero flags or any combination of
 `D3D11_CREATE_DEVICE_BGRA_SUPPORT` and `D3D11_CREATE_DEVICE_SINGLETHREADED`.
@@ -4898,7 +5934,8 @@ The optional `reference-coverage` and `gen6-coverage` builds are for
 private test images.
 
 On VirGL the standard runtime can combine adjacent opaque triangle
-lists into one offscreen batch. The CPU runs the vertex shader, clips and snaps
+lists and strips into one offscreen batch for targets up to 512 pixels
+per side. The CPU runs the vertex shader, clips and snaps
 positions and evaluates affine pixel colors at the corners. Each
 triangle requires equal reciprocal W, normalized colors, alpha one
 and vertex depths that round-trip through signed clip space. The draw
@@ -4912,8 +5949,8 @@ interpolated channel to an 8-bit value before the UNORM store.
 The immediate context copies the transformed vertices at draw time.
 Vertex and index buffers can then change. The context resolves pending
 work before changing the bound outputs, rasterizer state, viewports,
-scissors, graphics shaders, pixel constants or output state. Copies,
-maps, texture updates, mip generation, compute dispatch, query
+scissors, graphics shaders, pixel constants, the sampled view or sampler,
+or output state. Copies, maps, texture updates, mip generation, compute dispatch, query
 boundaries, `ClearState` and ordinary composition also resolve the
 batch. Clears resolve it except for the paired clears after a direct
 present described below.
@@ -4929,19 +5966,24 @@ clipping or late incompatible triangle causes software replay of the
 buffered triangles in draw order.
 
 A windowed discard swap can present the bound back buffer directly
-from VirGL when it matches the full client, starts with uniform color
-and D32 depth one, and has pending eligible triangles. The window must
-be visible, top-level, wholly on screen, unobstructed and outside a
-paint transaction. The compositor must be idle. If any desktop drawing
-is pending, every damage rectangle must miss the client and the last
-published scene must also show the whole client at the same origin
-with no layer above it covering any part. Touching edges do not
-overlap. Pending drawing stays queued. Before the next desktop
-publication the kernel restores the direct color into the window
-and the display backing. Other swaps resolve to the CPU image and
-use GDI. A direct present retains replay data and depth.
-A subsequent matching color clear followed by a full depth clear can
-replace both planes without fetching them. A read or binding change
+from VirGL when it matches the full client and has pending eligible
+triangles. The opaque batch must start with uniform color and D32 depth
+one. [Ordered blending](../docs/audits/d3d11.md#ordered-blending)
+and [textured draws](../docs/audits/d3d11.md#ordered-texture-sampling)
+can upload the original color and depth. Above 512 pixels on either
+axis, [eligible opaque draws](../docs/audits/d3d11.md#large-retained-windows)
+also use ordered frames up to 2,048 pixels per side, with or without a
+depth buffer. The window must be visible, top-level, wholly on screen,
+unobstructed and outside a paint transaction. The compositor must be
+idle. If any desktop drawing is pending, every damage rectangle must
+miss the client and the last published scene must also show the whole
+client at the same origin with no layer above it covering any part.
+Touching edges do not overlap. Pending drawing stays queued. Before
+the next desktop publication the kernel restores the direct color
+into the window and the display backing. Other swaps resolve to the
+CPU image and use GDI. A direct present retains replay data and depth.
+For the opaque batch a subsequent matching color clear followed by a
+full depth clear can replace both planes without fetching them. A read or binding change
 between the clears resolves the previous draw before applying the color
 clear. Desktop pixel access restores the published color separately.
 
@@ -4956,8 +5998,8 @@ rasterizer state, viewports, scissor rectangles, render targets,
 clears, draws, uploads and copies.
 The resources implement their own 10.x Map, Unmap and GetDesc methods.
 Keep resources and shaders alive while bound. The 10.x interfaces
-support 2D, array and cube shader-resource views, vertex, geometry and pixel samplers, depth
-targets, depth/stencil state and additive blending. The 10.1 methods
+support 2D, array, cube and volume shader-resource views, vertex, geometry and pixel samplers, depth
+targets, depth/stencil state and single-source blending. The 10.1 methods
 also accept extended shader-resource and blend descriptors. Unsupported
 void commands latch a failure visible through GetDeviceRemovedReason.
 
@@ -5350,7 +6392,7 @@ for gradients, including values from neighboring pixels that returned.
 Validation conservatively treats a vector result as varying if any
 component depends on interpolated data.
 
-Direct3D 10, 10.1 and 11 share stream output on the x64 device.
+Direct3D 10, 10.1 and 11 share stream output on both architectures.
 `CreateGeometryShaderWithStreamOutput` accepts supported geometry
 bytecode or vertex bytecode describing the preceding stage. Stream zero
 captures complete primitives before clipping, including when the pixel
@@ -5372,7 +6414,7 @@ the vertex buffer at slot zero. Capture runs on the CPU. Subsequent
 draws use the same raster paths as explicit draws. Signature-only
 blobs and multiple geometry streams are unsupported.
 
-The x64 Direct3D 10, 10.1 and 11 devices support event queries,
+The Direct3D 10, 10.1 and 11 devices support event queries,
 occlusion counts and predicates, stream-output statistics and overflow
 predicates. The 10.x methods live on the asynchronous object. The
 11 methods use the immediate context. End completes synchronously.
@@ -5415,7 +6457,9 @@ agree on the step rate. Per-vertex elements require rate zero. Per-instance
 elements start at StartInstanceLocation and advance every InstanceDataStepRate
 instances. Rate zero holds the starting record fixed. The device limits a
 draw to 1,048,576 vertices or indices across all instances. Indirect draws
-remain unsupported.
+remain unsupported. At feature levels 10_0 and 10_1 the D3D11 device
+rejects [indirect argument buffers](../docs/audits/d3d11.md#indirect-argument-buffers)
+with E_INVALIDARG, including validation-only calls.
 
 Each vertex attribute supplies one register. The vertex shader may
 declare one through four float, uint or int components starting at x.
@@ -5521,6 +6565,50 @@ a complete mip chain. Initial data, mapping, updates and region copies
 use subresource index mip + slice * resource mip count. Whole-resource
 copies require matching mip counts and array sizes. Multi-slice dynamic
 textures remain unsupported.
+
+Direct3D 10, 10.1 and 11 share [Texture1D and Texture1DArray](../docs/audits/d3d11.md#one-dimensional-textures)
+storage for uncompressed formats. At feature levels 10.0 and 10.1 the
+limits are 8192 texels and 512 slices. Each subresource is a single
+row. Uploads ignore both pitches and D3D10 Map writes a single pointer.
+Shader views select mip and slice ranges. Color and depth output views
+select one mip and a range of slices. Automatic mip generation requires
+a power-of-two width and the same creation flags as a 2D color texture.
+Dynamic inputs require a single mip and slice. Block compression and
+unordered access views remain unsupported.
+
+The shader reads U and, for an array, a separate slice index. Texel
+offsets and filtering apply along U. Array selection never affects the
+LOD. GetDimensions returns the view-relative width, array count for an
+array and visible mip count. The 1D and 2D resource interfaces remain
+distinct even when both textures have a height of one.
+
+Direct3D 10, 10.1 and 11 support [Texture3D](../docs/audits/d3d11.md#volume-textures)
+for uncompressed color shader inputs, render targets and transfers. Each dimension is
+1 through 2048 and the full allocation must fit the 512 MiB limit.
+Each mip is one subresource. Width, height and depth halve independently
+to a minimum of one. Zero requested levels selects the full chain.
+Uploads, updates and maps distinguish row pitch from the byte distance
+between depth planes. Region copies accept a source box and destination Z.
+Default and immutable shader inputs, single-level dynamic inputs and
+unbound staging volumes share the same layout.
+
+A Texture3D shader view selects a contiguous mip range. GetDimensions
+and Load use view-relative levels. Sampling uses normalized U, V and W,
+independent address modes, signed texel offsets and point or linear
+filtering. Linear spatial reads combine eight neighbors per mip.
+Both implicit and explicit gradients include the depth axis. A render-target
+view selects a mip and a contiguous range of W planes. The default view
+covers mip zero. A WSize of UINT_MAX selects all remaining planes in the
+chosen mip. Geometry shader layer indices are relative to the view.
+Overlapping shader inputs conflict at mip granularity, including when
+the output covers only part of that mip.
+
+GenerateMips requires default usage, both shader-resource and render-target
+bindings and the GENERATE_MIPS resource flag. The CPU filters successive
+levels within the shader view, averaging along each axis that still has
+more than one texel. The volume generator requires power-of-two dimensions.
+Volume shader reads also use the CPU. Compressed volumes, comparison
+sampling and volume unordered access views remain unsupported.
 
 Direct3D 10, 10.1 and 11 support [cube maps](../docs/audits/d3d11.md#cube-map-textures).
 Each cube uses six square, single-sample faces in +X, -X, +Y, -Y, +Z, -Z
@@ -5731,6 +6819,19 @@ can be null. OMSetRenderTargets replaces all slots and clears conflicting
 shader resource views. OMGetRenderTargets returns a caller-owned reference
 for each non-null view it retrieves.
 
+[Ordered device passes](../docs/audits/d3d11.md#device-passes-for-multiple-render-targets)
+can draw to disjoint single-sample color views in any of the eight
+slots. They support the frame transport's linear eight-bit formats.
+The pixel shader must write its outputs independently using full
+registers. Supported sources include literals, constant buffers,
+perspective inputs, power-of-two scales and direct component-wise
+products of two inputs. Each writable output gets a separate pass
+with its own mask and blend state. The original depth and stencil apply to every pass.
+The draw resolves before returning. Only a complete set of results
+can update the application views. A late failure replays the clipped
+triangles once on the CPU. Sampling, discard, shader depth, active
+occlusion queries and multisampling use software for these draws.
+
 The pixel stage samples multiple uncompressed or BC1 through BC5
 Texture2D views with normalized coordinates.
 PSSetShaderResources and PSGetShaderResources operate on ranges of t0
@@ -5739,9 +6840,10 @@ Each binding retains its view and getters return caller-owned references.
 Each sample selects its own texture, sampler and coordinate pair. Each
 axis independently supports wrap, mirror, clamp, border or mirror-once
 addressing. Mirror alternates direction on successive tiles. Mirror-once
-reflects at zero and clamps at the far edge. Border uses the sampler's
-RGBA color for each out-of-range tap before filtering, including alpha.
-An unbound view still reads as zero.
+reflects at zero and clamps at the far edge. Each out-of-range tap uses
+the [linear sampler border](../docs/audits/d3d11.md#sampler-border-colors)
+before filtering. The typed view supplies zero for absent RGB channels
+and one for absent alpha. An unbound view still reads as zero.
 
 Minification, magnification and mip filtering independently support
 point or linear sampling. After bias and sampler limits, a positive
@@ -5790,9 +6892,107 @@ sample masks and channel write masks. D24_UNORM_S8_UINT supports
 independent depth and stencil clears and masked two-sided stencil
 operations. Each color slot has its own blend enable and
 write mask. D3D10 shares factors across slots. D3D10.1 and D3D11 also
-support independent factors. Additive blend equations support zero, one,
-source and destination alpha, constant factors and their inverses.
-The device reuses identical live state descriptors per device.
+support independent factors. [Single-source blending](../docs/audits/d3d11.md#ordered-blending)
+supports separate RGB and alpha operations. Add, subtract and reverse
+subtract use zero, one, source and destination alpha, constant factors
+and their inverses. RGB also accepts source and destination color, their
+inverses and saturated source alpha. Minimum and maximum ignore factors.
+The device reuses identical live state descriptors per device. A
+single-sample D16_UNORM or D32_FLOAT staging texture with CPU read
+access and no bindings can receive a matching depth copy for readback.
+R24G8_TYPELESS staging textures can receive packed D24_UNORM_S8_UINT copies.
+
+[Color copies after an ordered draw](../docs/audits/d3d11.md#retained-color-copies)
+can stay on VirGL through `CopyResource`, `CopySubresourceRegion`,
+`Flush` and direct presentation. This requires distinct, same-format
+default 2D textures with one level, slice and sample, using R8, R8G8,
+A8, RGBA8 or BGRA8 UNORM. The device keeps the original border on partial
+writes. Depth and stencil remain with the source. Staging and later
+draws synchronize live copies to CPU storage. Other copies use the
+ordinary memory path. An empty source box leaves the destination
+unchanged. The tested Windows WARP build removed the device for a
+reversed horizontal range.
+
+VirGL can draw ordered triangles into one single-sample R8, R8G8, A8,
+RGBA8 or BGRA8 UNORM target, optionally testing and writing D32_FLOAT,
+[D16_UNORM](../docs/audits/d3d11.md#virgl-depth-formats) or
+[D24_UNORM_S8_UINT](../docs/audits/d3d11.md#packed-depth-and-stencil).
+Fixed-point depth requires the matching device format. Packed depth
+supports masked stencil tests with separate front and back operations,
+including draws with depth testing disabled.
+[Packed targets](../docs/audits/d3d11.md#packed-color-targets-and-compressed-sampling)
+retain only the stored components. Missing RGB components read as zero
+and missing alpha reads as one, including during blending. The pixel
+shader can supply affine colors for blending or masked writes, or
+multiply two [perspective inputs](../docs/audits/d3d11.md#fragment-color-products)
+after interpolation. A full-register MUL can use swizzles and uniform
+factors. A second MUL can scale a full temporary by a constant power
+of two or zero if the factors remain representable. Three independently
+varying factors use software.
+The shader can also add or multiply two full RGBA
+[texture samples](../docs/audits/d3d11.md#two-texture-draws) with independent
+perspective coordinates. A product can also multiply one sample or
+the completed product by an interpolated input, literal or draw
+constant in [0, 1]. VirGL supports
+[independent samplers](../docs/audits/d3d11.md#independent-samplers)
+with [separate borders and mirror-once](../docs/audits/d3d11.md#independent-addressing-on-two-textures).
+Each can use a
+single level, select the [nearest mip](../docs/audits/d3d12.md#nearest-mip-selection-with-two-textures)
+or [blend adjacent mips](../docs/audits/d3d12.md#independent-mip-filtering-and-limits).
+The same bias and LOD limits apply per sampler as for a single
+lookup. [Gen6](../docs/audits/d3d11.md#independent-samplers-on-gen6)
+also accepts two samplers with separate filters, mirror-once axes and
+LOD limits on supported formats. Both borders must be zero. Devices
+with only the original two-texture feature need one visible level
+per view and matching sampler state. Each context can cache a
+separate immutable image per read. Changing either view or
+either sampler resolves queued draws before releasing the binding.
+
+A direct SAMPLE can use perspective coordinates from an interpolated
+input for a single texture or each of the two reads. The
+[1D path](../docs/audits/d3d11.md#one-dimensional-sampling-on-virgl)
+uses the selected component as U and samples the center of the only
+row. Other input components have no effect on mip selection. A
+Texture1DArray still requires software sampling.
+
+A component-wise multiply after sampling may use an interpolated input,
+a literal or a draw constant. Vertex colors and factors must be finite
+and in [0, 1]. Each triangle uses [floating-point inputs](../docs/audits/d3d11.md#floating-point-vertex-colors)
+unless all channels round-trip through UNORM8. The device filters
+the texture before multiplying. [Target alpha](../docs/audits/d3d11.md#target-alpha-and-texture-modulation)
+survives uploads, sampling, destination-alpha blending, write masks and
+readback. Flush retains both planes on the device. Readback commits
+color, depth and stencil together. An incompatible triangle or failed
+transfer can replay the saved sequence in software from the original planes.
+
+The [texture path](../docs/audits/d3d11.md#ordered-texture-sampling)
+accepts single-sample views of those five formats and decoded
+BC1, BC2 and BC3 UNORM views up to 2,048 per side. VirGL can also
+sample the sRGB variants of RGBA8, BGRA8 and these three compressed
+formats when its sampler supports sRGB. For [BC4 and BC5](../docs/audits/d3d11.md#virgl-bc4-and-bc5-sampling),
+the CPU decodes the blocks. VirGL can filter the decoded channels as
+R16G16_UNORM for unsigned data and R32G32_FLOAT for signed data.
+For [uncompressed inputs](../docs/audits/d3d11.md#virgl-r16-and-r32-sampling),
+R16_UNORM and R16G16_UNORM use R16G16_UNORM. R16_FLOAT, R16G16_FLOAT
+and R32_FLOAT use R32G32_FLOAT. Single-channel inputs have a zero green
+channel. VirGL samples [R16G16B16A16_UNORM, R16G16B16A16_FLOAT,
+R10G10B10A2_UNORM and R11G11B10_FLOAT](../docs/audits/d3d11.md#virgl-packed-and-rgba16-sampling)
+in their original formats. Each requires the matching sampler
+capability. Other devices use software.
+[Minification and magnification](../docs/audits/d3d11.md#device-minification-and-magnification)
+independently support point or linear filtering. With [VirGL texture
+LOD queries](../docs/audits/d3d12.md#virgl-mip-filtering), linear mip
+filtering uses two explicit samples. Each axis can wrap, mirror,
+[mirror once](../docs/audits/d3d11.md#mirror-once-addressing), clamp
+to the edge or use a border. VirGL supports finite RGBA borders and
+Gen6 requires zero after format expansion. Point and linear mip filtering support
+[MinLOD and MaxLOD](../docs/audits/d3d11.md#sampler-lod-limits) relative
+to the view. Limits inside the view must be exact in sixteenths. When
+bias affects the sampled level or spatial filter, it must be exact in
+signed sixteenths from -8 to 7.9375. Other combinations use software.
+The context compares the dimensions, mip count, device format and
+converted texels of every visible level before reusing a device image.
+Replacement, ClearState and teardown release the cached images.
 
 The device accepts up to 256 executable SHEX compute instructions and 16
 temporary vectors. Bound compute constant buffers occupy slots b0 through b13
@@ -5894,8 +7094,14 @@ the fetch callback and falls back to CPU reads. Format conversion,
 filtered compute samples and dimension queries remain on the CPU.
 See [DirectCompute image inputs](../docs/audits/d3d11.md#directcompute-image-inputs).
 
-The Gen6 compiler recognizes one- and two-dimensional cs_4_0 and cs_4_1
-dispatches over structured or raw records of one to four words.
+The shared compute compiler recognizes one- and two-dimensional
+cs_4_0 and cs_4_1 dispatches over structured or raw records of one
+to four words. The x64 Gen6 and [x86 and x64 VirGL2](../docs/audits/d3d11.md#virgl2-compute-dispatch)
+paths support integer and restricted binary32 chains. Each device
+submission uses 256 lanes. VirGL2 requires a compute shader, a storage
+buffer and memory barriers. A VirGL host can provide these through a software
+renderer. The provider keeps the optional D3D10.x compute flag clear
+on both backends.
 Buffer offsets may be nonnegative affine functions of
 `SV_DispatchThreadID.xy`, `SV_GroupID.xy`, `SV_GroupThreadID.xy` and
 `SV_GroupIndex` with coefficients from literals or constant buffers.
@@ -5953,6 +7159,353 @@ supported by the interpreter.
 Unsupported drawing commands latch an error visible to
 `GetDeviceRemovedReason`, `Map` and `Present`. This diagnostic behavior
 has no Windows compatibility claim. See the [comparison procedure](../docs/audits/d3d11.md).
+
+### Direct3D 12 software device
+
+The x86 and x64 `d3d12.dll` providers expose
+[`D3D12CreateDevice`](../docs/audits/d3d12.md#software-command-queues).
+Select the software adapter with DXGI. A null adapter selects adapter
+zero, which is display-only in the standard configuration. One device
+is shared per process while it or its children remain live. Creation
+accepts the 1_0_CORE and 11_0 requests for this experimental subset.
+Feature queries cover architecture, command queue priority and the
+plane count of supported texture formats.
+The provider has no complete feature level or shader model.
+
+Normal-priority direct, compute and copy queues support closed lists of
+copy commands, ordinary transition barriers and 64-bit fence signals and
+waits. Queue waits defer subsequent work. A null completion event blocks
+the caller. Submitted lists keep their recorded commands across list
+reset. Keep the queue, resources and associated allocator alive until
+the submission completes. Reset the allocator only after completion.
+A recording failure is reported by `Close`. Invalidated allocators or
+inconsistent states at submission can remove the device. Error handling
+outside the Windows comparison is specific to this provider.
+
+Committed buffers support default, upload and readback heaps. Upload
+and readback mappings can be nested and persist across submissions.
+Default resources are unmappable. `CopyBufferRegion` and `CopyResource`
+validate complete spans. The provider handles common, generic read, copy
+source, copy destination, vertex and index buffer reads, pixel and
+non-pixel shader reads of buffers and 1D or 2D textures, unordered access
+to eligible default buffers and eligible render target states.
+
+[Texture transfers and clears](../docs/audits/d3d12.md#texture-transfers-and-clears)
+cover single-sample, single-slice 1D and 2D R8, R8G8, A8, RGBA8 and BGRA8
+UNORM textures on default heaps. Use unknown texture layout. Color
+and depth targets support one level. Buffer footprints use 512-byte
+placement. Row pitches align to 256 bytes for single-plane formats
+and 512 bytes for each D24S8 plane. For [packed color
+targets](../docs/audits/d3d12.md#packed-color-targets), the row size
+is one byte per texel for R8 and A8 or two for R8G8. Copy boxes and
+texture offsets use texels. Direct lists support full or
+rectangular clears through CPU render target descriptors. The recorder
+captures the view before the descriptor can be overwritten or released.
+
+[Texture1D resources](../docs/audits/d3d12.md#one-dimensional-textures)
+have a width of 1 through 16,384 and height one. Use the uncompressed
+formats below. Each level occupies one row in a placed footprint.
+The maximum level count includes the base and each halving of the
+width down to one. For example, width eight permits four levels.
+Texture1D arrays remain unsupported.
+
+On VirGL, [color copies](../docs/audits/d3d12.md#retained-color-copies)
+between distinct, resident, single-level targets of the same format
+can use the device for both `CopyTextureRegion` and `CopyResource`.
+The destination keeps its depth attachment. Copying invalidates cached
+samples of that destination. Buffer footprints, mip chains and copies
+with a CPU-only endpoint still use the host-visible resource bytes.
+
+Textures without resource flags support [mip chains and block
+compression](../docs/audits/d3d12.md#mip-chains-and-block-compression).
+Use an explicit level count or zero for a full chain. Additional input
+formats are BC1 through BC3 UNORM, the sRGB variants of RGBA8, BGRA8
+and BC1 through BC3, and [BC4 and BC5 UNORM and SNORM](../docs/audits/d3d12.md#bc4-and-bc5-textures).
+Copies and sampling also support [R16_UNORM, R16G16_UNORM, R16_FLOAT,
+R16G16_FLOAT and R32_FLOAT](../docs/audits/d3d12.md#r16-and-r32-textures)
+and [R16G16B16A16_UNORM, R16G16B16A16_FLOAT, R10G10B10A2_UNORM and
+R11G11B10_FLOAT](../docs/audits/d3d12.md#packed-and-rgba16-textures).
+Render targets remain limited to the five linear byte formats. Use
+typed views matching the resource. Compressed base dimensions must be
+divisible by four. Copies use complete 4 by 4 blocks, including the
+padding of smaller mips. Sampling sees the logical dimensions.
+Transition one mip at a time or all subresources together. A whole
+resource copy requires matching format, dimensions and level count.
+
+[Graphics pipelines](../docs/audits/d3d12.md#graphics-pipelines-and-draws)
+require an explicit root signature. Supply a DXBC container with an
+`RTS0` version 1.0 or 1.1 signature. The 64 DWORD budget counts one
+DWORD per descriptor table, two per root CBV, SRV or UAV and one per
+inline constant. Empty signatures are valid. Allow input
+assembler access for a nonempty layout. Only precompiled
+DXBC vertex and pixel shaders in the shared interpreter's instruction
+subset are supported, including selected Shader Model 5.0 programs.
+The provider has no runtime root signature serializer.
+
+[Constant buffer views](../docs/audits/d3d12.md#constant-buffer-views)
+and inline constant blocks use b0 through b13 in register space zero.
+Use vertex, pixel or all-stage visibility. Two parameters can share a
+register if their stages are disjoint. Each inline block supports
+partial updates. Supply a root GPU address or a CBV in a descriptor
+table for buffer data. Use a committed buffer in a state that includes
+`VERTEX_AND_CONSTANT_BUFFER` and a 256-byte-aligned address. Table
+view sizes are multiples of 256 bytes up to 64 KiB. A null description
+or a zero size gives a null table view that reads zeros. Root views
+carry no size. Keep reads within the buffer and the 64 KiB shader limit.
+
+[Descriptor tables](../docs/audits/d3d12.md#texture-sampling-and-descriptor-tables)
+support finite ranges of CBVs, buffer, 1D and 2D shader resource views
+(t0 through t127) and samplers (s0 through s15) in register space zero.
+Each range can be visible to either stage or both. Register ranges can
+overlap when their stages are disjoint. Samplers may also be static.
+Use point or linear filters without comparison or anisotropy.
+A default view covers the whole texture. An explicit texture view
+can select a first mip and a count or all remaining levels. Match
+the view dimension to the resource and the shader declaration, even
+for a Texture2D with one row. Use the resource format, default component
+mapping, a zero minimum LOD clamp and, for Texture2D, plane zero.
+A null resource with a typed view reads zeros. Texture1D loads use
+an integer texel index and view-relative mip. GetDimensions reports
+the visible width at the requested level and the visible level count.
+
+[Typed buffer SRVs](../docs/audits/d3d12.md#typed-buffer-views) require
+an explicit table view with the default component mapping, zero stride
+and no flags. Use an upload or default buffer. FirstElement and
+NumElements select a nonempty range in units of the view format.
+The shared vertex element decoder supports float, normalized, signed
+and unsigned formats. Match the shader's return type. A null descriptor
+reads four zeros. Loads beyond the view preserve missing component
+defaults and zero the stored components. Use volatile descriptors for
+bounds checks with a version 1.1 root signature.
+
+[Raw and structured buffer SRVs](../docs/audits/d3d12.md#raw-and-structured-buffer-views)
+support Shader Model 5.0 vertex and pixel reads. Use an upload or
+default buffer with the shader resource state for each consuming
+stage. Set a GPU address with `SetGraphicsRootShaderResourceView` or
+create a buffer descriptor with default component mapping. Table
+views can be null. Root addresses must point inside a live buffer.
+Keep root reads inside that allocation.
+
+* `ByteAddressBuffer` reads from DWORD-aligned byte offsets. Use a
+  16-byte-aligned base. Set R32_TYPELESS, RAW and zero stride for
+  table views. FirstElement and NumElements count DWORDs. With
+  volatile descriptors each component outside the view reads zero.
+* `StructuredBuffer` uses a record index and a DWORD-aligned byte
+  offset within the record. Use an UNKNOWN format and no flags for
+  table views. FirstElement and NumElements count records. Match the
+  declared stride, a multiple of four from 4 through 2048 bytes.
+
+Use CPU heaps for descriptor copy sources. Bind up to one shader-visible
+CBV/SRV/UAV heap and one shader-visible sampler heap. CBVs, SRVs
+and buffer UAVs can share a table. Changing heaps invalidates table
+bindings for graphics and compute. Setting the same heaps again
+preserves them. Submission resolves the descriptors and retains
+the selected resources through queue waits. Finish static descriptors
+before binding. Volatile descriptors can change until submission.
+Keep heaps and resources live and leave submitted descriptors
+unchanged until completion.
+
+Direct lists support `DrawInstanced` and `DrawIndexedInstanced` with
+solid triangle lists and strips, per-vertex and per-instance inputs,
+16-bit or 32-bit indices, one viewport and one scissor. Set the graphics
+root signature, constants and views before drawing. Each draw captures
+the pipeline, inline constants, root addresses and table offsets.
+Buffer contents are read at execution, after preceding copies.
+Keep the pipeline, root signature and resources alive until
+completion.
+
+[Multiple render targets](../docs/audits/d3d12.md#multiple-render-targets)
+support one to eight slots in the five uncompressed linear UNORM formats
+above. Match the count and formats to the pipeline. Use distinct 1D
+or 2D resources of equal size, with at least one real color target.
+A typed null render target view can fill a hole. A shader can write a subset of the
+slots, including just SV_Target7. Avoid sampling any bound target.
+`OMSetRenderTargets` captures the CPU descriptors during the call, using
+the first handle of a contiguous range or an array of individual handles.
+The application can immediately reuse the descriptors or release their heap.
+
+[Depth and blending](../docs/audits/d3d12.md#depth-and-blending) support
+one matching single-sample D16_UNORM, D32_FLOAT or D24_UNORM_S8_UINT
+attachment. Use a default heap with ALLOW_DEPTH_STENCIL and optionally
+DENY_SHADER_RESOURCE. A CPU descriptor heap holds default or explicit
+Texture1D or Texture2D views at mip zero. Transition each plane explicitly or use
+ALL_SUBRESOURCES. Clear the full plane or rectangles in DEPTH_WRITE
+with a writable view. For a read-only plane use DEPTH_READ and
+disable its writes. Depth and stencil copies require the entire
+subresource and zero destination offsets. The typed depth texture
+cannot serve as a shader input. [D16_UNORM](../docs/audits/d3d12.md#d16-depth)
+stores two bytes per pixel. Switching depth formats preserves color.
+Without matching device depth support these draws use software.
+
+[D24_UNORM_S8_UINT](../docs/audits/d3d12.md#packed-depth-and-stencil)
+uses subresource zero for depth and one for stencil. Copy depth
+through an R32_TYPELESS footprint with the code in the low 24 bits
+and stencil through an R8_TYPELESS footprint. A whole-resource copy
+transfers both. Each draw captures the eight-bit stencil reference
+set by `OMSetStencilRef`. The pipeline supports separate front and
+back operations, read and write masks, and independent tests and clears.
+
+Depth testing supports all eight comparisons. With independent blending
+disabled, all outputs use slot zero's blend state. Otherwise each slot
+has its own RGBA write bits and separate RGB and alpha operations
+for add, subtract, reverse subtract, minimum and maximum. Use single-source
+blend factors. The recorder snapshots the four components set by
+`OMSetBlendFactor` with each draw. A null factor restores all ones.
+
+[Windowed flip chains](../docs/audits/d3d12.md#windowed-flip-chains)
+support `CreateSwapChain` and `CreateSwapChainForHwnd` on a direct
+queue. Use one flip chain per window, 2 to 16 single-sample RGBA8 or
+BGRA8 UNORM buffers, render target output usage, stretch scaling,
+unspecified or ignored alpha and zero flags. Both flip sequential and
+flip discard support `IDXGISwapChain3`. Buffer indices stay fixed.
+`GetCurrentBackBufferIndex` advances on an accepted present. Transition
+the current buffer to PRESENT (COMMON) first. Use sync interval zero,
+with no dirty rectangles or scrolling for `Present1`. TEST leaves the
+index and count unchanged. DO_NOT_WAIT can report still drawing when
+the queue is blocked. Finish queued work and release buffer references
+before resizing. `ResizeBuffers1` accepts the same queue and node mask
+one for every buffer. A zero width or height uses the client dimension.
+
+A full clear can create a retained device surface up to 2048 by 2048.
+Further clears, including rectangles, execute there. [Clears and
+draws](../docs/audits/d3d12.md#alpha-and-texture-modulation) preserve
+the stored channels. Missing RGB components read as zero and missing
+alpha reads as one. The device can sample the five linear color
+formats and BC1 through BC5 UNORM or BC4 and BC5 SNORM after CPU
+block decoding. It uploads the visible mip range of each view.
+Writing to the resource invalidates all its cached images. VirGL
+can decode sRGB before filtering. BC4 and BC5 use R16G16_UNORM for unsigned data and
+R32G32_FLOAT for signed data. R16_UNORM and R16G16_UNORM use the
+same unsigned sampler format. R16_FLOAT, R16G16_FLOAT and R32_FLOAT
+use R32G32_FLOAT. The two RGBA16 formats, R10G10B10A2_UNORM and
+R11G11B10_FLOAT retain their storage format on upload. Each requires
+the corresponding device sampler. Other devices use software for these
+views.
+VirGL devices with texture LOD queries use the same [mip
+filter](../docs/audits/d3d12.md#virgl-mip-filtering) as Direct3D 10 and 11.
+Vertex shading runs on the CPU. In-bounds triangles can use device
+rasterization when the pixel shader reduces to perspective interpolation
+of vertex colors, the same [fragment color products](../docs/audits/d3d11.md#fragment-color-products)
+as Direct3D 10 and 11, a direct sample of one texture, or a component-wise
+sum or product of [two samples](../docs/audits/d3d11.md#two-texture-draws)
+from 1D or 2D views. For a Texture1D view, VirGL uses U and holds V at
+the row center for filtering and mip selection. VirGL can use independent
+wrapping, spatial filters and bias, including [two different static samplers](../docs/audits/d3d11.md#independent-samplers)
+on one image. Either sampler can select the [nearest mip](../docs/audits/d3d12.md#nearest-mip-selection-with-two-textures).
+Each can also [interpolate between mips](../docs/audits/d3d12.md#independent-mip-filtering-and-limits)
+and restrict its own LOD range in sixteenths of a level.
+Each can use its own [border color and mirror-once axes](../docs/audits/d3d11.md#independent-addressing-on-two-textures).
+The [Gen6 encoder](../docs/audits/d3d11.md#independent-samplers-on-gen6)
+supports independent sampling of RGBA8 textures with transparent
+black borders. Physical validation is pending.
+A typed null descriptor in a sum contributes zero. Two reads from the
+same resource can use [different mip ranges](../docs/audits/d3d12.md#two-mip-ranges-of-one-resource).
+Equal ranges share an upload. Each resource can retain up to two
+images so reversing the two views preserves both handles.
+A single sampled color or a product of two samples may be multiplied
+by an interpolated color, literal or root constant. As in Direct3D 10
+and 11, the factor may also multiply one sample before the other.
+Vertex colors and multipliers must be finite and in [0, 1]. They retain
+[floating-point precision](../docs/audits/d3d12.md#fractional-texture-modulation)
+when a component cannot round-trip through UNORM8. Device
+depth testing requires unbiased geometry with representable viewport
+depth. A change of color surface or a software draw resolves
+a modified depth plane before reuse. Switching depth formats can
+reissue a full color clear on the replacement surface. A rectangle
+or draw invalidates that shortcut. The original surface stays live
+until color transfer and depth resolution succeed.
+Device sampling supports wrap,
+mirror, [mirror-once](../docs/audits/d3d11.md#mirror-once-addressing),
+clamp and [border addressing](../docs/audits/d3d11.md#sampler-border-colors)
+with independent point or linear filters for
+[minification and magnification](../docs/audits/d3d11.md#device-minification-and-magnification).
+For mip filtering the [sampler limits](../docs/audits/d3d11.md#sampler-lod-limits)
+are relative to the view. Limits inside the view must be exact in
+sixteenths and bias in signed sixteenths from -8 to 7.9375. Other
+supported draws resolve outstanding device writes and use the
+software rasterizer.
+
+For multiple outputs the device can draw independent full-vector
+colors from literals, inline or buffer constants and supported interpolated values.
+Each writable output needs a resident surface. The provider prepares all
+passes before submission and starts each with the same depth and stencil
+contents. Unsupported combinations use one software draw for all outputs.
+Copies also resolve device writes. Equal-size windows can present
+directly through the device. Other windows use the shared DXGI
+software transfer. Without a device frame backend these operations
+use CPU storage throughout.
+
+The vertex shader can fetch typed elements, raw words and structured
+records before device rasterization.
+For a buffer pixel shader without fragment inputs, textures or discard,
+the provider can evaluate the uniform color once and submit it to
+VirGL. A direct load indexed by the unsigned integer part of
+SV_Position.x or .y can use a point-sampled lookup image if all
+reachable values survive RGBA8 conversion and clip W is constant per
+triangle. This includes a constant structured field and a raw byte
+address computed by shifting the index by a constant. Other per-pixel
+buffer indexing uses software rasterization.
+
+[Compute dispatch](../docs/audits/d3d12.md#compute-pipelines-and-buffer-dispatch)
+requires an explicit root signature and `cs_5_0` DXBC on direct and compute
+lists. Graphics and compute have independent root arguments and share
+the current pipeline and descriptor heaps. Use space zero and ALL
+visibility. Bind constants inline or through root or table CBVs.
+Raw and structured buffer SRVs and one writable buffer at u0 support
+root addresses or descriptor tables. The compute shader can declare
+one to four DWORDs per structured record. Use DWORD-aligned structured
+addresses and a 16-byte-aligned base for raw views. Raw instructions
+use byte offsets. Null table descriptors read zero and discard stores.
+
+Create writable buffers on a default heap with ALLOW_UNORDERED_ACCESS.
+Use UNORDERED_ACCESS for dispatch writes. A writable allocation must be
+distinct from every input. A UAV barrier orders accesses to one buffer
+or all buffers. Transition the resource before reading it as a vertex,
+shader or copy input within the submission. Buffers can promote from
+COMMON and decay at the end of the submission.
+
+`Dispatch` supports three axes of up to 65,535 groups each, up to 1,024
+threads per group with at most 64 along Z, and up to 1,048,576 total
+threads per dispatch. A zero group count skips execution. The bounded
+interpreter supports group synchronization on one shared structured
+record per thread. Eligible [three-dimensional buffer transforms](../docs/audits/d3d12.md#three-dimensional-compute-on-virgl2)
+can use the same x64 Gen6 or [x86 and x64 VirGL2](../docs/audits/d3d11.md#virgl2-compute-dispatch)
+backend as Direct3D 11. The CPU resolves thread and group coordinates
+and checks that output records are disjoint. A single uniform barrier
+can forward a unique writer to each reader, including XOR exchanges
+of flattened indices in complete power-of-two groups. VirGL2 supports integer operations and
+[binary32 add and multiply](../docs/audits/d3d11.md#virgl2-floating-point-compute)
+on raw and structured buffers. The SM5 decoder accepts precise masks
+on supported address calculations, moves, buffer loads, add, multiply
+and multiply-add. An explicit multiply rounds before the following
+add. Other supported kernels run on the CPU.
+The resulting buffers can feed device draws in the same list.
+
+[Command signatures](../docs/audits/d3d12.md#indirect-draws-and-dispatch)
+support a final draw, indexed draw or dispatch with optional inline
+root constants before it. Direct lists accept all three actions.
+Compute lists accept dispatch. Supply the matching root signature for
+constant updates only. Updates to one parameter must be in increasing
+order without overlap. Each record packs the constant words and action
+together, with optional trailing padding to the declared stride.
+The stride and both buffer offsets must be multiples of four. The
+readable argument buffer must fit the maximum number of full records.
+The optional count buffer supplies a 32-bit upper bound. Both reads use
+the indirect argument state, included in generic read.
+
+The CPU decodes records in queue order after preceding copies and
+dispatches. Each action uses the ordinary draw or compute path with
+the same limits and acceleration options. After recording the command,
+the list resets just the affected root words to zero. Keep the signature
+and buffers alive through completion. Indirect vertex and index views,
+root addresses, ray dispatch, mesh dispatch and bundles remain unsupported.
+
+Compute texture inputs, typed or multiple UAVs, counters, atomics,
+multi-level render and depth targets, texture arrays,
+dual-source blending, logic operations, multisampling, geometry and
+tessellation stages, DXIL, fullscreen, composition, stereo and vertical
+synchronization remain unsupported. GPU addresses are process-local to
+this software device.
 
 ### Adapters and memory
 

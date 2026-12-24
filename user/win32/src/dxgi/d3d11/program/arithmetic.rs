@@ -150,6 +150,9 @@ pub(super) fn rounding(op: u32, bits: u32) -> f32 {
 }
 
 pub(super) fn root(op: u32, bits: u32) -> f32 {
+    #[cfg(target_arch = "x86")]
+    use core::arch::x86::{_mm_cvtss_f32, _mm_set_ss, _mm_sqrt_ss};
+    #[cfg(target_arch = "x86_64")]
     use core::arch::x86_64::{_mm_cvtss_f32, _mm_set_ss, _mm_sqrt_ss};
 
     let x = f32::from_bits(flush(bits));
@@ -163,7 +166,7 @@ pub(super) fn root(op: u32, bits: u32) -> f32 {
     if x < 0. {
         return f32::NAN;
     }
-    // SAFETY: the D3D11 provider targets x64, which includes SSE. Divide
+    // SAFETY: both Windows targets include SSE. Divide
     // by the rounded root to meet the RSQ error bound of 2^-21.
     let value = unsafe { _mm_cvtss_f32(_mm_sqrt_ss(_mm_set_ss(x))) };
     if op == 68 { 1. / value } else { value }

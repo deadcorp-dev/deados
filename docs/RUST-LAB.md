@@ -17,7 +17,7 @@ WSL Debian with QEMU and mkfs.fat, and Python 3.13 or newer with OpenSSL
 
 ```powershell
 python -B scripts/build.py
-python -B scripts/rust_dev_image.py target/DeadOS-0.1.626-Rust-Codex.iso --test --dns
+python -B scripts/rust_dev_image.py target/DeadOS-0.1.842-Rust-Codex.iso --test --dns
 ```
 
 Use a new output filename. The compiler and reload tests boot two
@@ -43,7 +43,7 @@ python3 -B scripts/storage_image.py "$work/c.raw" &&
 truncate -s 64M "$work/d.raw" &&
 mkfs.fat -F 32 -s 1 "$work/d.raw" &&
 qemu-system-x86_64 -machine pc -accel tcg -cpu max -smp 2 -m 2048M \
-  -cdrom target/DeadOS-0.1.626-Rust-Codex.iso -boot order=d -vga std \
+  -cdrom target/DeadOS-0.1.842-Rust-Codex.iso -boot order=d -vga std \
   -drive file="$work/c.raw",format=raw,if=ide,index=0 \
   -drive file="$work/d.raw",format=raw,if=none,id=work \
   -device virtio-blk-pci,drive=work,disable-modern=on \

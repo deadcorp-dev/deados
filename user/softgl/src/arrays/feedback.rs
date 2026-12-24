@@ -3,37 +3,37 @@
 use super::*;
 use crate::shader::feedback::{COMPONENTS, STREAMS};
 
+mod objects;
+use objects::{Object, Recording};
+
 #[derive(Default)]
 pub(super) struct Capture {
-    pub bindings: [IndexedBinding; STREAMS],
-    cursor: [usize; STREAMS],
+    pub bound: Object,
+    pub inactive: Vec<Object>,
+    reserved: Vec<u32>,
+    // Primitive assembly cannot straddle a bind, pause or resume.
     vertices: Vec<[u32; COMPONENTS]>,
 }
 
 impl Capture {
-    pub fn references(&self, slot: BufferSlot) -> bool {
-        slot != 0 && self.bindings.iter().any(|b| b.slot == slot)
+    pub fn objects(&self) -> impl Iterator<Item = &Object> {
+        self.inactive.iter().chain([&self.bound])
     }
 }
 
 impl Buffers {
-    pub(crate) fn feedback_query(&self, key: u32, index: usize) -> Option<i32> {
-        let b = self.capture.bindings.get(index)?;
-        Some(match key {
-            0x8c8f => self.name(b.slot) as i32,
-            0x8c84 => b.start as i32,
-            0x8c85 => b.size as i32,
-            _ => return None,
-        })
-    }
-
     fn destination(&self, i: usize, bytes: usize) -> Option<(usize, core::ops::Range<usize>)> {
-        let b = self.capture.bindings[i];
+        let b = self.capture.bound.bindings[i];
         let index = b.slot.checked_sub(1)?;
         let object = self.objects.get(index)?;
-        let cursor = self.capture.cursor[i];
+        let cursor = self
+            .capture
+            .bound
+            .recording
+            .as_ref()
+            .map_or(0, |run| run.cursor[i]);
         let end = cursor.checked_add(bytes)?;
-        if object.mapping.is_some() || object.deleted || b.size != 0 && end > b.size {
+        if object.busy() || b.size != 0 && end > b.size {
             return None;
         }
         let range = b.start.checked_add(cursor)?..b.start.checked_add(end)?;
@@ -53,14 +53,21 @@ impl Buffers {
             };
             ranges[i] = dst;
         }
+        let Some(run) = &mut self.capture.bound.recording else {
+            return false;
+        };
+        let Some(next) = run.count.checked_add(order.len() as i32) else {
+            return false;
+        };
+        run.count = next;
         let mut base = 0;
         for (i, (index, range)) in ranges.into_iter().enumerate() {
             let stride = strides[i];
             if stride == 0 {
                 break;
             }
-            self.capture.cursor[i] += range.len();
-            let dst = &mut self.objects[index].bytes[range];
+            run.cursor[i] += range.len();
+            let dst = self.objects[index].bytes.get_mut(range).unwrap();
             for (record, &slot) in dst.chunks_exact_mut(4 * stride).zip(order) {
                 let src = &self.capture.vertices[slot][base..base + stride];
                 for (bytes, word) in record.chunks_exact_mut(4).zip(src) {
@@ -74,42 +81,6 @@ impl Buffers {
 }
 
 impl Context {
-    pub(super) fn bind_feedback_buffer(
-        &mut self,
-        index: u32,
-        id: u32,
-        range: Option<(isize, isize)>,
-    ) {
-        if self.programs.capturing.is_some() {
-            return self.error(INVALID_OPERATION);
-        }
-        if index as usize >= STREAMS {
-            return self.error(INVALID_VALUE);
-        }
-        let mut binding = IndexedBinding::default();
-        if id != 0 {
-            let Some(slot) = self.buffers.lookup(id) else {
-                return self.error(INVALID_OPERATION);
-            };
-            binding.slot = slot;
-            let object = &mut self.buffers.objects[slot - 1];
-            if let Some((offset, size)) = range {
-                if offset < 0
-                    || size <= 0
-                    || (offset | size) & 3 != 0
-                    || offset as usize + size as usize > object.bytes.len()
-                {
-                    return self.error(INVALID_VALUE);
-                }
-                binding.start = offset as usize;
-                binding.size = size as usize;
-            }
-            object.bound = true;
-        }
-        self.buffers.feedback = binding.slot;
-        self.buffers.capture.bindings[index as usize] = binding;
-    }
-
     pub fn begin_feedback(&mut self, mode: u32) {
         if !self.outside() {
             return;
@@ -117,14 +88,13 @@ impl Context {
         if !matches!(mode, 0 | 1 | 4) {
             return self.error(INVALID_ENUM);
         }
-        if self.programs.capturing.is_some() {
+        if self.buffers.capture.bound.active() {
             return self.error(INVALID_OPERATION);
         }
         let Some(exe) = self.programs.active() else {
             return self.error(INVALID_OPERATION);
         };
         let strides = exe.feedback_strides();
-        self.buffers.capture.cursor = [0; STREAMS];
         if strides[0] == 0
             || strides
                 .iter()
@@ -140,16 +110,44 @@ impl Context {
             }
             records.resize(4, [0; COMPONENTS]);
         }
-        self.programs.capturing = Some(mode);
+        self.buffers.capture.bound.recording = Some(Recording {
+            program: self.programs.start_feedback(mode),
+            mode,
+            count: 0,
+            cursor: [0; STREAMS],
+        });
     }
 
     pub fn end_feedback(&mut self) {
-        if self.outside() && self.programs.capturing.take().is_none() {
-            self.error(INVALID_OPERATION);
+        if !self.outside() {
+            return;
+        }
+        let obj = &mut self.buffers.capture.bound;
+        let Some(run) = &obj.recording else {
+            return self.error(INVALID_OPERATION);
+        };
+        // Ending a paused capture first resumes it implicitly.
+        if run.program != self.programs.current_id() {
+            return self.error(INVALID_OPERATION);
+        }
+        obj.completed = Some(run.count);
+        self.programs.capturing = None;
+        self.programs.release_feedback(run.program);
+        obj.recording = None;
+    }
+
+    pub(crate) fn release_feedback_programs(&mut self) {
+        for obj in self.buffers.capture.objects() {
+            if let Some(run) = &obj.recording {
+                self.programs.release_feedback(run.program);
+            }
         }
     }
 
     pub(crate) fn feedback_draw(&self, mode: u32) -> bool {
+        if self.programs.active_compute().is_some() {
+            return false;
+        }
         if self.programs.active().is_some_and(|e| e.vertex_only)
             && self.flags & crate::state::DISCARD == 0
         {
@@ -161,7 +159,7 @@ impl Context {
         let Some(exe) = self.programs.active() else {
             return false;
         };
-        matches!((capture, mode), (0, 0) | (1, 1..=3) | (4, 4..=6))
+        matches!((capture, mode), (0, 0) | (1, 1..=3) | (4, 4..=9))
             && exe
                 .feedback_strides()
                 .iter()
@@ -188,12 +186,27 @@ impl Context {
     }
 
     pub(crate) fn rasterize_primitive(&mut self, order: &[usize]) -> bool {
-        let written = self.programs.capturing.is_some()
-            && self
-                .programs
-                .active()
-                .is_some_and(|e| self.buffers.append_primitive(e.feedback_strides(), order));
-        self.queries.primitive(written);
+        if self.programs.capturing.is_some()
+            && let Some(exe) = self.programs.active()
+        {
+            let strides = exe.feedback_strides();
+            // Compatibility profile section 13.3.2. Split a quad only
+            // for feedback. The rasterizer still receives one polygon
+            // with its original provoking vertex and boundary edges.
+            if let &[a, b, c, d] = order {
+                self.queries.generated(2);
+                for tri in [[a, b, c], [a, c, d]] {
+                    self.queries
+                        .captured(self.buffers.append_primitive(strides, &tri));
+                }
+            } else {
+                self.queries.generated(1);
+                self.queries
+                    .captured(self.buffers.append_primitive(strides, order));
+            }
+        } else {
+            self.queries.generated(1);
+        }
         self.flags & crate::state::DISCARD == 0
     }
 }

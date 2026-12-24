@@ -16,7 +16,7 @@ const BEGIN: u32 = 2;
 #[derive(Clone, Copy)]
 enum Status {
     Fresh,
-    Counting,
+    Counting { device: *mut Device, start: u32 },
     Measuring(timing::Interval),
     Ready(u64),
 }
@@ -25,6 +25,16 @@ pub(super) struct Data {
     status: Status,
 }
 type Query = Child<Data>;
+
+impl Drop for Data {
+    fn drop(&mut self) {
+        if let Status::Counting { device, .. } = self.status {
+            // A live query owns a device reference. Child::release drops
+            // it under the device lock even if the caller never issued END.
+            unsafe { (*device).frames.counting -= 1 };
+        }
+    }
+}
 
 impl Interface for Data {
     const IID: Guid = crate::guid(0xd9771460_a695_4f26_bbd3_27b840b541cc);
@@ -98,21 +108,37 @@ unsafe extern "system" fn issue(q: *mut Query, flags: u32) -> i32 {
             return INVALID;
         }
         let current = (*q).value.status;
+        // Signal an event or take a completion timestamp only after earlier
+        // draws have crossed the device fence, without reading color back.
+        if matches!(
+            (kind(q), flags),
+            (EVENT | TIMESTAMP | FREQUENCY, END) | (DISJOINT, BEGIN | END)
+        ) && !deados_softgl::flush_device()
+        {
+            return DEVICE_LOST;
+        }
         (*q).value.status = match (kind(q), flags) {
             (OCCLUSION, BEGIN) => {
-                // On the tested Windows HAL, a second BEGIN resets the
-                // device sample count even for other open intervals.
-                (*d).samples = 0;
-                // Only the CPU rasterizer counts samples.
-                (*d).frames.counted = true;
-                Status::Counting
+                if !matches!(current, Status::Counting { .. }) {
+                    (*d).frames.counting += 1;
+                }
+                Status::Counting {
+                    device: d,
+                    start: (*d).samples,
+                }
             }
             (DISJOINT, BEGIN) => match timing::Interval::begin() {
                 Some(range) => Status::Measuring(range),
                 None => return NOT_AVAILABLE,
             },
             (EVENT, END) => Status::Ready(1),
-            (OCCLUSION, END) => Status::Ready(u64::from((*d).samples)),
+            (OCCLUSION, END) => {
+                let Status::Counting { start, .. } = current else {
+                    return INVALID;
+                };
+                (*d).frames.counting -= 1;
+                Status::Ready(u64::from((*d).samples.wrapping_sub(start)))
+            }
             (TIMESTAMP, END) => match timing::timestamp() {
                 Some(t) => Status::Ready(t),
                 None => return NOT_AVAILABLE,
@@ -143,10 +169,9 @@ unsafe extern "system" fn get_data(q: *mut Query, out: *mut c_void, size: u32, f
         if (*d).queries_lost || flags & !1 != 0 || size != 0 && (out.is_null() || size > bytes(q)) {
             return INVALID;
         }
-        // Unissued queries are signaled, with no defined data. The
-        // synchronous renderer has no queued work to flush at END.
+        // Unissued queries are signaled, with no defined data.
         let result = match (*q).value.status {
-            Status::Counting | Status::Measuring(_) => return 1,
+            Status::Counting { .. } | Status::Measuring(_) => return 1,
             Status::Fresh => return OK,
             Status::Ready(value) => value,
         };

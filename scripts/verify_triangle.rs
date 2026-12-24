@@ -1,10 +1,12 @@
 //! Host-only cross-check of the window's vertices against packet replay.
-//! rustc --test --edition 2024 -O scripts/verify_triangle.rs -o target/triangle-check.exe
+//! Build crates/abi/src/lib.rs as deados_abi first. The Intel BLT scratch
+//! mappings share their upper bound with the retained frame backend.
+//! rustc --test --edition 2024 -O scripts/verify_triangle.rs --extern deados_abi=target/libdeados_abi.rlib -o target/triangle-check.exe
 //! For the mesh, build user/softgl/src/lib.rs as deados_softgl and pass
 //! --cfg mesh --extern deados_softgl=target/libdeados_softgl.rlib to rustc.
 //! Optional DEADOS_GEN6_MASKS holds 512 consecutive five-digit hex masks
 //! from a test gen6-turn receipt, in pose and then tile order.
-//! Add --cfg window and --extern deados_abi=... for the GUI batch path.
+//! Add --cfg window for the GUI batch path.
 //! Include --cfg 'feature="gen6-coverage"' to replay the API provider.
 #![allow(dead_code)]
 
@@ -48,15 +50,21 @@ mod batch;
 #[cfg(window)]
 use graphics::window::*;
 #[cfg(all(window, any(feature = "gen6-coverage", feature = "exports")))]
-#[path = "../user/win32/src/graphics_api/coverage.rs"]
-mod provider;
+#[path = "../user/win32/src/graphics_api"]
+mod graphics_api {
+    #[allow(unused_imports)]
+    pub(crate) mod coverage;
+    mod frame;
+}
+#[cfg(all(window, any(feature = "gen6-coverage", feature = "exports")))]
+use graphics_api::coverage as provider;
 
 // Exercise the runtime's five-word descriptor and the kernel's exact
 // admission rules before running a simulated device request.
-#[cfg(all(window, feature = "exports"))]
+#[cfg(all(window, any(feature = "gen6-coverage", feature = "exports")))]
 #[path = "../kernel/src/graphics/tile.rs"]
 mod tile;
-#[cfg(all(window, feature = "exports"))]
+#[cfg(all(window, any(feature = "gen6-coverage", feature = "exports")))]
 mod d3dkmt {
     use std::cell::Cell;
     thread_local! {
@@ -199,9 +207,15 @@ mod mesh;
 
 #[path = "../kernel/src/graphics"]
 mod graphics {
+    pub mod adapter;
+    pub mod device;
+    pub mod frame;
     pub mod intel_3d;
     pub mod intel_blt;
+    pub mod intel_frame;
+    pub mod memory;
     pub mod render;
+    pub mod scheduler;
     pub mod surface;
     #[cfg(window)]
     #[path = "../../../scripts/fixtures/visible_window.rs"]

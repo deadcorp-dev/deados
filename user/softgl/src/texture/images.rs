@@ -1,4 +1,4 @@
-//! Context-owned registrations. The serial follows the texture object
+//! Share group registrations. The serial follows the texture object
 //! across binds and name reuse. Each handle covers one set of mip levels.
 use crate::ListTexture;
 use core::cell::RefCell;

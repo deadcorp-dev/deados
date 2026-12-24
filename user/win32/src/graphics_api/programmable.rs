@@ -1,15 +1,28 @@
 //! OpenGL entry points newer than the Windows 1.1 export table. The
 //! application resolves system-ABI addresses against its current context.
+mod buffer;
+use buffer::*;
+mod draw;
 mod feedback;
 mod framebuffer;
+mod sampler;
+mod sync;
+mod texture;
+use draw::*;
 use feedback::*;
+use sampler::*;
+use sync::*;
+use texture::*;
 mod uniform;
+mod vertex;
+use super::pixels::{glGetnTexImage, glReadnPixels};
 use super::wgl::current;
 use alloc::vec::Vec;
 use core::{ffi::CStr, ptr};
-use deados_softgl::Programs;
+use deados_softgl::{ComputeGrid, Context, Programs, Texture};
 use framebuffer::*;
 use uniform::*;
+use vertex::*;
 
 const INVALID_VALUE: u32 = 0x501;
 fn invalid() {
@@ -64,6 +77,41 @@ unsafe extern "system" fn glValidateProgram(id: u32) {
 }
 unsafe extern "system" fn glUseProgram(id: u32) {
     run(|p| p.select(id))
+}
+fn dispatch(grid: ComputeGrid) {
+    use super::coverage;
+    use core::sync::atomic::{AtomicU32, Ordering};
+    static REPORTED: AtomicU32 = AtomicU32::new(0);
+    current(|c, _| {
+        let mut device = coverage::provider::<{ coverage::GL }>();
+        let mut virgl = if device.accepts_words() {
+            None
+        } else {
+            coverage::compute_words()
+        };
+        let Some(float) = c.dispatch_compute(grid, virgl.as_mut().unwrap_or(&mut device)) else {
+            return;
+        };
+        if virgl.is_some() {
+            let indirect = matches!(grid, ComputeGrid::Indirect(_));
+            let kind = usize::from(indirect) + 2 * usize::from(float);
+            let labels: [&[u8]; 4] = [
+                b"VirGL GL compute uint\0",
+                b"VirGL GL compute indirect uint\0",
+                b"VirGL GL compute float\0",
+                b"VirGL GL compute indirect float\0",
+            ];
+            if REPORTED.fetch_or(1 << kind, Ordering::Relaxed) & (1 << kind) == 0 {
+                unsafe { crate::OutputDebugStringA(labels[kind].as_ptr().cast()) }
+            }
+        }
+    })
+}
+unsafe extern "system" fn glDispatchCompute(x: u32, y: u32, z: u32) {
+    dispatch(ComputeGrid::Direct([x, y, z]))
+}
+unsafe extern "system" fn glDispatchComputeIndirect(offset: isize) {
+    dispatch(ComputeGrid::Indirect(offset))
 }
 unsafe extern "system" fn glShaderSource(
     id: u32,
@@ -125,6 +173,14 @@ unsafe extern "system" fn glGetFragDataLocation(id: u32, name: *const u8) -> i32
     })
     .unwrap_or(-1)
 }
+unsafe extern "system" fn glGetFragDataIndex(id: u32, name: *const u8) -> i32 {
+    // The compiler accepts only single-source fragment outputs.
+    if unsafe { glGetFragDataLocation(id, name) } < 0 {
+        -1
+    } else {
+        0
+    }
+}
 unsafe extern "system" fn glBindAttribLocation(id: u32, index: u32, name: *const u8) {
     run(|p| p.bind_attrib(id, index, unsafe { identifier(name)? }))
 }
@@ -152,6 +208,14 @@ unsafe extern "system" fn glGetShaderiv(id: u32, t: u32, out: *mut i32) {
     unsafe { query(id, true, t, out) }
 }
 unsafe extern "system" fn glGetProgramiv(id: u32, t: u32, out: *mut i32) {
+    if t == 0x8267 && !out.is_null() {
+        return run(|p| {
+            let size = p.work_group_size(id)?;
+            // SAFETY: GL_COMPUTE_WORK_GROUP_SIZE returns three GLint values.
+            unsafe { out.cast::<[i32; 3]>().write_unaligned(size) };
+            Ok(())
+        });
+    }
     unsafe { query(id, false, t, out) }
 }
 unsafe fn write(src: &[u8], size: i32, len: *mut i32, out: *mut u8) -> Result<(), u32> {
@@ -224,55 +288,11 @@ unsafe extern "system" fn glGetActiveAttrib(
 ) {
     unsafe { variable(id, index, cap, len, size, ty, name, false) }
 }
-unsafe extern "system" fn glUniform1i(loc: i32, x: i32) {
-    run(|p| p.uniform(loc, 1, 0x1404, false, |_| x as f32))
-}
-unsafe extern "system" fn glUniform1f(loc: i32, x: f32) {
-    run(|p| p.uniform(loc, 1, 0x1406, false, |_| x))
-}
-unsafe extern "system" fn glUniform2f(loc: i32, x: f32, y: f32) {
-    run(|p| p.uniform(loc, 1, 0x8b50, false, |i| [x, y][i]))
-}
-unsafe extern "system" fn glUniform3f(loc: i32, x: f32, y: f32, z: f32) {
-    run(|p| p.uniform(loc, 1, 0x8b51, false, |i| [x, y, z][i]))
-}
-unsafe extern "system" fn glUniform4f(loc: i32, x: f32, y: f32, z: f32, w: f32) {
-    run(|p| p.uniform(loc, 1, 0x8b52, false, |i| [x, y, z, w][i]))
-}
-unsafe fn floats(loc: i32, n: i32, ty: u32, transpose: u8, data: *const f32) {
-    if data.is_null() && n > 0 && loc != -1 {
-        return invalid();
-    }
-    run(|p| {
-        p.uniform(loc, n, ty, transpose != 0, |i| unsafe {
-            data.add(i).read_unaligned()
-        })
-    })
-}
-unsafe extern "system" fn glUniform1fv(loc: i32, n: i32, data: *const f32) {
-    unsafe { floats(loc, n, 0x1406, 0, data) }
-}
-unsafe extern "system" fn glUniform2fv(loc: i32, n: i32, data: *const f32) {
-    unsafe { floats(loc, n, 0x8b50, 0, data) }
-}
-unsafe extern "system" fn glUniform3fv(loc: i32, n: i32, data: *const f32) {
-    unsafe { floats(loc, n, 0x8b51, 0, data) }
-}
-unsafe extern "system" fn glUniform4fv(loc: i32, n: i32, data: *const f32) {
-    unsafe { floats(loc, n, 0x8b52, 0, data) }
-}
-unsafe extern "system" fn glUniformMatrix2fv(loc: i32, n: i32, transpose: u8, data: *const f32) {
-    unsafe { floats(loc, n, 0x8b5a, transpose, data) }
-}
-unsafe extern "system" fn glUniformMatrix3fv(loc: i32, n: i32, transpose: u8, data: *const f32) {
-    unsafe { floats(loc, n, 0x8b5b, transpose, data) }
-}
-unsafe extern "system" fn glUniformMatrix4fv(loc: i32, n: i32, transpose: u8, data: *const f32) {
-    unsafe { floats(loc, n, 0x8b5c, transpose, data) }
-}
-
 unsafe extern "system" fn glActiveTexture(unit: u32) {
-    current(|c, _| c.active_texture(unit))
+    super::wgl::command(deados_softgl::Command::ActiveTexture(unit))
+}
+unsafe extern "system" fn glClientActiveTexture(unit: u32) {
+    current(|c, _| c.client_active_texture(unit))
 }
 unsafe extern "system" fn glGenVertexArrays(n: i32, out: *mut u32) {
     if n > 0 && out.is_null() {
@@ -366,153 +386,6 @@ unsafe extern "system" fn glGetVertexAttribPointerv(index: u32, name: u32, out: 
         }
     })
 }
-unsafe extern "system" fn glGenBuffers(n: i32, out: *mut u32) {
-    if out.is_null() && n > 0 {
-        return invalid();
-    }
-    current(|c, _| c.gen_buffers(n, |i, id| unsafe { out.add(i).write_unaligned(id) }))
-}
-unsafe extern "system" fn glDeleteBuffers(n: i32, ids: *const u32) {
-    if n < 0 || ids.is_null() && n > 0 {
-        return invalid();
-    }
-    current(|c, _| {
-        for i in 0..n as usize {
-            c.delete_buffer(unsafe { ids.add(i).read_unaligned() })
-        }
-    })
-}
-unsafe extern "system" fn glBindBuffer(target: u32, id: u32) {
-    current(|c, _| c.bind_buffer(target, id))
-}
-unsafe extern "system" fn glIsBuffer(id: u32) -> u8 {
-    current(|c, _| c.is_buffer(id) as u8)
-}
-unsafe extern "system" fn glBufferData(target: u32, size: isize, data: *const u8, usage: u32) {
-    current(|c, _| {
-        c.buffer_data(target, size, usage, |dst| {
-            if !data.is_null() {
-                unsafe { ptr::copy_nonoverlapping(data, dst.as_mut_ptr(), dst.len()) }
-            }
-        })
-    })
-}
-unsafe extern "system" fn glBufferSubData(target: u32, start: isize, size: isize, data: *const u8) {
-    if size > 0 && data.is_null() {
-        return invalid();
-    }
-    current(|c, _| {
-        c.buffer_sub_data(target, start, size, |dst| {
-            if !dst.is_empty() {
-                unsafe { ptr::copy_nonoverlapping(data, dst.as_mut_ptr(), dst.len()) }
-            }
-        })
-    })
-}
-unsafe extern "system" fn glDrawArraysInstanced(mode: u32, first: i32, count: i32, instances: i32) {
-    current(|c, s| unsafe { c.draw_instanced(s, mode, first, count, None, instances) })
-}
-
-unsafe extern "system" fn glDrawElementsInstanced(
-    mode: u32,
-    count: i32,
-    kind: u32,
-    indices: *const u8,
-    instances: i32,
-) {
-    current(|c, s| unsafe { c.draw_instanced(s, mode, 0, count, Some((kind, indices)), instances) })
-}
-
-unsafe extern "system" fn glDrawRangeElements(
-    mode: u32,
-    start: u32,
-    end: u32,
-    count: i32,
-    kind: u32,
-    indices: *const u8,
-) {
-    if end < start {
-        return invalid();
-    }
-    // The range describes the caller's indices. Buffer reads still use
-    // the actual element values and the normal storage bounds checks.
-    current(|c, s| unsafe { c.draw(s, mode, 0, count, Some((kind, indices))) })
-}
-
-unsafe extern "system" fn glMultiDrawArrays(
-    mode: u32,
-    first: *const i32,
-    counts: *const i32,
-    draws: i32,
-) {
-    if draws > 0 && first.is_null() {
-        return invalid();
-    }
-    // SAFETY: the caller supplies draws first indices and counts.
-    unsafe {
-        multi_draw(mode, counts, draws, |i| {
-            (first.add(i).read_unaligned(), None)
-        })
-    }
-}
-
-unsafe extern "system" fn glMultiDrawElements(
-    mode: u32,
-    counts: *const i32,
-    kind: u32,
-    indices: *const *const u8,
-    draws: i32,
-) {
-    if draws > 0 && indices.is_null() {
-        return invalid();
-    }
-    if !matches!(kind, 0x1401 | 0x1403 | 0x1405) {
-        return current(|c, _| c.error(0x500));
-    }
-    // SAFETY: indices points to draws pointers or element buffer offsets.
-    unsafe {
-        multi_draw(mode, counts, draws, |i| {
-            (0, Some((kind, indices.add(i).read_unaligned())))
-        })
-    }
-}
-
-unsafe fn multi_draw(
-    mode: u32,
-    counts: *const i32,
-    draws: i32,
-    entry: impl Fn(usize) -> (i32, Option<(u32, *const u8)>),
-) {
-    current(|c, s| {
-        if !c.outside() {
-            return;
-        }
-        if mode > 9 {
-            return c.error(0x500);
-        }
-        if draws < 0
-            || draws as usize > isize::MAX as usize / size_of::<usize>()
-            || draws > 0 && counts.is_null()
-        {
-            return c.error(INVALID_VALUE);
-        }
-        // Validate the counts before emitting any primitive. A zero
-        // count never consumes its associated pointer or array offset.
-        for i in 0..draws as usize {
-            if unsafe { counts.add(i).read_unaligned() } < 0 {
-                return c.error(INVALID_VALUE);
-            }
-        }
-        for i in 0..draws as usize {
-            let count = unsafe { counts.add(i).read_unaligned() };
-            if count > 0 {
-                let (first, indices) = entry(i);
-                unsafe { c.draw(s, mode, first, count, indices) }
-            }
-        }
-    })
-}
-
 unsafe extern "system" fn glPrimitiveRestartIndex(index: u32) {
     current(|c, s| c.submit(s, deados_softgl::Command::RestartIndex(index)))
 }
@@ -538,7 +411,7 @@ unsafe extern "system" fn glDisableVertexAttribArray(index: u32) {
     current(|c, _| c.enable_attrib(index, false))
 }
 
-// The context validates the complete S3TC layout before requesting
+// The context validates the complete block layout before requesting
 // rows. A null full-image pointer allocates unspecified (zeroed) bytes.
 unsafe extern "system" fn glCompressedTexImage2D(
     target: u32,
@@ -551,6 +424,12 @@ unsafe extern "system" fn glCompressedTexImage2D(
     data: *const u8,
 ) {
     current(|c, _| {
+        if size < 0 {
+            return c.error(INVALID_VALUE);
+        }
+        let Some(data) = c.pixel_address(false, data.cast_mut(), size as usize, 1, None) else {
+            return;
+        };
         c.compressed_image(
             target,
             level,
@@ -584,43 +463,145 @@ unsafe extern "system" fn glCompressedTexSubImage2D(
     size: i32,
     data: *const u8,
 ) {
-    current(|c, _| {
-        if data.is_null() && size > 0 {
-            return c.error(0x501);
-        }
-        c.compressed_image(
-            target,
+    current(|c, _| unsafe {
+        compressed_upload(
+            c,
+            Texture::Bound(target),
             level,
-            format,
+            [x, y],
             [w, h],
-            0,
-            Some([x, y]),
+            format,
             size,
-            |offset, row| unsafe {
-                core::ptr::copy_nonoverlapping(data.add(offset), row.as_mut_ptr(), row.len())
-            },
+            data,
         )
     })
 }
+
+unsafe fn compressed_upload(
+    c: &mut Context,
+    target: Texture,
+    level: i32,
+    [x, y]: [i32; 2],
+    [w, h]: [i32; 2],
+    format: u32,
+    size: i32,
+    data: *const u8,
+) {
+    if size < 0 {
+        return c.error(INVALID_VALUE);
+    }
+    let Some(data) = c.pixel_address(false, data.cast_mut(), size as usize, 1, None) else {
+        return;
+    };
+    if data.is_null() && size > 0 {
+        return c.error(0x501);
+    }
+    c.compressed_image(
+        target,
+        level,
+        format,
+        [w, h],
+        0,
+        Some([x, y]),
+        size,
+        |offset, row| unsafe {
+            core::ptr::copy_nonoverlapping(data.add(offset), row.as_mut_ptr(), row.len())
+        },
+    )
+}
 unsafe extern "system" fn glGetCompressedTexImage(target: u32, level: i32, out: *mut u8) {
+    unsafe { get_compressed(Texture::Bound(target), level, None, None, out) }
+}
+
+unsafe extern "system" fn glGetnCompressedTexImage(
+    target: u32,
+    level: i32,
+    capacity: i32,
+    out: *mut u8,
+) {
+    unsafe { get_compressed(Texture::Bound(target), level, None, Some(capacity), out) }
+}
+
+unsafe fn get_compressed(
+    target: Texture,
+    level: i32,
+    region: Option<([i32; 3], [i32; 3])>,
+    capacity: Option<i32>,
+    out: *mut u8,
+) {
     current(|c, _| {
+        // Compressed blocks are contiguous. Ordinary pack and unpack
+        // row modes have no effect without compressed block parameters.
+        let Some(layout) = c.compressed_rows(target, level, region) else {
+            return;
+        };
+        let size = layout.row_bytes * layout.rows;
+        let Some(out) = c.pixel_address(true, out, size, 1, capacity) else {
+            return;
+        };
+        if size == 0 {
+            return;
+        }
         if out.is_null() {
-            return c.error(0x501);
+            return c.error(INVALID_VALUE);
         }
         c.read_compressed(target, level, |bytes| {
-            // The caller supplies GL_TEXTURE_COMPRESSED_IMAGE_SIZE bytes.
-            unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), out, bytes.len()) }
+            for y in 0..layout.rows {
+                let start = layout.start + y * layout.stride;
+                let row = &bytes[start..start + layout.row_bytes];
+                // SAFETY: the whole destination was checked before the
+                // first write. Each row is disjoint from texture storage.
+                unsafe {
+                    ptr::copy_nonoverlapping(row.as_ptr(), out.add(y * layout.row_bytes), row.len())
+                }
+            }
         })
     })
 }
 pub(super) fn address(name: &[u8]) -> Option<usize> {
+    if name.starts_with(b"glLoadTransposeMatrix") || name.starts_with(b"glMultTransposeMatrix") {
+        return super::fixed::transpose_address(name);
+    }
+    if name.starts_with(b"glWindowPos") {
+        return super::fixed::window_pos_address(name);
+    }
+    if name.starts_with(b"glMultiTexCoord") {
+        return super::fixed::multi_tex_coord(name);
+    }
     let name = match name {
+        b"glActiveTextureARB" => b"glActiveTexture".as_slice(),
+        b"glClientActiveTextureARB" => b"glClientActiveTexture".as_slice(),
+        b"glGenBuffersARB" => b"glGenBuffers".as_slice(),
+        b"glDeleteBuffersARB" => b"glDeleteBuffers".as_slice(),
+        b"glBindBufferARB" => b"glBindBuffer".as_slice(),
+        b"glTexBufferARB" => b"glTexBuffer".as_slice(),
+        b"glIsBufferARB" => b"glIsBuffer".as_slice(),
+        b"glBufferDataARB" => b"glBufferData".as_slice(),
+        b"glBufferSubDataARB" => b"glBufferSubData".as_slice(),
+        b"glGetBufferSubDataARB" => b"glGetBufferSubData".as_slice(),
+        b"glGetBufferParameterivARB" => b"glGetBufferParameteriv".as_slice(),
+        b"glMapBufferARB" => b"glMapBuffer".as_slice(),
+        b"glUnmapBufferARB" => b"glUnmapBuffer".as_slice(),
+        b"glGetBufferPointervARB" => b"glGetBufferPointerv".as_slice(),
+        b"glGetnUniformivARB" => b"glGetnUniformiv".as_slice(),
+        b"glGetnUniformfvARB" => b"glGetnUniformfv".as_slice(),
+        b"glReadnPixelsARB" => b"glReadnPixels".as_slice(),
+        b"glGetnTexImageARB" => b"glGetnTexImage".as_slice(),
+        b"glGetnCompressedTexImageARB" => b"glGetnCompressedTexImage".as_slice(),
         b"glCompressedTexImage2DARB" => b"glCompressedTexImage2D".as_slice(),
         b"glCompressedTexSubImage2DARB" => b"glCompressedTexSubImage2D".as_slice(),
         b"glGetCompressedTexImageARB" => b"glGetCompressedTexImage".as_slice(),
         b"glDrawBuffersARB" => b"glDrawBuffers".as_slice(),
+        b"glBlendFunciARB" => b"glBlendFunci".as_slice(),
+        b"glBlendFuncSeparateiARB" => b"glBlendFuncSeparatei".as_slice(),
+        b"glBlendEquationiARB" => b"glBlendEquationi".as_slice(),
+        b"glBlendEquationSeparateiARB" => b"glBlendEquationSeparatei".as_slice(),
         b"glGenerateMipmapEXT" => b"glGenerateMipmap".as_slice(),
         b"glBlitFramebufferEXT" => b"glBlitFramebuffer".as_slice(),
+        b"glRenderbufferStorageMultisampleEXT" => b"glRenderbufferStorageMultisample".as_slice(),
+        b"glSampleCoverageARB" => b"glSampleCoverage".as_slice(),
+        b"glMultiDrawArraysIndirectCountARB" => b"glMultiDrawArraysIndirectCount",
+        b"glMultiDrawElementsIndirectCountARB" => b"glMultiDrawElementsIndirectCount",
         b"glDrawArraysInstancedARB" => b"glDrawArraysInstanced".as_slice(),
         b"glDrawElementsInstancedARB" => b"glDrawElementsInstanced",
         b"glVertexAttribDivisorARB" => b"glVertexAttribDivisor",
@@ -637,20 +618,43 @@ pub(super) fn address(name: &[u8]) -> Option<usize> {
         glMultiDrawArrays,
         glMultiDrawElements,
         glDrawRangeElements,
+        glDrawElementsBaseVertex,
+        glDrawRangeElementsBaseVertex,
+        glDrawElementsInstancedBaseVertex,
+        glMultiDrawElementsBaseVertex,
+        glDrawArraysInstancedBaseInstance,
+        glDrawElementsInstancedBaseInstance,
+        glDrawElementsInstancedBaseVertexBaseInstance,
+        glDrawArraysIndirect,
+        glDrawElementsIndirect,
+        glMultiDrawArraysIndirect,
+        glMultiDrawElementsIndirect,
+        glMultiDrawArraysIndirectCount,
+        glMultiDrawElementsIndirectCount,
         glPrimitiveRestartIndex,
         glVertexAttribDivisor,
         glBlendEquation,
         glBlendEquationSeparate,
         glBlendColor,
         glBlendFuncSeparate,
+        glBlendFunci,
+        glBlendFuncSeparatei,
+        glBlendEquationi,
+        glBlendEquationSeparatei,
         glGenQueries,
+        glCreateQueries,
         glDeleteQueries,
         glIsQuery,
         glBeginQuery,
         glEndQuery,
         glGetQueryiv,
+        glBeginQueryIndexed,
+        glEndQueryIndexed,
+        glGetQueryIndexediv,
         glGetQueryObjectiv,
         glGetQueryObjectuiv,
+        glGetQueryObjecti64v,
+        glGetQueryObjectui64v,
         glCreateShader,
         glCreateProgram,
         glIsShader,
@@ -663,13 +667,36 @@ pub(super) fn address(name: &[u8]) -> Option<usize> {
         glLinkProgram,
         glValidateProgram,
         glUseProgram,
+        glDispatchCompute,
+        glDispatchComputeIndirect,
+        glUniform1ui,
+        glUniform1uiv,
+        glUniform2ui,
+        glUniform2uiv,
+        glUniform3ui,
+        glUniform3uiv,
+        glUniform4ui,
+        glUniform4uiv,
+        glProgramUniform1ui,
+        glProgramUniform1uiv,
+        glProgramUniform2ui,
+        glProgramUniform2uiv,
+        glProgramUniform3ui,
+        glProgramUniform3uiv,
+        glProgramUniform4ui,
+        glProgramUniform4uiv,
+        glGetUniformuiv,
+        glGetnUniformuiv,
         glShaderSource,
         glBindFragDataLocation,
         glGetFragDataLocation,
+        glGetFragDataIndex,
         glBindAttribLocation,
         glGetUniformLocation,
         glBindBufferBase,
         glBindBufferRange,
+        glBindBuffersBase,
+        glBindBuffersRange,
         glGetUniformBlockIndex,
         glUniformBlockBinding,
         glGetActiveUniformBlockiv,
@@ -689,7 +716,30 @@ pub(super) fn address(name: &[u8]) -> Option<usize> {
         glGetTransformFeedbackVarying,
         glBeginTransformFeedback,
         glEndTransformFeedback,
+        glGenTransformFeedbacks,
+        glCreateTransformFeedbacks,
+        glDeleteTransformFeedbacks,
+        glBindTransformFeedback,
+        glIsTransformFeedback,
+        glPauseTransformFeedback,
+        glResumeTransformFeedback,
+        glTransformFeedbackBufferBase,
+        glTransformFeedbackBufferRange,
+        glGetTransformFeedbackiv,
+        glGetTransformFeedbacki_v,
+        glGetTransformFeedbacki64_v,
+        glDrawTransformFeedback,
+        glDrawTransformFeedbackInstanced,
+        glDrawTransformFeedbackStream,
+        glDrawTransformFeedbackStreamInstanced,
         glUniform1i,
+        glUniform1iv,
+        glUniform2i,
+        glUniform2iv,
+        glUniform3i,
+        glUniform3iv,
+        glUniform4i,
+        glUniform4iv,
         glUniform1f,
         glUniform2f,
         glUniform3f,
@@ -701,7 +751,78 @@ pub(super) fn address(name: &[u8]) -> Option<usize> {
         glUniformMatrix2fv,
         glUniformMatrix3fv,
         glUniformMatrix4fv,
+        glUniformMatrix2x3fv,
+        glUniformMatrix2x4fv,
+        glUniformMatrix3x2fv,
+        glUniformMatrix3x4fv,
+        glUniformMatrix4x2fv,
+        glUniformMatrix4x3fv,
+        glProgramUniform1i,
+        glProgramUniform1iv,
+        glProgramUniform2i,
+        glProgramUniform2iv,
+        glProgramUniform3i,
+        glProgramUniform3iv,
+        glProgramUniform4i,
+        glProgramUniform4iv,
+        glProgramUniform1f,
+        glProgramUniform2f,
+        glProgramUniform3f,
+        glProgramUniform4f,
+        glProgramUniform1fv,
+        glProgramUniform2fv,
+        glProgramUniform3fv,
+        glProgramUniform4fv,
+        glProgramUniformMatrix2fv,
+        glProgramUniformMatrix3fv,
+        glProgramUniformMatrix4fv,
+        glProgramUniformMatrix2x3fv,
+        glProgramUniformMatrix2x4fv,
+        glProgramUniformMatrix3x2fv,
+        glProgramUniformMatrix3x4fv,
+        glProgramUniformMatrix4x2fv,
+        glProgramUniformMatrix4x3fv,
+        glGetUniformiv,
+        glGetnUniformiv,
+        glGetUniformfv,
+        glGetnUniformfv,
         glActiveTexture,
+        glClientActiveTexture,
+        glCreateTextures,
+        glBindTextureUnit,
+        glBindTextures,
+        glTexBuffer,
+        glTexBufferRange,
+        glTextureBuffer,
+        glTextureBufferRange,
+        glTexStorage1D,
+        glTexStorage2D,
+        glTextureStorage1D,
+        glTextureStorage2D,
+        glTexStorage2DMultisample,
+        glTextureStorage2DMultisample,
+        glGenerateTextureMipmap,
+        glCopyTextureSubImage1D,
+        glCopyTextureSubImage2D,
+        glTextureSubImage1D,
+        glTextureSubImage2D,
+        glCompressedTextureSubImage2D,
+        glGetTextureImage,
+        glGetTextureSubImage,
+        glGetCompressedTextureImage,
+        glGetCompressedTextureSubImage,
+        glTextureParameteri,
+        glTextureParameterf,
+        glTextureParameteriv,
+        glTextureParameterfv,
+        glTextureParameterIiv,
+        glTextureParameterIuiv,
+        glGetTextureParameteriv,
+        glGetTextureParameterfv,
+        glGetTextureParameterIiv,
+        glGetTextureParameterIuiv,
+        glGetTextureLevelParameteriv,
+        glGetTextureLevelParameterfv,
         glDrawBuffers,
         glClearBufferfv,
         glClearBufferiv,
@@ -714,6 +835,30 @@ pub(super) fn address(name: &[u8]) -> Option<usize> {
         glIsEnabledi,
         glColorMaski,
         glGetIntegeri_v,
+        glGetInteger64v,
+        glGetInteger64i_v,
+        glGenSamplers,
+        glCreateSamplers,
+        glDeleteSamplers,
+        glIsSampler,
+        glBindSampler,
+        glBindSamplers,
+        glSamplerParameteri,
+        glSamplerParameteriv,
+        glSamplerParameterf,
+        glSamplerParameterfv,
+        glSamplerParameterIiv,
+        glSamplerParameterIuiv,
+        glGetSamplerParameteriv,
+        glGetSamplerParameterfv,
+        glGetSamplerParameterIiv,
+        glGetSamplerParameterIuiv,
+        glFenceSync,
+        glIsSync,
+        glDeleteSync,
+        glClientWaitSync,
+        glWaitSync,
+        glGetSynciv,
         glGetBooleani_v,
         glGenerateMipmap,
         glBlitFramebuffer,
@@ -727,14 +872,65 @@ pub(super) fn address(name: &[u8]) -> Option<usize> {
         glIsRenderbuffer,
         glBindRenderbuffer,
         glRenderbufferStorage,
+        glRenderbufferStorageMultisample,
+        glSampleCoverage,
+        glSampleMaski,
+        glGetMultisamplefv,
+        glTexImage2DMultisample,
         glGetRenderbufferParameteriv,
+        glFramebufferTexture1D,
         glFramebufferTexture2D,
         glFramebufferRenderbuffer,
         glGetFramebufferAttachmentParameteriv,
+        glCreateVertexArrays,
+        glVertexArrayElementBuffer,
+        glVertexArrayVertexBuffer,
+        glVertexArrayVertexBuffers,
+        glBindVertexBuffer,
+        glBindVertexBuffers,
+        glVertexBindingDivisor,
+        glVertexArrayBindingDivisor,
+        glVertexAttribBinding,
+        glVertexArrayAttribBinding,
+        glVertexAttribFormat,
+        glVertexAttribIFormat,
+        glVertexAttribLFormat,
+        glVertexArrayAttribFormat,
+        glVertexArrayAttribIFormat,
+        glVertexArrayAttribLFormat,
+        glVertexAttribIPointer,
+        glVertexAttribLPointer,
+        glEnableVertexArrayAttrib,
+        glDisableVertexArrayAttrib,
+        glGetVertexArrayiv,
+        glGetVertexArrayIndexediv,
+        glGetVertexArrayIndexed64iv,
         glGenVertexArrays,
         glDeleteVertexArrays,
         glBindVertexArray,
         glIsVertexArray,
+        glGetVertexAttribIiv,
+        glGetVertexAttribIuiv,
+        glVertexAttribI1iv,
+        glVertexAttribI1i,
+        glVertexAttribI2iv,
+        glVertexAttribI2i,
+        glVertexAttribI3iv,
+        glVertexAttribI3i,
+        glVertexAttribI4iv,
+        glVertexAttribI4i,
+        glVertexAttribI1uiv,
+        glVertexAttribI1ui,
+        glVertexAttribI2uiv,
+        glVertexAttribI2ui,
+        glVertexAttribI3uiv,
+        glVertexAttribI3ui,
+        glVertexAttribI4uiv,
+        glVertexAttribI4ui,
+        glVertexAttribI4bv,
+        glVertexAttribI4ubv,
+        glVertexAttribI4sv,
+        glVertexAttribI4usv,
         glGetVertexAttribiv,
         glGetVertexAttribfv,
         glGetVertexAttribdv,
@@ -747,6 +943,22 @@ pub(super) fn address(name: &[u8]) -> Option<usize> {
         glVertexAttrib3fv,
         glVertexAttrib4fv,
         glGetVertexAttribPointerv,
+        glCreateBuffers,
+        glBufferStorage,
+        glGetBufferParameteri64v,
+        glNamedBufferStorage,
+        glNamedBufferData,
+        glNamedBufferSubData,
+        glGetNamedBufferSubData,
+        glCopyNamedBufferSubData,
+        glGetNamedBufferParameteriv,
+        glGetNamedBufferParameteri64v,
+        glMapNamedBuffer,
+        glMapNamedBufferRange,
+        glFlushMappedNamedBufferRange,
+        glUnmapNamedBuffer,
+        glGetNamedBufferPointerv,
+        glMemoryBarrier,
         glGenBuffers,
         glDeleteBuffers,
         glBindBuffer,
@@ -764,6 +976,9 @@ pub(super) fn address(name: &[u8]) -> Option<usize> {
         glVertexAttribPointer,
         glEnableVertexAttribArray,
         glDisableVertexAttribArray,
+        glGetnTexImage,
+        glReadnPixels,
+        glGetnCompressedTexImage,
         glGetCompressedTexImage,
         glCompressedTexImage2D,
         glCompressedTexSubImage2D
@@ -776,6 +991,13 @@ unsafe extern "system" fn glGenQueries(n: i32, out: *mut u32) {
         return invalid();
     }
     current(|c, _| c.gen_queries(n, |j, id| unsafe { out.add(j).write_unaligned(id) }))
+}
+unsafe extern "system" fn glCreateQueries(target: u32, n: i32, out: *mut u32) {
+    if n > 0 && out.is_null() {
+        return invalid();
+    }
+    // SAFETY: the caller provides n writable GLuints.
+    current(|c, _| c.create_queries(target, n, |i, id| unsafe { out.add(i).write_unaligned(id) }))
 }
 unsafe extern "system" fn glDeleteQueries(n: i32, ids: *const u32) {
     if n > 0 && ids.is_null() {
@@ -802,6 +1024,23 @@ unsafe extern "system" fn glGetQueryiv(target: u32, name: u32, out: *mut i32) {
         }
     })
 }
+unsafe extern "system" fn glBeginQueryIndexed(target: u32, index: u32, id: u32) {
+    current(|c, _| c.begin_query_indexed(target, index, id))
+}
+unsafe extern "system" fn glEndQueryIndexed(target: u32, index: u32) {
+    current(|c, _| c.end_query_indexed(target, index))
+}
+unsafe extern "system" fn glGetQueryIndexediv(target: u32, index: u32, name: u32, out: *mut i32) {
+    if out.is_null() {
+        return invalid();
+    }
+    current(|c, _| {
+        if let Some(v) = c.query_info_indexed(target, index, name) {
+            // SAFETY: on success the caller supplies one writable GLint.
+            unsafe { out.write_unaligned(v as i32) }
+        }
+    })
+}
 unsafe extern "system" fn glGetQueryObjectiv(id: u32, name: u32, out: *mut i32) {
     if out.is_null() {
         return invalid();
@@ -823,6 +1062,23 @@ unsafe extern "system" fn glGetQueryObjectuiv(id: u32, name: u32, out: *mut u32)
     })
 }
 
+unsafe extern "system" fn glGetQueryObjecti64v(id: u32, name: u32, out: *mut i64) {
+    // SAFETY: results are at most 32 unsigned bits. Both 64-bit
+    // destinations have the same size and represent all results exactly.
+    unsafe { glGetQueryObjectui64v(id, name, out.cast()) }
+}
+unsafe extern "system" fn glGetQueryObjectui64v(id: u32, name: u32, out: *mut u64) {
+    if out.is_null() {
+        return invalid();
+    }
+    current(|c, _| {
+        if let Some(v) = c.query_result(id, name) {
+            // SAFETY: on success the caller supplies one writable GLuint64.
+            unsafe { out.write_unaligned(u64::from(v)) }
+        }
+    })
+}
+
 unsafe extern "system" fn glBlendEquation(mode: u32) {
     super::gl::command(deados_softgl::Command::Fixed(
         deados_softgl::Fixed::BlendEquation([mode; 2]),
@@ -831,6 +1087,28 @@ unsafe extern "system" fn glBlendEquation(mode: u32) {
 unsafe extern "system" fn glBlendEquationSeparate(rgb: u32, alpha: u32) {
     super::gl::command(deados_softgl::Command::Fixed(
         deados_softgl::Fixed::BlendEquation([rgb, alpha]),
+    ))
+}
+unsafe extern "system" fn glBlendEquationi(slot: u32, mode: u32) {
+    unsafe { glBlendEquationSeparatei(slot, mode, mode) }
+}
+unsafe extern "system" fn glBlendEquationSeparatei(slot: u32, rgb: u32, alpha: u32) {
+    super::gl::command(deados_softgl::Command::Fixed(
+        deados_softgl::Fixed::BlendEquationAt(slot, [rgb, alpha]),
+    ))
+}
+unsafe extern "system" fn glBlendFunci(slot: u32, src: u32, dst: u32) {
+    unsafe { glBlendFuncSeparatei(slot, src, dst, src, dst) }
+}
+unsafe extern "system" fn glBlendFuncSeparatei(
+    slot: u32,
+    src: u32,
+    dst: u32,
+    src_alpha: u32,
+    dst_alpha: u32,
+) {
+    super::gl::command(deados_softgl::Command::Fixed(
+        deados_softgl::Fixed::BlendSeparateAt(slot, [src, dst, src_alpha, dst_alpha]),
     ))
 }
 unsafe extern "system" fn glBlendColor(r: f32, g: f32, b: f32, a: f32) {
@@ -842,65 +1120,4 @@ unsafe extern "system" fn glBlendFuncSeparate(src: u32, dst: u32, src_alpha: u32
     super::gl::command(deados_softgl::Command::Fixed(
         deados_softgl::Fixed::BlendSeparate([src, dst, src_alpha, dst_alpha]),
     ))
-}
-
-unsafe extern "system" fn glMapBuffer(target: u32, access: u32) -> *mut u8 {
-    current(|c, _| c.map_buffer(target, access))
-}
-unsafe extern "system" fn glMapBufferRange(
-    target: u32,
-    offset: isize,
-    length: isize,
-    flags: u32,
-) -> *mut u8 {
-    current(|c, _| c.map_buffer_range(target, offset, length, flags))
-}
-unsafe extern "system" fn glFlushMappedBufferRange(target: u32, offset: isize, length: isize) {
-    current(|c, _| c.flush_mapped_buffer_range(target, offset, length))
-}
-unsafe extern "system" fn glUnmapBuffer(target: u32) -> u8 {
-    current(|c, _| c.unmap_buffer(target) as u8)
-}
-unsafe extern "system" fn glGetBufferPointerv(target: u32, name: u32, out: *mut *mut u8) {
-    if out.is_null() {
-        return invalid();
-    }
-    current(|c, _| {
-        if let Some(p) = c.buffer_pointer(target, name) {
-            unsafe { out.write_unaligned(p) }
-        }
-    })
-}
-unsafe extern "system" fn glCopyBufferSubData(
-    read: u32,
-    write: u32,
-    src: isize,
-    dst: isize,
-    size: isize,
-) {
-    current(|c, _| c.copy_buffer_sub_data(read, write, src, dst, size))
-}
-
-unsafe extern "system" fn glGetBufferParameteriv(target: u32, name: u32, out: *mut i32) {
-    if out.is_null() {
-        return invalid();
-    }
-    current(|c, _| {
-        if let Some(v) = c.buffer_parameter(target, name) {
-            unsafe { out.write_unaligned(v) }
-        }
-    })
-}
-unsafe extern "system" fn glGetBufferSubData(target: u32, start: isize, size: isize, out: *mut u8) {
-    if size > 0 && out.is_null() {
-        return invalid();
-    }
-    // Readback shares the exact range checks used for a partial upload.
-    current(|c, _| {
-        c.buffer_sub_data(target, start, size, |src| {
-            if !src.is_empty() {
-                unsafe { ptr::copy_nonoverlapping(src.as_ptr(), out, src.len()) }
-            }
-        })
-    })
 }

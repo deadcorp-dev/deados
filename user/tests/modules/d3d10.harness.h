@@ -2,9 +2,9 @@
 namespace ten {
 static_assert(sizeof(D3D10_BUFFER_DESC) == 20 && offsetof(D3D10_BUFFER_DESC, MiscFlags) == 16);
 static_assert(sizeof(D3D10_TEXTURE2D_DESC) == 44 && offsetof(D3D10_TEXTURE2D_DESC, Usage) == 28);
-static_assert(sizeof(D3D10_MAPPED_TEXTURE2D) == 16 && offsetof(D3D10_MAPPED_TEXTURE2D, RowPitch) == 8);
+static_assert(sizeof(D3D10_MAPPED_TEXTURE2D) == 2 * sizeof(void *) && offsetof(D3D10_MAPPED_TEXTURE2D, RowPitch) == sizeof(void *));
 static_assert(sizeof(D3D10_RENDER_TARGET_VIEW_DESC) == 20 && sizeof(D3D10_VIEWPORT) == 24);
-static_assert(sizeof(D3D10_SUBRESOURCE_DATA) == 16 && sizeof(D3D10_INPUT_ELEMENT_DESC) == 32);
+static_assert(sizeof(D3D10_SUBRESOURCE_DATA) == sizeof(void *) + 8 && sizeof(D3D10_INPUT_ELEMENT_DESC) == sizeof(void *) + 24);
 
 static ID3D10Buffer *buffer(ID3D10Device *d, const void *data, UINT size, UINT bind) {
     D3D10_BUFFER_DESC b = {size,D3D10_USAGE_IMMUTABLE,bind};
@@ -382,6 +382,8 @@ static void draw(ID3D10Device *d, IDXGISwapChain *chain, bool newer) {
     depth16::ten(d);
     for (const auto &f:unorm_target::formats) unorm_target::ten(d,f);
     cubemap::ten(d,newer);
+    volume::ten(d);
+    texture1d::ten(d);
     ID3D10Device *owner = nullptr;
     check(newer ? "ten1_mips" : "ten_mips", mip_chain(d));
     check("ten_owner",chain->GetDevice(IID_PPV_ARGS(&owner)) == S_OK && owner == d);

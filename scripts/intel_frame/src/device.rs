@@ -269,14 +269,18 @@ impl Device {
         let mut states = Vec::new();
         for c in &commands {
             if let Command::State(st) = c {
-                let texture = if st.combine() == f::COMBINE_COLOR {
-                    None
-                } else {
-                    match self.texture(st.texture) {
-                        Some(t) => Some(t),
-                        None => return false,
+                if !gfx6::supports_sampling(st) {
+                    return false;
+                }
+                let mut texture = [None; 2];
+                for (i, id) in [st.texture, st.second_texture].into_iter().enumerate() {
+                    if id != 0 {
+                        let Some(t) = self.texture(id) else {
+                            return false;
+                        };
+                        texture[i] = Some(t);
                     }
-                };
+                }
                 states.push(texture);
             }
         }
@@ -312,7 +316,7 @@ impl Device {
             let mut full = false;
             while index < commands.len() {
                 let command = match (&commands[index], rest) {
-                    (Command::Triangles(_), Some(r)) => Command::Triangles(r),
+                    (Command::Triangles(color, _), Some(r)) => Command::Triangles(*color, r),
                     (c, _) => *c,
                 };
                 if let Command::State(st) = command
@@ -327,7 +331,7 @@ impl Device {
                         break;
                     }
                     Some(n) => match command {
-                        Command::Triangles(data) if n < data.len() => rest = Some(&data[n..]),
+                        Command::Triangles(_, data) if n < data.len() => rest = Some(&data[n..]),
                         _ => {
                             index += 1;
                             rest = None;

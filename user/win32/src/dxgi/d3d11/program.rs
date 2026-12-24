@@ -1,4 +1,4 @@
-//! Bounded Shader Model 4.x interpreter. Decode the public DXBC container,
+//! Bounded Shader Model 4.x and 5.0 interpreter. Decode the public DXBC container,
 //! signature records and tokenized instructions once at shader creation.
 //! Graphics preserves integer bits in float4 lanes until an explicit conversion.
 #[path = "program/arithmetic.rs"]
@@ -25,28 +25,67 @@ pub(super) enum ShaderError {
     Invalid,
     Memory,
 }
-use vertex::{BufferKind, TypedBuffer};
+use vertex::{BufferKind, ShaderBuffer};
 pub(super) type Vector = [f32; 4];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum TextureKind {
+    Line,
+    LineArray,
     Flat,
     Array,
     Cube,
     CubeArray,
+    Volume,
 }
 
 impl TextureKind {
+    pub fn planar(line: bool, array: bool) -> Self {
+        match (line, array) {
+            (true, false) => Self::Line,
+            (true, true) => Self::LineArray,
+            (false, false) => Self::Flat,
+            (false, true) => Self::Array,
+        }
+    }
+
+    pub fn is_line(self) -> bool {
+        matches!(self, Self::Line | Self::LineArray)
+    }
+
     pub fn is_cube(self) -> bool {
         matches!(self, Self::Cube | Self::CubeArray)
     }
 
+    fn gradient_mask(self) -> u8 {
+        match self {
+            Self::Line | Self::LineArray => 1,
+            Self::Flat | Self::Array => 3,
+            Self::Cube | Self::CubeArray | Self::Volume => 7,
+        }
+    }
+
     fn coordinate_mask(self) -> u8 {
         match self {
-            Self::Flat => 3,
-            Self::Array | Self::Cube => 7,
+            Self::Line => 1,
+            Self::Flat | Self::LineArray => 3,
+            Self::Array | Self::Cube | Self::Volume => 7,
             Self::CubeArray => 15,
         }
+    }
+
+    // LD packs the array index immediately after the spatial coordinates.
+    // Only spatial components participate in the instruction's texel offset.
+    fn load_position(self, read: impl Fn(usize) -> u32, offset: [i8; 3]) -> [u32; 3] {
+        let at = |i| read(i).wrapping_add_signed(i32::from(offset[i]));
+        let y = if self.is_line() { 0 } else { at(1) };
+        let slice = match self {
+            Self::LineArray => read(1),
+            Self::Array => read(2),
+            Self::Volume => at(2),
+            _ => 0,
+        };
+        [at(0), y, slice]
     }
 }
 
@@ -200,8 +239,8 @@ fn write_masked(dst: &mut Vector, value: Vector, mask: u8) {
 pub(super) enum Lod {
     Explicit(f32),
     Gradients {
-        dx: [f32; 2],
-        dy: [f32; 2],
+        dx: [f32; 3],
+        dy: [f32; 3],
         bias: f32,
     },
 }
@@ -217,18 +256,31 @@ pub(super) enum TextureRead {
         sampler: usize,
         reference: Option<f32>,
         uv: [f32; 2],
-        // The array index is independent of the projected cube face.
+        // Array index, or the normalized W coordinate for a volume.
         slice: f32,
         face: usize,
-        offset: [i8; 2],
+        offset: [i8; 3],
         lod: Lod,
     },
 }
 // RESINFO mode conversion precedes the resource swizzle. The layer
 // count and mip count are never reciprocated, even for an array.
-fn dimensions(size: Vector, mode: u8) -> Vector {
+fn dimensions(size: Vector, mode: u8, kind: TextureKind) -> Vector {
     match mode {
-        1 => [1. / size[0], 1. / size[1], size[2], size[3]],
+        1 => [
+            1. / size[0],
+            if kind.is_line() {
+                size[1]
+            } else {
+                1. / size[1]
+            },
+            if kind == TextureKind::Volume {
+                1. / size[2]
+            } else {
+                size[2]
+            },
+            size[3],
+        ],
         2 => size.map(|v| f32::from_bits(v as u32)),
         _ => size,
     }
@@ -496,7 +548,7 @@ struct Instruction {
     sampler: u8,
     resource_swizzle: u8,
     resinfo_mode: u8,
-    offset: [i8; 2],
+    offset: [i8; 3],
 }
 
 impl Instruction {
@@ -608,6 +660,46 @@ impl Default for SampleCounts {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum SampleOp {
+    Add,
+    Multiply,
+    TintFirst,
+    TintProduct,
+}
+
+pub(super) struct SecondSample {
+    pub slot: usize,
+    pub sampler: usize,
+    pub coords: [[f32; 2]; 3],
+    pub op: SampleOp,
+}
+
+pub(super) struct ScreenLoad<'a> {
+    pub axis: usize,
+    buffer: Option<ShaderBuffer<'a>>,
+    shift: u32,
+    field: u32,
+    swizzle: u8,
+}
+
+impl ScreenLoad<'_> {
+    pub fn load(&self, coordinate: u32) -> Vector {
+        let v = self.buffer.map_or([0.; 4], |b| {
+            b.load(coordinate.wrapping_shl(self.shift), self.field)
+        });
+        apply_swizzle(v, self.swizzle)
+    }
+}
+
+pub(super) struct TextureDraw {
+    pub second: Option<SecondSample>,
+    pub slot: usize,
+    pub sampler: usize,
+    pub coords: [[f32; 2]; 3],
+    pub tint: Option<[Vector; 3]>,
+}
+
 #[derive(Default)]
 pub(super) struct Program {
     pub inputs: Signature,
@@ -629,15 +721,18 @@ pub(super) struct Program {
     pub pixel_position: Option<usize>,
     pub position: usize,
     pub constants: u16,
+    // A D3D12 inline constant block must cover its stage's declaration.
+    pub constant_vectors: [u16; CBUFFERS],
     pub buffers: u128,
-    signed_buffers: u128,
-    unsigned_buffers: u128,
+    buffer_types: Vec<(u8, BufferKind)>,
     pub textures: u128,
     pub comparison_textures: u128,
     pub samplers: u16,
     pub comparison_samplers: u16,
     arrays: u128,
+    lines: u128,
     cubes: u128,
+    volumes: u128,
     counts: SampleCounts,
     temps: usize,
     // The immediate constant buffer precedes ordinary instruction literals.
@@ -648,7 +743,9 @@ pub(super) struct Program {
 }
 
 fn word(bytes: &[u8], at: usize) -> Option<u32> {
-    Some(u32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?))
+    Some(u32::from_le_bytes(
+        bytes.get(at..at.checked_add(4)?)?.try_into().ok()?,
+    ))
 }
 
 fn signature(
@@ -833,6 +930,11 @@ struct ConstantDeclarations {
 // instructions its second word is the total word count including both headers.
 const IMMEDIATE_BUFFER: u32 = 0x1835;
 
+enum ResourceType {
+    Texture(TextureKind),
+    Buffer(BufferKind),
+}
+
 struct Tokens<'a>(&'a [u8]);
 impl<'a> Tokens<'a> {
     fn instruction(&mut self) -> Option<(u32, Tokens<'a>)> {
@@ -864,18 +966,84 @@ impl<'a> Tokens<'a> {
         }
         Some(data)
     }
-    // A single SAMPLE_CONTROLS token for a 2D texture. Only
-    // the signed four-bit U and V fields may be populated.
-    fn texel_offset(&mut self, token: u32) -> Option<[i8; 2]> {
+    // The W nibble is legal only for volumes. Validate it after
+    // decoding the resource operand that follows the coordinates.
+    fn texel_offset(&mut self, token: u32) -> Option<[i8; 3]> {
         if token >> 31 == 0 {
-            return Some([0; 2]);
+            return Some([0; 3]);
         }
         let controls = self.next()?;
-        if !matches!(token & 0x7ff, 45 | 46 | 69..=74) || controls & !(0xff << 9) != 1 {
+        if !matches!(token & 0x7ff, 45 | 46 | 69..=74) || controls & !(0xfff << 9) != 1 {
             return None;
         }
-        Some([9, 13].map(|shift| (((controls >> shift) as i8) << 4) >> 4))
+        Some([9, 13, 17].map(|shift| (((controls >> shift) as i8) << 4) >> 4))
     }
+    // SM5 indexable instructions can repeat the resource dimension and
+    // return types. Both must match the declared slot, checked below.
+    fn graphics_extensions(
+        &mut self,
+        token: u32,
+        model: u32,
+    ) -> Option<([i8; 3], Option<ResourceType>)> {
+        if model != 0x50 || token >> 31 == 0 {
+            return Some((self.texel_offset(token)?, None));
+        }
+        let opcode = token & 0x7ff;
+        if !matches!(opcode, 45 | 61 | 69..=74 | 165 | 167) {
+            return None;
+        }
+        let mut offset = None;
+        let mut dimension = None;
+        let mut returns = None;
+        loop {
+            let extended = self.next()?;
+            let payload = extended & 0x7fff_ffff;
+            match payload & 63 {
+                1 if offset.is_none() && opcode != 61 && payload & !(0xfff << 9) == 1 => {
+                    offset = Some([9, 13, 17].map(|shift| (((payload >> shift) as i8) << 4) >> 4));
+                }
+                2 if dimension.is_none() => dimension = Some(payload >> 6),
+                3 if returns.is_none() => returns = Some(payload >> 6),
+                _ => return None,
+            }
+            if extended >> 31 == 0 {
+                break;
+            }
+        }
+        // The SM5 raw and structured dimensions use MIXED return
+        // components. The structured dimension also carries the stride.
+        if matches!(opcode, 165 | 167) {
+            if offset.is_some() || returns != Some(0x6666) {
+                return None;
+            }
+            let kind = match (opcode, dimension?) {
+                (165, 11) => BufferKind::Raw,
+                (167, d) if d & 31 == 12 => {
+                    BufferKind::Structured(vertex::structure_stride(d >> 5)?)
+                }
+                _ => return None,
+            };
+            return Some(([0; 3], Some(ResourceType::Buffer(kind))));
+        }
+        let typed = match (dimension, returns) {
+            (None, None) => None,
+            (Some(2), Some(0x5555)) => Some(ResourceType::Texture(TextureKind::Line)),
+            (Some(3), Some(0x5555)) => Some(ResourceType::Texture(TextureKind::Flat)),
+            // Only LD accepts a typed buffer. It has no texel offsets
+            // or structure stride and all four return lanes must agree.
+            (Some(1), Some(ty)) if opcode == 45 && offset.is_none() => {
+                Some(ResourceType::Buffer(match ty {
+                    0x3333 => BufferKind::Sint,
+                    0x4444 => BufferKind::Uint,
+                    0x5555 => BufferKind::Float,
+                    _ => return None,
+                }))
+            }
+            _ => return None,
+        };
+        Some((offset.unwrap_or_default(), typed))
+    }
+
     fn operands(&mut self, n: usize) -> Option<Tokens<'a>> {
         // A SAMPLE_D with a texel offset and two literal float4 gradients
         // alone needs 20 words. The opcode decoder consumes every operand.
@@ -1061,7 +1229,8 @@ fn container<'a>(
     let mut ranges = [(0, 0); 32];
     for i in 0..count {
         let at = word(blob, 32 + i * 4)? as usize;
-        let end = at + 8 + word(blob, at + 4)? as usize;
+        let body = at.checked_add(8)?;
+        let end = body.checked_add(word(blob, at + 4)? as usize)?;
         if at < 32 + count * 4 || at % 4 != 0 || ranges[..i].iter().any(|&(a, b)| at < b && end > a)
         {
             return None;
@@ -1071,8 +1240,8 @@ fn container<'a>(
         match &blob[at..at + 4] {
             b"ISGN" if inputs.is_none() => inputs = Some(data),
             b"OSGN" if outputs.is_none() => outputs = Some(data),
-            b"SHDR" if stage != 5 && code.is_none() => code = Some(data),
-            b"SHEX" if stage == 5 && code.is_none() => code = Some(data),
+            b"SHDR" if stage != 5 && level != 0xb000 && code.is_none() => code = Some(data),
+            b"SHEX" if (stage == 5 || level == 0xb000) && code.is_none() => code = Some(data),
             b"RDEF" | b"STAT" | b"SDBG" | b"SPDB" => {}
             _ => return None,
         }
@@ -1083,9 +1252,9 @@ fn container<'a>(
     if version >> 16 != u32::from(stage)
         || !matches!(
             (level, version & 0xffff),
-            (0xa000, 0x40) | (0xa100, 0x40 | 0x41)
+            (0xa000, 0x40) | (0xa100, 0x40 | 0x41) | (0xb000, 0x50)
         )
-        || stream.next()? as usize * 4 != code.len()
+        || (stream.next()? as usize).checked_mul(4)? != code.len()
     {
         return None;
     }
@@ -1154,25 +1323,44 @@ impl Program {
     }
 
     fn texture_kind(&self, slot: usize) -> TextureKind {
+        if self.volumes & (1u128 << slot) != 0 {
+            return TextureKind::Volume;
+        }
         match (self.cubes & (1u128 << slot) != 0, self.is_array(slot)) {
-            (false, false) => TextureKind::Flat,
-            (false, true) => TextureKind::Array,
+            (false, array) => TextureKind::planar(self.lines & (1u128 << slot) != 0, array),
             (true, false) => TextureKind::Cube,
             (true, true) => TextureKind::CubeArray,
         }
     }
 
+    pub fn buffer_kind(&self, slot: usize) -> Option<BufferKind> {
+        self.buffer_types
+            .iter()
+            .find(|(i, _)| *i as usize == slot)
+            .map(|&(_, kind)| kind)
+    }
+
     pub fn accepts_buffer(&self, slot: usize, kind: BufferKind) -> bool {
-        let bit = 1u128 << slot;
-        self.buffers & bit != 0
-            && kind
-                == if self.signed_buffers & bit != 0 {
-                    BufferKind::Sint
-                } else if self.unsigned_buffers & bit != 0 {
-                    BufferKind::Uint
-                } else {
-                    BufferKind::Float
-                }
+        self.buffer_kind(slot) == Some(kind)
+    }
+
+    fn declare_buffer(
+        &mut self,
+        slot: u32,
+        kind: BufferKind,
+        error: &mut ShaderError,
+    ) -> Option<()> {
+        let bit = 1u128.checked_shl(slot)?;
+        if (self.buffers | self.textures) & bit != 0 {
+            return None;
+        }
+        if self.buffer_types.try_reserve(1).is_err() {
+            *error = ShaderError::Memory;
+            return None;
+        }
+        self.buffer_types.push((slot as u8, kind));
+        self.buffers |= bit;
+        Some(())
     }
 
     pub fn accepts_texture(&self, slot: usize, kind: TextureKind, samples: u32) -> bool {
@@ -1263,7 +1451,7 @@ impl Program {
             }
             let opcode = token & 0x7ff;
             let extended = token >> 31 != 0;
-            let offset = args.texel_offset(token)?;
+            let (offset, typed) = args.graphics_extensions(token, model)?;
             let flags = (token >> 11) & 0x1fff;
             let float_comparison = matches!(opcode, 24 | 29 | 49 | 57);
             let comparison = float_comparison || matches!(opcode, 32..=34 | 39 | 79 | 80);
@@ -1277,21 +1465,19 @@ impl Program {
                 && !(matches!(opcode, 3 | 8 | 13 | 31 | 63) && flags == 0x80)
                 && !(opcode == 61 && flags <= 2)
                 && !(opcode == 111 && flags == 1)
-                && !(opcode == 88 && matches!(flags & 31, 4 | 9))
+                // DCL_RESOURCE validates dimension and sample count together below.
+                && opcode != 88
                 && !(matches!(opcode, 89 | 90) && flags == 1)
                 && !(matches!(opcode, 98..=100) && flags == 1)
                 && !(opcode == 100 && (matches!(flags, 4 | 5) || model == 0x41 && flags == 7))
                 && !(opcode == 98 && model == 0x41 && matches!(flags, 6 | 7))
                 && !(geometry && matches!((opcode, flags), (93, 1..=3 | 6 | 7) | (92, 1 | 3 | 5)))
-                && !matches!(
-                    (opcode, flags),
-                    (106, 1) | (98, 2..=5) | (88, 1 | 3 | 6 | 8 | 10)
-                )
+                && !matches!((opcode, flags), (106, 1) | (98, 2..=5))
             {
                 return None;
             }
             let pc = program.code.len();
-            let declaration = opcode >= 88 && opcode != 111;
+            let declaration = opcode >= 88 && !matches!(opcode, 111 | 165 | 167);
             if declaration && pc != 0 {
                 return None;
             }
@@ -1326,6 +1512,18 @@ impl Program {
             }
             match opcode {
                 106 => {} // global flags, allowRefactoring
+                161 | 162 if model == 0x50 => {
+                    if args.next()? != 0x107000 {
+                        return None;
+                    }
+                    let slot = args.next()?;
+                    let kind = if opcode == 161 {
+                        BufferKind::Raw
+                    } else {
+                        BufferKind::Structured(vertex::structure_stride(args.next()?)?)
+                    };
+                    program.declare_buffer(slot, kind, error)?;
+                }
                 88 => {
                     if args.next()? != 0x107000 {
                         return None;
@@ -1338,16 +1536,27 @@ impl Program {
                     }
                     match flags {
                         1 => {
-                            match returns {
-                                0x3333 => program.signed_buffers |= bit,
-                                0x4444 => program.unsigned_buffers |= bit,
-                                0x5555 => {}
+                            let kind = match returns {
+                                0x3333 => BufferKind::Sint,
+                                0x4444 => BufferKind::Uint,
+                                0x5555 => BufferKind::Float,
                                 _ => return None,
-                            }
-                            program.buffers |= bit;
+                            };
+                            program.declare_buffer(slot, kind, error)?;
                         }
                         _ if returns != 0x5555 => return None,
+                        2 | 7 => {
+                            program.textures |= bit;
+                            program.lines |= bit;
+                            if flags == 7 {
+                                program.arrays |= bit;
+                            }
+                        }
                         3 => program.textures |= bit,
+                        5 => {
+                            program.textures |= bit;
+                            program.volumes |= bit;
+                        }
                         6 | 8 | 10 => {
                             if flags == 10 && model != 0x41 {
                                 return None;
@@ -1392,6 +1601,7 @@ impl Program {
                 89 => {
                     let slot = args.declare_constants(&mut constants.sizes)?;
                     program.constants |= 1 << slot;
+                    program.constant_vectors[slot] = constants.sizes[slot] as u16;
                     if flags == 1 {
                         constants.dynamic |= 1 << slot;
                     }
@@ -1837,11 +2047,15 @@ impl Program {
                 | 61
                 | 64..=75
                 | 77..=87
-                | 111 => {
+                | 111
+                | 165
+                | 167 => {
                     if stage != 0 && matches!(opcode, 11 | 12 | 69 | 70 | 73 | 74) {
                         return None;
                     }
-                    if opcode == 111 && model != 0x41 {
+                    if opcode == 111 && model != 0x41
+                        || matches!(opcode, 165 | 167) && model != 0x50
+                    {
                         return None;
                     }
                     let target = |dest: u32, args: &mut Tokens<'_>| {
@@ -1915,7 +2129,8 @@ impl Program {
                         | 74
                         | 75
                         | 77
-                        | 86 => 1,
+                        | 86
+                        | 165 => 1,
                         35 | 50 | 55 | 73 | 82 => 3,
                         _ => 2,
                     };
@@ -1938,18 +2153,31 @@ impl Program {
                             instr.resinfo_mode = if flags == 1 { 2 } else { 0 };
                             0
                         }
-                        45 | 61 => {
-                            // LD and RESINFO both end in a swizzled resource.
-                            // Only LD accepts buffers or address offsets.
+                        45 | 61 | 165 | 167 => {
+                            // Loads and RESINFO end in a swizzled SRV.
                             let end = args.0.len().checked_sub(8)?;
                             let (address, resource) = args.0.split_at(end);
                             args = Tokens(address);
                             let operand = word(resource, 0)?;
                             let slot = word(resource, 4)?;
                             let bit = 1u128.checked_shl(slot)?;
-                            if operand & !0xff0 != 0x107006
-                                || (program.buffers | program.textures) & bit == 0
-                                || (extended || opcode == 61) && program.buffers & bit != 0
+                            if operand & !0xff0 != 0x107006 {
+                                return None;
+                            }
+                            if let Some(kind) = program.buffer_kind(slot as usize) {
+                                let expected = match kind {
+                                    BufferKind::Raw => 165,
+                                    BufferKind::Structured(_) => 167,
+                                    _ => 45,
+                                };
+                                if opcode != expected
+                                    || extended && !matches!(typed, Some(ResourceType::Buffer(_)))
+                                {
+                                    return None;
+                                }
+                            } else if program.textures & bit == 0
+                                || matches!(opcode, 165 | 167)
+                                || offset[2] != 0 && program.volumes & bit == 0
                                 || opcode == 45
                                     && (program.counts.0[slot as usize] != 1
                                         || program.cubes & bit != 0)
@@ -1961,15 +2189,15 @@ impl Program {
                             if opcode == 61 {
                                 instr.resinfo_mode = flags as u8;
                                 1 // mip level
-                            } else if program.arrays & bit != 0 {
-                                0xf // x, y, slice, mip
                             } else if program.textures & bit != 0 {
-                                0xb // x, y, mip
+                                program.texture_kind(slot as usize).coordinate_mask() | 8
                             } else {
                                 1 // buffer index
                             }
                         }
-                        46 | 69..=74 => 3,
+                        // Validate X now. The resource after the address
+                        // determines which other components are required.
+                        46 | 69..=74 => 1,
                         _ => dot_mask(opcode, mask),
                     };
                     for (i, s) in instr.src[..sources].iter_mut().enumerate() {
@@ -2008,8 +2236,10 @@ impl Program {
                         if sample_index && model == 0x40 && operand != 0x4001 {
                             return None;
                         }
-                        // RESINFO and LD_MS indices require a scalar.
-                        if (opcode == 61 || sample_index) && operand != 0x4001 && operand & 15 != 10
+                        // Mips, sample indices and word addresses require scalars.
+                        if (matches!(opcode, 61 | 165 | 167) || sample_index)
+                            && operand != 0x4001
+                            && operand & 15 != 10
                         {
                             return None;
                         }
@@ -2023,7 +2253,7 @@ impl Program {
                             || saturatable
                             || comparison
                             || bitwise
-                            || matches!(opcode, 45 | 46 | 61 | 69..=74))
+                            || matches!(opcode, 45 | 46 | 61 | 69..=74 | 165 | 167))
                             && matches!(operand, 0x4001 | 0x4002)
                         {
                             let mut literal = [0.; 4];
@@ -2136,13 +2366,17 @@ impl Program {
                             // every extra coordinate now, including the W
                             // index of a cube array. Gradients never use W.
                             let kind = program.texture_kind(slot as usize);
-                            if kind.is_cube() {
-                                if extended {
-                                    return None;
-                                }
-                                read_mask |= 4;
+                            if kind.is_cube() && extended
+                                || offset[2] != 0 && kind != TextureKind::Volume
+                                || kind == TextureKind::Volume && matches!(opcode, 70 | 71)
+                            {
+                                return None;
                             }
-                            if kind != TextureKind::Flat {
+                            if kind.is_line() {
+                                instr.offset[1] = 0;
+                            }
+                            read_mask = kind.gradient_mask();
+                            if kind != TextureKind::Line {
                                 let used = compute::components(kind.coordinate_mask(), s.swizzle);
                                 let idx = s.index as usize;
                                 if s.kind == 0 && writes.temps[idx] & used != used
@@ -2233,6 +2467,16 @@ impl Program {
             if !args.0.is_empty() {
                 return None;
             }
+            let slot = instr.resource as usize;
+            match typed {
+                Some(ResourceType::Texture(kind)) if !program.accepts_texture(slot, kind, 1) => {
+                    return None;
+                }
+                Some(ResourceType::Buffer(kind)) if !program.accepts_buffer(slot, kind) => {
+                    return None;
+                }
+                _ => {}
+            }
             if !declaration {
                 program.code.push(instr);
                 max_depth = max_depth.max(nesting);
@@ -2267,7 +2511,7 @@ impl Program {
         &self,
         input: &Registers,
         constants: &impl ConstantSource,
-        buffers: &[Option<TypedBuffer<'_>>],
+        buffers: &[Option<ShaderBuffer<'_>>],
         texture: impl Fn(usize, TextureRead) -> Vector,
     ) -> Registers {
         self.execute(
@@ -2287,6 +2531,71 @@ impl Program {
         self.run_quad(&[*input; 4], constants, |_, _| [0.; 4])[0]
     }
 
+    // Match one element per column or row, including a constant
+    // structure field or a shift from a pixel index to a byte address.
+    // Trace actual components through swizzles and temporary masks.
+    pub(super) fn screen_load<'a>(
+        &self,
+        buffers: &[Option<ShaderBuffer<'a>>],
+    ) -> Option<ScreenLoad<'a>> {
+        let literal = |s: Source| {
+            (s.kind == 6 && s.modifier == Modifier::None)
+                .then(|| self.literals[s.index as usize][(s.swizzle & 3) as usize].to_bits())
+        };
+        let (convert, load, index, shift) = match self.code.as_slice() {
+            [convert, load] if matches!(load.op, 45 | 167) => (convert, load, load.src[0], 0),
+            [convert, scale, load] if scale.op == 41 && load.op == 165 => {
+                let address = load.src[0];
+                let lane = address.swizzle & 3;
+                if scale.destination != Destination::Temp
+                    || scale.mask & (1 << lane) == 0
+                    || address.kind != 0
+                    || address.index != u16::from(scale.index)
+                    || address.modifier != Modifier::None
+                {
+                    return None;
+                }
+                let mut index = scale.src[0];
+                index.swizzle >>= lane * 2;
+                (convert, load, index, literal(scale.src[1])?)
+            }
+            _ => return None,
+        };
+        let pos = convert.src[0];
+        let lane = index.swizzle & 3;
+        let axis = (pos.swizzle >> (lane * 2)) & 3;
+        let slot = load.resource as usize;
+        if convert.op != 28
+            || convert.destination != Destination::Temp
+            || pos.kind != 1
+            || pos.index as usize != self.pixel_position?
+            || pos.modifier != Modifier::None
+            || axis > 1
+            || convert.mask & (1 << lane) == 0
+            || index.kind != 0
+            || index.index != u16::from(convert.index)
+            || index.modifier != Modifier::None
+            || self.buffers & (1 << slot) == 0
+            || load.destination != Destination::Output
+            || load.mask != 15
+            || load.index != 0
+            || self.outputs.values[1..].iter().any(Option::is_some)
+        {
+            return None;
+        }
+        Some(ScreenLoad {
+            axis: axis as usize,
+            buffer: *buffers.get(slot)?,
+            field: if load.op == 167 {
+                literal(load.src[1])?
+            } else {
+                0
+            },
+            shift,
+            swizzle: load.resource_swizzle,
+        })
+    }
+
     /// Only input registers are invariant under earlier instructions.
     /// The interpreter still handles masks, resource swizzles and all
     /// consumers of each result, including dependent texture reads.
@@ -2302,19 +2611,35 @@ impl Program {
             .filter_map(move |(pc, instr)| {
                 let uv = instr.src[0];
                 let slot = instr.resource as usize;
-                if instr.op != 69
-                    || uv.kind != 1
-                    || uv.modifier != Modifier::None
-                    || self.texture_kind(slot) != TextureKind::Flat
-                {
+                if instr.op != 69 || uv.kind != 1 || uv.modifier != Modifier::None {
                     return None;
                 }
+                let line = match self.texture_kind(slot) {
+                    TextureKind::Line => true,
+                    TextureKind::Flat => false,
+                    _ => return None,
+                };
+                // Place a 1D sample on the center of the only row. The
+                // unused Y lane must not contribute to the mip gradient.
                 let coords = vertices.each_ref().map(|v| {
-                    core::array::from_fn(|i| {
-                        v[uv.index as usize][((uv.swizzle >> (i * 2)) & 3) as usize]
-                    })
+                    let coord = v[uv.index as usize];
+                    let u = coord[(uv.swizzle & 3) as usize];
+                    let t = if line {
+                        0.5
+                    } else {
+                        coord[((uv.swizzle >> 2) & 3) as usize]
+                    };
+                    [u, t]
                 });
-                Some((pc, (slot, instr.sampler as usize, coords, instr.offset)))
+                Some((
+                    pc,
+                    (
+                        slot,
+                        instr.sampler as usize,
+                        coords,
+                        [instr.offset[0], instr.offset[1]],
+                    ),
+                ))
             })
     }
 
@@ -2382,50 +2707,148 @@ impl Program {
         output
     }
 
-    /// A single SAMPLE with direct coordinates, optionally followed by
-    /// a neutral constant tint. Preserve the DXBC texture and sampler slots.
+    /// The tile sampler returns a final color without a multiply.
     pub fn texture_input(
         &self,
         vertices: &[Registers; 3],
         constants: &impl ConstantSource,
     ) -> Option<(usize, usize, [[f32; 2]; 3])> {
+        let draw = self.texture_draw(vertices, constants)?;
+        (draw.tint.is_none() && draw.second.is_none()).then_some((
+            draw.slot,
+            draw.sampler,
+            draw.coords,
+        ))
+    }
+
+    /// One SAMPLE with direct coordinates, optionally multiplied by an
+    /// interpolated input or a draw constant. Keep the multiply after
+    /// filtering. A second independent SAMPLE can supply both operands
+    /// of an ADD or MUL together with the first. A third factor can
+    /// modulate one sample or their product. The caller checks the
+    /// compatible sampler states and frame vertex encoding.
+    pub fn texture_draw(
+        &self,
+        vertices: &[Registers; 3],
+        constants: &impl ConstantSource,
+    ) -> Option<TextureDraw> {
         let code = self.code.as_slice();
         let sample = code.first()?;
-        let (0, (slot, sampler, coords, [0, 0])) = self.sample_inputs(vertices).next()? else {
+        let mut inputs = self.sample_inputs(vertices);
+        let (0, (slot, sampler, coords, [0, 0])) = inputs.next()? else {
             return None;
         };
-        if sample.mask != 15
+        let (output, temps) = code.split_last()?;
+        if code.len() > 4
+            || output.destination != Destination::Output
+            || output.index != 0
+            || temps.iter().any(|i| i.destination != Destination::Temp)
+            || code.iter().any(|i| i.mask != 15 || i.saturate)
             || sample.resource_swizzle != 0xe4
             || self.outputs.values[1..].iter().any(Option::is_some)
         {
             return None;
         }
-        match code {
-            [_] if sample.destination == Destination::Output && sample.index == 0 => {}
-            [_, mul]
-                if sample.destination == Destination::Temp
-                    && mul.destination == Destination::Output
-                    && mul.index == 0
-                    && mul.mask == 15
-                    && !mul.saturate
-                    && mul.op == 56 =>
-            {
-                let [a, b, _] = mul.src;
-                let (t, k) = if a.kind == 0 { (a, b) } else { (b, a) };
-                if t.kind != 0
-                    || t.index != u16::from(sample.index)
-                    || t.modifier != Modifier::None
-                    || t.swizzle != 0xe4
-                    || k.kind != 2
-                    || k.modifier != Modifier::None
-                    || constants.constant(k.index) != [1.; 4]
-                {
+        let tint = |k: Source| {
+            if k.modifier != Modifier::None {
+                return None;
+            }
+            Some(match k.kind {
+                1 => vertices.map(|v| apply_source(v[k.index as usize], k)),
+                2 => [apply_source(constants.constant(k.index), k); 3],
+                6 => [apply_source(self.literals[k.index as usize], k); 3],
+                _ => return None,
+            })
+        };
+        // Require an unmodified read of the entire temporary. Both
+        // operands are read before any destination register is reused.
+        let direct = |s: Source, i: u8| {
+            s.kind == 0
+                && s.index == u16::from(i)
+                && s.modifier == Modifier::None
+                && s.swizzle == 0xe4
+        };
+        let other = |op: &Instruction, reg| {
+            let [a, b, _] = op.src;
+            if direct(a, reg) {
+                Some(b)
+            } else {
+                direct(b, reg).then_some(a)
+            }
+        };
+        let both = |op: &Instruction, a, b| a != b && other(op, a).is_some_and(|s| direct(s, b));
+        let mut draw = TextureDraw {
+            slot,
+            sampler,
+            coords,
+            tint: None,
+            second: None,
+        };
+        if code.len() == 1 {
+            return Some(draw);
+        }
+        if code.len() == 2 {
+            if output.op != 56 {
+                return None;
+            }
+            let k = other(output, sample.index)?;
+            let rgba = tint(k)?;
+            // Inputs must choose the same program even on white triangles.
+            draw.tint = (k.kind == 1 || rgba[0] != [1.; 4]).then_some(rgba);
+            return Some(draw);
+        }
+        let (pc, (slot, sampler, coords, [0, 0])) = inputs.next()? else {
+            return None;
+        };
+        let second = temps.get(pc)?;
+        if second.resource_swizzle != 0xe4 {
+            return None;
+        }
+        let mut b = SecondSample {
+            slot,
+            sampler,
+            coords,
+            op: SampleOp::Multiply,
+        };
+        let (x, y) = (sample.index, second.index);
+        if temps.len() == 2 {
+            if !both(output, x, y) {
+                return None;
+            }
+            b.op = match output.op {
+                0 => SampleOp::Add,
+                56 => SampleOp::Multiply,
+                _ => return None,
+            };
+        } else {
+            // SAMPLE, SAMPLE, MUL, MUL or SAMPLE, MUL, SAMPLE, MUL.
+            // A register holding a still-needed sample cannot be overwritten.
+            let mul = &temps[3 - pc];
+            if mul.op != 56 || output.op != 56 || (pc == 1 && x == y) {
+                return None;
+            }
+            let k = if pc == 1 && both(mul, x, y) {
+                b.op = SampleOp::TintProduct;
+                other(output, mul.index)?
+            } else {
+                b.op = SampleOp::TintFirst;
+                if both(output, mul.index, y) {
+                    other(mul, x)?
+                } else if pc == 1 && both(output, mul.index, x) {
+                    // The second sample was tinted. Swap the complete
+                    // bindings, including each lookup's own coordinates.
+                    core::mem::swap(&mut draw.slot, &mut b.slot);
+                    core::mem::swap(&mut draw.sampler, &mut b.sampler);
+                    core::mem::swap(&mut draw.coords, &mut b.coords);
+                    other(mul, y)?
+                } else {
                     return None;
                 }
-            }
-            _ => return None,
+            };
+            draw.tint = Some(tint(k)?);
         }
-        Some((slot, sampler, coords))
+        draw.second = Some(b);
+        Some(draw)
     }
 
     /// Lower an opaque varying copy or uniform tint to per-vertex RGB.
@@ -2447,6 +2870,148 @@ impl Program {
         {
             return None;
         }
+        self.affine_instruction(op, vertices, constants)
+    }
+
+    /// Independent writes to color registers can be rendered in separate
+    /// passes. Reject control flow, temporaries and partial or repeated
+    /// writes rather than treating an intermediate value as a final color.
+    pub(super) fn output_colors(
+        &self,
+        slot: usize,
+        vertices: &[Registers; 3],
+        constants: &impl ConstantSource,
+    ) -> Option<[Vector; 3]> {
+        let op = self.output_instruction(slot)?;
+        let src = op.src[0];
+        if op.op == 54 {
+            let value = match src.kind {
+                2 => Some(constants.constant(src.index)),
+                6 => Some(self.literals[src.index as usize]),
+                _ => None,
+            };
+            if let Some(value) = value {
+                return Some([apply_source(value, src); 3]);
+            }
+        }
+        self.affine_instruction(op, vertices, constants)
+    }
+
+    fn output_instruction(&self, slot: usize) -> Option<&Instruction> {
+        let mut selected = None;
+        let mut written = 0u32;
+        for op in &self.code {
+            if op.destination != Destination::Output
+                || !matches!(op.op, 54 | 56)
+                || op.mask != 15
+                || op.saturate
+                || op.index as usize >= RENDER_TARGETS
+                || written & (1 << op.index) != 0
+            {
+                return None;
+            }
+            written |= 1 << op.index;
+            if op.index as usize == slot {
+                selected = Some(op);
+            }
+        }
+        selected
+    }
+
+    /// The retained frame has a second perspective varying when there
+    /// is no texture. Keep the product after interpolation. The simpler
+    /// tile path still requires a single affine expression.
+    pub(super) fn frame_colors(
+        &self,
+        output: Option<usize>,
+        vertices: &[Registers; 3],
+        constants: &impl ConstantSource,
+    ) -> Option<([Vector; 3], Option<[Vector; 3]>)> {
+        let slot = output.unwrap_or(0);
+        if output.is_none() && self.outputs.values[1..].iter().any(Option::is_some) {
+            return None;
+        }
+        if let Some(colors) = self.output_colors(slot, vertices, constants) {
+            return Some((colors, None));
+        }
+
+        let uniform = |s: Source| {
+            let value = match s.kind {
+                2 => constants.constant(s.index),
+                6 => self.literals[s.index as usize],
+                _ => return None,
+            };
+            Some(apply_source(value, s))
+        };
+        let plane = |s: Source| {
+            if s.kind == 1 && matches!(s.modifier, Modifier::None | Modifier::Neg) {
+                Some(vertices.map(|v| apply_source(v[s.index as usize], s)))
+            } else {
+                Some([uniform(s)?; 3])
+            }
+        };
+        // MUL temp, a, b followed by MUL output, temp, scale. Only
+        // exact binary shifts commute with interpolation and the first
+        // multiply. A varying third factor needs another shader.
+        let (op, scale) = match self.code.as_slice() {
+            [first, last] if first.destination == Destination::Temp => {
+                if first.mask != 15
+                    || first.saturate
+                    || last.op != 56
+                    || last.destination != Destination::Output
+                    || last.index as usize != slot
+                    || last.mask != 15
+                    || last.saturate
+                {
+                    return None;
+                }
+                let [a, b, _] = last.src;
+                let (t, k) = if a.kind == 0 { (a, b) } else { (b, a) };
+                if t.kind != 0
+                    || t.index != u16::from(first.index)
+                    || t.modifier != Modifier::None
+                    || t.swizzle != 0xe4
+                {
+                    return None;
+                }
+                let scale = uniform(k)?;
+                if !scale
+                    .iter()
+                    .all(|v| v.is_finite() && v.to_bits() & 0x7f_ffff == 0)
+                {
+                    return None;
+                }
+                (first, Some(scale))
+            }
+            _ => (self.output_instruction(slot)?, None),
+        };
+        if op.op != 56 {
+            return None;
+        }
+        let a = plane(op.src[0])?;
+        let mut b = plane(op.src[1])?;
+        if let Some(scale) = scale {
+            if !b.iter().flatten().all(|v| (0.0..=1.0).contains(v)) {
+                return None;
+            }
+            for color in &mut b {
+                for (v, k) in color.iter_mut().zip(scale) {
+                    *v *= k;
+                }
+            }
+        }
+        if !b.iter().flatten().all(|v| (0.0..=1.0).contains(v)) {
+            return None;
+        }
+        Some((a, Some(b)))
+    }
+
+    fn affine_instruction(
+        &self,
+        op: &Instruction,
+        vertices: &[Registers; 3],
+        constants: &impl ConstantSource,
+    ) -> Option<[Vector; 3]> {
         let [a, b, _] = op.src;
         let (source, factor) = match op.op {
             54 if a.kind == 1 => (a, [1.; 4]),
@@ -2510,7 +3075,7 @@ impl Program {
         &self,
         input: &[Registers; 4],
         constants: &impl ConstantSource,
-        buffers: &[Option<TypedBuffer<'_>>],
+        buffers: &[Option<ShaderBuffer<'_>>],
         texture: impl Fn(usize, TextureRead) -> Vector,
         sampled: impl Fn(usize, usize) -> Option<Vector>,
     ) -> ShaderOutputs<4> {
@@ -2541,7 +3106,7 @@ impl Program {
         input: &[Registers],
         primitive_id: u32,
         constants: &impl ConstantSource,
-        buffers: &[Option<TypedBuffer<'_>>],
+        buffers: &[Option<ShaderBuffer<'_>>],
         texture: impl Fn(usize, TextureRead) -> Vector,
         mut draw: impl FnMut([Registers; 3]) -> Option<()>,
     ) -> Option<()> {
@@ -2593,7 +3158,7 @@ impl Program {
         input: [&[Registers]; N],
         primitive_id: u32,
         constants: &impl ConstantSource,
-        buffers: &[Option<TypedBuffer<'_>>],
+        buffers: &[Option<ShaderBuffer<'_>>],
         texture: impl Fn(usize, TextureRead) -> Vector,
         sampled: impl Fn(usize, usize) -> Option<Vector>,
         mut emit: impl FnMut(Option<Registers>),
@@ -2987,10 +3552,14 @@ impl Program {
             // Capture both differences before overwriting a source temp.
             // A previous texture read can itself supply the coordinates.
             let gradients = if matches!(op, 69 | 70 | 74) && N == 4 {
-                let cube = self.texture_kind(instr.resource as usize).is_cube();
+                let mask = self.texture_kind(instr.resource as usize).gradient_mask();
                 [1, 2].map(|neighbor| {
                     let delta = |i| read_lane(neighbor, a, i) - read_lane(0, a, i);
-                    [delta(0), delta(1), if cube { delta(2) } else { 0. }]
+                    [
+                        delta(0),
+                        if mask & 2 != 0 { delta(1) } else { 0. },
+                        if mask & 4 != 0 { delta(2) } else { 0. },
+                    ]
                 })
             } else {
                 [[0.; 3]; 2]
@@ -3002,24 +3571,20 @@ impl Program {
                 let read = |s, lane| read_lane(pixel, s, lane);
                 if op == 111 {
                     let size = texture(instr.resource as usize, TextureRead::Samples);
-                    apply_swizzle(dimensions(size, instr.resinfo_mode), instr.resource_swizzle)
-                } else if matches!(op, 45 | 46 | 61) {
+                    apply_swizzle(
+                        dimensions(size, instr.resinfo_mode, TextureKind::Flat),
+                        instr.resource_swizzle,
+                    )
+                } else if matches!(op, 45 | 46 | 61 | 165 | 167) {
                     let slot = instr.resource as usize;
                     let x = read(a, 0).to_bits();
                     let v = if op == 61 {
                         let size = texture(slot, TextureRead::Dimensions(x));
-                        dimensions(size, instr.resinfo_mode)
+                        dimensions(size, instr.resinfo_mode, self.texture_kind(slot))
                     } else if self.textures & (1u128 << slot) != 0 {
-                        let [x, y] = [0, 1].map(|i| {
-                            read(a, i)
-                                .to_bits()
-                                .wrapping_add_signed(i32::from(instr.offset[i]))
-                        });
-                        let slice = if self.is_array(slot) {
-                            read(a, 2).to_bits()
-                        } else {
-                            0
-                        };
+                        let [x, y, slice] = self
+                            .texture_kind(slot)
+                            .load_position(|i| read(a, i).to_bits(), instr.offset);
                         let request = if op == 46 {
                             TextureRead::LoadSample([x, y, slice], read(b, 0).to_bits())
                         } else {
@@ -3027,10 +3592,11 @@ impl Program {
                         };
                         texture(slot, request)
                     } else {
+                        let field = if op == 167 { read(b, 0).to_bits() } else { 0 };
                         buffers
                             .get(slot)
                             .and_then(|table| *table)
-                            .map_or([0.; 4], |table| table.load(x))
+                            .map_or([0.; 4], |table| table.load(x, field))
                     };
                     apply_swizzle(v, instr.resource_swizzle)
                 } else {

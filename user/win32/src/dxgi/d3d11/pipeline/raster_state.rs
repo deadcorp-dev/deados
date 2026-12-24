@@ -14,7 +14,7 @@ const BACK: u32 = 3;
 pub(in crate::dxgi::d3d11) struct RasterizerDesc {
     fill: u32,
     cull: u32,
-    ccw: i32,
+    pub(super) ccw: i32,
     pub(super) bias: i32,
     pub(super) clamp: f32,
     pub(super) slope: f32,
@@ -42,6 +42,22 @@ impl Default for RasterizerDesc {
 }
 
 impl RasterizerDesc {
+    pub(super) fn from_d3d12(r: &deados_bindings::d3d12::Rasterizer) -> Result<Self, i32> {
+        Self {
+            fill: r.fill,
+            cull: r.cull,
+            ccw: r.ccw,
+            bias: r.bias,
+            clamp: r.clamp,
+            slope: r.slope,
+            depth_clip: r.depth_clip,
+            scissor: 1,
+            multisample: r.multisample,
+            antialiased_line: r.antialiased_line,
+        }
+        .validate()
+    }
+
     pub(super) fn validate(mut self) -> Result<Self, i32> {
         if !matches!(self.fill, WIREFRAME | SOLID) || !(1..=BACK).contains(&self.cull) {
             return Err(ARG);

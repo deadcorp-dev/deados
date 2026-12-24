@@ -1,9 +1,17 @@
 use super::{Command::*, Context, INVALID_ENUM, INVALID_OPERATION, INVALID_VALUE, Surface};
+mod buffer_texture;
+mod compute;
 mod device;
 mod display_list;
 mod feedback;
+mod flat;
+mod integer_uniform;
+mod integer_vertex;
+mod lighting;
 mod mapping;
+mod pixel;
 mod shader;
+mod sharing;
 mod texture;
 
 #[test]
@@ -420,6 +428,124 @@ fn float_queries_keep_fractional_values_and_column_major_order() {
     assert_eq!(c.take_error(), INVALID_ENUM);
     c.submit(&mut s, Begin(4));
     assert!(c.float_values(0xb00).is_none());
+    c.submit(&mut s, End);
+    assert_eq!(c.take_error(), INVALID_OPERATION);
+}
+
+#[test]
+fn double_queries_preserve_current_color_and_large_integer_values() {
+    let (mut c, mut s) = target();
+    c.submit(&mut s, Rgba([-1.5, 0.5, 3., 1.25]));
+    let (values, n) = c.double_values(0xb00).unwrap();
+    assert_eq!(&values[..n], &[-1.5, 0.5, 3., 1.25]);
+    c.submit(&mut s, RestartIndex(16_777_217));
+    let (values, n) = c.double_values(0x8f9e).unwrap();
+    assert_eq!(&values[..n], &[16_777_217.]);
+    c.submit(&mut s, Begin(4));
+    assert!(c.double_values(0xb00).is_none());
+    c.submit(&mut s, End);
+    assert_eq!(c.take_error(), INVALID_OPERATION);
+}
+
+#[test]
+fn a_rectangle_in_a_list_cannot_interrupt_the_callers_triangle() {
+    let (mut c, mut s) = target();
+    let (mut reference, mut expected) = target();
+    let red = [1., 0., 0.];
+    triangle(&mut reference, &mut expected, 0., red);
+    c.new_list(51, 0x1300);
+    c.submit(&mut s, Rect([-1., -1., 1., 1.]));
+    c.end_list();
+    assert_eq!(c.take_error(), 0);
+    for cmd in [
+        Color(red),
+        Begin(4),
+        Vertex([-1., -1., 0.]),
+        Call(51),
+        Vertex([1., -1., 0.]),
+        Vertex([0., 1., 0.]),
+        End,
+    ] {
+        c.submit(&mut s, cmd);
+    }
+    assert_eq!(c.take_error(), INVALID_OPERATION);
+    assert_eq!(s.pixels(), expected.pixels());
+    c.submit(&mut s, Call(51));
+    assert_eq!(c.take_error(), 0);
+    assert!(s.pixels().iter().all(|&p| p == 0xff0000));
+}
+
+#[test]
+fn matrix_queries_follow_the_server_unit_and_shared_stack() {
+    let (mut c, mut s) = target();
+    for cmd in [
+        Mode(0x1702),
+        ActiveTexture(0x84c3),
+        Push,
+        Translate([3.25, -2.75, 4.]),
+    ] {
+        c.submit(&mut s, cmd);
+    }
+    let (v, n) = c.integer_values(0x84e5).unwrap();
+    assert_eq!(n, 16);
+    let v = &v[..n];
+    assert_eq!([v[3], v[7], v[11]], [3, -3, 4]);
+    c.submit(&mut s, ActiveTexture(0x84c0));
+    assert_eq!(c.double_values(0x84e5).unwrap().0[3], 0.);
+    c.submit(&mut s, ActiveTexture(0x84c3));
+    assert_eq!(c.double_values(0x84e5).unwrap().0[3], 3.25);
+    c.submit(&mut s, Pop);
+    assert_eq!(c.double_values(0x84e5).unwrap().0[3], 0.);
+    assert_eq!(c.take_error(), 0);
+}
+
+#[test]
+fn matrix_queries_round_ties_and_preserve_wide_values() {
+    let (mut c, mut s) = target();
+    c.submit(&mut s, Translate([0.5, -1.5, 2.5]));
+    let (v, n) = c.integer_values(0xba6).unwrap();
+    assert_eq!(&v[12..n], &[1, -2, 3, 1]);
+    c.submit(&mut s, Identity);
+    c.submit(&mut s, Translate([4_294_967_296., -4_294_967_296., 1.]));
+    let (wide, n) = c.integer64_values(0xba6).unwrap();
+    assert_eq!(&wide[12..n], &[4_294_967_296, -4_294_967_296, 1, 1]);
+    let (v, n) = c.integer_values(0xba6).unwrap();
+    assert_eq!(&v[12..n], &[i32::MAX, i32::MIN, 1, 1]);
+    assert_eq!(c.take_error(), 0);
+}
+
+#[test]
+fn a_shader_only_unit_cannot_access_another_texture_stack() {
+    let (mut c, mut s) = target();
+    let scale = MultMatrix([
+        2., 0., 0., 0., 0., 3., 0., 0., 0., 0., 4., 0., 0., 0., 0., 1.,
+    ]);
+    for cmd in [
+        Mode(0x1702),
+        Translate([4., 5., 6.]),
+        scale,
+        ActiveTexture(0x84c8),
+    ] {
+        c.submit(&mut s, cmd);
+    }
+    assert_eq!(c.take_error(), 0);
+    c.submit(&mut s, scale);
+    assert_eq!(c.take_error(), INVALID_OPERATION);
+    assert!(c.integer_values(0x84e5).is_none());
+    assert_eq!(c.take_error(), INVALID_OPERATION);
+    assert!(c.double_values(0xba8).is_none());
+    assert_eq!(c.take_error(), INVALID_OPERATION);
+    c.submit(&mut s, ActiveTexture(0x84c0));
+    let (m, n) = c.double_values(0x84e5).unwrap();
+    assert_eq!(n, 16);
+    assert_eq!(
+        m,
+        [
+            2., 0., 0., 4., 0., 3., 0., 5., 0., 0., 4., 6., 0., 0., 0., 1.
+        ]
+    );
+    c.submit(&mut s, Begin(7));
+    assert!(c.integer64_values(0x84e4).is_none());
     c.submit(&mut s, End);
     assert_eq!(c.take_error(), INVALID_OPERATION);
 }

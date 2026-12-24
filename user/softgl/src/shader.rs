@@ -1,15 +1,21 @@
-//! Programmable vertex and fragment stages for the software rasterizer.
+//! OpenGL shader objects, program linking and executable state.
 pub(crate) mod batch;
 mod blocks;
 use blocks::{Block, Declaration, Field};
 pub(super) const STAGE_BLOCKS: usize = 12;
 pub(super) const BLOCK_BYTES: usize = 16384;
 mod compile;
+pub(crate) mod compute;
 pub(crate) mod feedback;
+mod integer;
+use integer::{Sign, Word, sign};
+mod locations;
 mod preprocess;
 mod specialize;
+mod uniform;
 mod vm;
 pub(crate) use specialize::{Shaded, Special};
+pub(super) use vm::{exp2, log2};
 
 /// Isotropic mip level from the larger squared texel gradient.
 #[inline]
@@ -26,26 +32,68 @@ const BOOL: u32 = 0x8b56;
 const VEC2: u32 = 0x8b50;
 const VEC3: u32 = 0x8b51;
 const VEC4: u32 = 0x8b52;
+const IVEC2: u32 = 0x8b53;
+const IVEC3: u32 = 0x8b54;
+const UINT: u32 = 0x1405;
+const UVEC2: u32 = 0x8dc6;
+const UVEC3: u32 = 0x8dc7;
 const MAT2: u32 = 0x8b5a;
 const MAT3: u32 = 0x8b5b;
 const MAT4: u32 = 0x8b5c;
+const MAT2X3: u32 = 0x8b65;
+const MAT2X4: u32 = 0x8b66;
+const MAT3X2: u32 = 0x8b67;
+const MAT3X4: u32 = 0x8b68;
+const MAT4X2: u32 = 0x8b69;
+const MAT4X3: u32 = 0x8b6a;
+pub(super) const TEXTURE_UNITS: usize = 16;
+pub(super) const UNIFORM_COMPONENTS: usize = 2048;
+// A separate scalar at every component in both programmable stages.
+pub(super) const UNIFORM_LOCATIONS: usize = 2 * UNIFORM_COMPONENTS;
+const TEX_1D: u32 = 0x8b5d;
 const TEX: u32 = 0x8b5e;
 const SHADOW: u32 = 0x8b62;
+const TEX_MS: u32 = 0x9108;
+const TEX_BUFFER: u32 = 0x8dc2;
+const ITEX_BUFFER: u32 = 0x8dd0;
+const UTEX_BUFFER: u32 = 0x8dd8;
+const IVEC4: u32 = 0x8b55;
+const UVEC4: u32 = 0x8dc8;
+
+fn buffer_sampler(ty: u32) -> bool {
+    matches!(ty, TEX_BUFFER | ITEX_BUFFER | UTEX_BUFFER)
+}
+
+fn is_sampler(ty: u32) -> bool {
+    matches!(ty, TEX_1D | TEX | SHADOW | TEX_MS) || buffer_sampler(ty)
+}
+
+type ShaderInputs<'a> = (&'a Textures, &'a crate::arrays::Buffers);
 
 fn width(ty: u32) -> usize {
     match ty {
-        VEC2 | MAT2 => 2,
-        VEC3 | MAT3 => 3,
-        VEC4 | MAT4 => 4,
+        VEC2 | IVEC2 | UVEC2 | MAT2 | MAT3X2 | MAT4X2 => 2,
+        VEC3 | IVEC3 | UVEC3 | MAT3 | MAT2X3 | MAT4X3 => 3,
+        VEC4 | IVEC4 | UVEC4 | MAT4 | MAT2X4 | MAT3X4 => 4,
         _ => 1,
     }
 }
 fn cols(ty: u32) -> usize {
-    if (MAT2..=MAT4).contains(&ty) {
-        width(ty)
-    } else {
-        1
+    match ty {
+        MAT2 | MAT2X3 | MAT2X4 => 2,
+        MAT3 | MAT3X2 | MAT3X4 => 3,
+        MAT4 | MAT4X2 | MAT4X3 => 4,
+        _ => 1,
     }
+}
+// GLSL names give the column count first. Each column occupies one
+// register, even when the matrix is backed by a row-major uniform block.
+fn matrix(columns: usize, rows: usize) -> u32 {
+    [
+        [MAT2, MAT2X3, MAT2X4],
+        [MAT3X2, MAT3, MAT3X4],
+        [MAT4X2, MAT4X3, MAT4],
+    ][columns - 2][rows - 2]
 }
 fn vector(n: usize) -> u32 {
     match n {
@@ -75,11 +123,21 @@ enum Storage {
     Uniform,
     Attribute,
     Varying,
+    Flat,
     Builtin,
     Output,
 }
+
+impl Storage {
+    fn varying(self) -> bool {
+        matches!(self, Self::Varying | Self::Flat)
+    }
+}
+
 struct Global {
+    sampler_binding: Option<usize>,
     field: Option<Field>,
+    location: Option<usize>,
     name: String,
     kind: Storage,
     val: Value,
@@ -92,6 +150,7 @@ struct Code {
     frag_depth: Option<usize>,
     vertex_id: Option<usize>,
     instance_id: Option<usize>,
+    draw_parameters: Option<[usize; 3]>,
     ops: Vec<Op>,
     initial: Vec<V>,
     float_literals: Vec<usize>,
@@ -110,8 +169,11 @@ struct Stage {
 }
 impl Stage {
     fn new(code: Rc<Code>) -> Result<Self> {
-        let state = RefCell::new(Machine::new(&code.initial)?);
-        Ok(Self { code, state })
+        let state = Machine::new(&code.initial)?;
+        Ok(Self {
+            code,
+            state: RefCell::new(state),
+        })
     }
 }
 
@@ -138,27 +200,12 @@ impl Outputs {
             return Ok(Self::Broadcast);
         }
         let mut slots = [None; crate::DRAW_BUFFERS];
-        // Reserve explicitly bound locations before assigning any free
-        // ones. Inactive names do not participate in collision checks.
-        for explicit in [true, false] {
-            for g in f
-                .globals
-                .iter()
-                .filter(|g| g.kind == Storage::Output && g.used)
-            {
-                let binding = bindings.iter().find(|b| b.0 == g.name);
-                if binding.is_some() != explicit {
-                    continue;
-                }
-                let i = binding
-                    .map(|b| b.1)
-                    .or_else(|| slots.iter().position(Option::is_none))
-                    .ok_or("too many fragment outputs")?;
-                if slots[i].replace(g.val.at).is_some() {
-                    return Err("fragment output binding collision");
-                }
+        locations::assign::<{ crate::DRAW_BUFFERS }>(f, Storage::Output, bindings, |j, i| {
+            let value = f.globals[j].val;
+            for k in 0..value.size() {
+                slots[i + k] = Some(value.at + k);
             }
-        }
+        })?;
         Ok(Self::Indexed(slots))
     }
     fn single(&self) -> bool {
@@ -178,11 +225,24 @@ pub(super) struct Executable {
     outputs: Outputs,
     batch: Option<RefCell<batch::Batch>>,
     uniforms: Vec<Uniform>,
+    inactive_locations: Vec<core::ops::Range<usize>>,
     attributes: Vec<(usize, usize)>,
     vary: Vec<(usize, usize)>,
+    flat_varyings: u16,
     special: specialize::Scratch,
 }
 impl Executable {
+    // Built-in vertex inputs participate in reflection but never occupy a
+    // generic attribute location or fetch from a vertex buffer.
+    fn active_attributes(&self) -> impl Iterator<Item = &Global> {
+        let globals = &self.stages[0].code.globals;
+        self.attributes.iter().map(|&(i, _)| &globals[i]).chain(
+            globals
+                .iter()
+                .filter(|g| g.used && g.kind == Storage::Builtin && g.val.ty == INT),
+        )
+    }
+
     fn new(
         v: Rc<Code>,
         fragment: Option<Rc<Code>>,
@@ -195,91 +255,43 @@ impl Executable {
         let f = fragment.unwrap_or_default();
         let mut attributes = Vec::new();
         let mut vary = Vec::new();
-        let mut uniforms: Vec<Uniform> = Vec::new();
-        let mut loc = 0;
-        for (i, c) in [&v, &f].iter().enumerate() {
-            for g in c
-                .globals
-                .iter()
-                .filter(|g| g.used && g.kind == Storage::Uniform && g.field.is_none())
-            {
-                let count = g.val.array.max(1);
-                if let Some(u) = uniforms
-                    .iter_mut()
-                    .find(|u| u.name.trim_end_matches("[0]") == g.name)
-                {
-                    if count != u.count
-                        || g.val.ty != u.ty
-                        || u.name.ends_with("[0]") != (g.val.array != 0)
-                    {
-                        return Err("uniform types disagree");
-                    }
-                    u.regs[i] = Some(g.val.at);
-                } else {
-                    let mut regs = [None; 2];
-                    regs[i] = Some(g.val.at);
-                    let mut name = g.name.clone();
-                    if g.val.array > 0 {
-                        name.push_str("[0]")
-                    }
-                    uniforms.push(Uniform {
-                        field: None,
-                        name,
-                        ty: g.val.ty,
-                        count,
-                        location: loc,
-                        regs,
-                    });
-                    loc += count
-                }
-            }
-        }
+        let mut flat_varyings = 0;
+        let stages = [Stage::new(v.clone())?, Stage::new(f.clone())?];
+        let mut inactive_locations = Vec::new();
+        let mut uniforms = locations::uniforms(&stages, &mut inactive_locations)?;
         let blocks = blocks::link([&v, &f], &mut uniforms)?;
-        let mut taken = [false; 16];
-        for explicit in [true, false] {
-            for (j, g) in v
+        locations::assign::<16>(&v, Storage::Attribute, bindings, |j, slot| {
+            attributes.push((j, slot));
+        })?;
+        for g in f.globals.iter().filter(|g| g.kind.varying()) {
+            let Some(src) = v
                 .globals
                 .iter()
-                .enumerate()
-                .filter(|(_, g)| g.kind == Storage::Attribute && g.used)
-            {
-                let bind = bindings.iter().find(|b| b.0 == g.name);
-                if bind.is_some() != explicit {
-                    continue;
+                .find(|a| a.name == g.name && a.kind.varying())
+            else {
+                if g.used {
+                    return Err("missing vertex varying");
                 }
-                if g.val.size() != 1 {
-                    return Err("unsupported attribute type");
-                }
-                let slot = bind
-                    .map(|b| b.1)
-                    .or_else(|| taken.iter().position(|&x| !x))
-                    .ok_or("too many attributes")?;
-                if taken[slot] {
-                    return Err("attribute binding collision");
-                }
-                taken[slot] = true;
-                attributes.push((j, slot))
-            }
-        }
-        for g in f
-            .globals
-            .iter()
-            .filter(|g| g.kind == Storage::Varying && g.used)
-        {
-            let src = v
-                .globals
-                .iter()
-                .find(|a| a.name == g.name && a.kind == Storage::Varying)
-                .ok_or("missing vertex varying")?;
+                continue;
+            };
             if src.val.ty != g.val.ty || src.val.array != g.val.array {
                 return Err("varying types disagree");
             }
+            if src.kind != g.kind {
+                return Err("varying interpolation qualifiers disagree");
+            }
+            if !g.used {
+                continue;
+            }
+            if g.val.size() > VARYINGS - vary.len() {
+                return Err("varying limit");
+            }
             for i in 0..g.val.size() {
+                if g.kind == Storage::Flat {
+                    flat_varyings |= 1 << vary.len();
+                }
                 vary.push((src.val.at + i, g.val.at + i))
             }
-        }
-        if vary.len() > VARYINGS {
-            return Err("varying limit");
         }
         let outputs = if vertex_only {
             Outputs::Indexed([None; crate::DRAW_BUFFERS])
@@ -293,15 +305,16 @@ impl Executable {
                     vm::Builtin::Dx
                         | vm::Builtin::Dy
                         | vm::Builtin::Tex
+                        | vm::Builtin::Tex1D
                         | vm::Builtin::Shadow { .. },
                     ..
                 )
             )
         });
         Ok(Self {
-            // The packet compiler emits one color. Keep all indexed
-            // results in the scalar register file until blending finishes.
-            batch: if outputs.single() && f.frag_depth.is_none() {
+            // The packet path emits one color and interpolates every
+            // input as a float. Keep indexed and flat values in registers.
+            batch: if outputs.single() && f.frag_depth.is_none() && flat_varyings == 0 {
                 batch::Batch::compile(&f, &vary)
             } else {
                 None
@@ -312,29 +325,60 @@ impl Executable {
             vertex_only,
             frag_gradients,
             special: specialize::Scratch::new(&f)?,
-            stages: [Stage::new(v)?, Stage::new(f)?],
+            stages,
+            inactive_locations,
             uniforms,
             attributes,
             vary,
+            flat_varyings,
         })
     }
+
+    pub(super) fn flat_varying(&self, slot: usize) -> bool {
+        self.flat_varyings & (1 << slot) != 0
+    }
+
+    // Clipping may remove the provoking vertex or split one primitive
+    // into several. Restore its original words before rasterization.
+    pub(super) fn apply_flat(&self, vertices: &mut [Vertex], source: &Vertex) {
+        const { assert!(VARYINGS <= u16::BITS as usize) };
+        let mut slots = self.flat_varyings;
+        while slots != 0 {
+            let i = slots.trailing_zeros() as usize;
+            for v in &mut *vertices {
+                v.vary[i] = source.vary[i];
+            }
+            slots &= slots - 1;
+        }
+    }
+
     pub(super) fn vertex(
         &self,
-        tex: &Textures,
+        tex: ShaderInputs<'_>,
         vertex: usize,
         instance: u32,
+        params: crate::DrawParameters,
         mut fetch: impl FnMut(usize) -> Option<V>,
     ) -> Option<Vertex> {
         let stage = &self.stages[0];
         let mut state = stage.state.borrow_mut();
         if let Some(i) = stage.code.vertex_id {
-            state.r[i] = [vertex as f32; 4];
+            state.r[i] = [f32::from_bits(vertex as u32); 4];
         }
         if let Some(i) = stage.code.instance_id {
-            state.r[i] = [instance as f32; 4];
+            state.r[i] = [f32::from_bits(instance); 4];
+        }
+        if let Some([vertex, base, draw]) = stage.code.draw_parameters {
+            state.r[vertex] = [f32::from_bits(params.base_vertex as u32); 4];
+            state.r[base] = [f32::from_bits(params.base_instance); 4];
+            state.r[draw] = [f32::from_bits(params.draw_id as u32); 4];
         }
         for &(j, slot) in &self.attributes {
-            state.r[stage.code.globals[j].val.at] = fetch(slot)?;
+            let v = stage.code.globals[j].val;
+            for k in 0..v.size() {
+                let field = fetch(slot + k)?;
+                state.r[v.at + k] = if v.width() == 1 { [field[0]; 4] } else { field };
+            }
         }
         if !state.run(&stage.code.ops, tex) {
             return None;
@@ -353,7 +397,16 @@ impl Executable {
     /// uniforms and varying inputs. Stop before branches, calls and loops.
     pub(super) fn sample_inputs(
         &self,
-    ) -> impl Iterator<Item = (usize, (usize, usize, crate::texture::SampleUse))> + '_ {
+    ) -> impl Iterator<
+        Item = (
+            usize,
+            (
+                crate::texture::TextureUnit,
+                usize,
+                crate::texture::SampleUse,
+            ),
+        ),
+    > + '_ {
         let stage = &self.stages[1];
         let ops = &stage.code.ops;
         let start = if matches!(ops.first(), Some(Op::Jump(1))) {
@@ -377,6 +430,7 @@ impl Executable {
                 };
                 let (ty, usage) = match op {
                     vm::Builtin::Tex => (TEX, SampleUse::Texture),
+                    vm::Builtin::Tex1D => (TEX_1D, SampleUse::Texture),
                     vm::Builtin::Shadow { projected, .. } => {
                         (SHADOW, SampleUse::Shadow { projected })
                     }
@@ -390,7 +444,11 @@ impl Executable {
                     return None;
                 }
                 let k = self.vary.iter().position(|&(_, reg)| reg == uv)?;
-                Some((pc, (stage.state.borrow().r[unit][0] as usize, k, usage)))
+                let binding = crate::texture::TextureUnit {
+                    unit: stage.state.borrow().r[unit][0] as usize,
+                    line: ty == TEX_1D,
+                };
+                Some((pc, (binding, k, usage)))
             })
     }
 
@@ -399,7 +457,7 @@ impl Executable {
     /// contain fragment inputs or values from a previous invocation.
     pub(super) fn pixel_expression(&self) -> Option<crate::PixelExpr> {
         use crate::{PixelExpr, PixelOp};
-        use vm::Builtin::{Add, Mul, Neg, Sub, Tex};
+        use vm::Builtin::{Add, Mul, Neg, Sub, Tex, Tex1D};
         if self.writes_depth() || !self.outputs.single() {
             return None;
         }
@@ -432,7 +490,7 @@ impl Executable {
             values[i] = Some(match op {
                 // CoverageSource matches each sample instruction to a
                 // completed direct read before executing any arithmetic.
-                Op::Math(Tex, d, _, _) => (d, PixelExpr::sample(i + 1)),
+                Op::Math(Tex | Tex1D, d, _, _) => (d, PixelExpr::sample(i + 1)),
                 Op::Mov(d, src) => (d, read(src)?),
                 Op::Shuffle(d, src, [r, g, b, a]) => {
                     (d, read(src)?.swizzle(r | g << 2 | b << 4 | a << 6))
@@ -460,16 +518,16 @@ impl Executable {
             .map(|(_, expr)| expr)
     }
 
-    /// Recognize a single unmodified texture2D result and a direct
+    /// Recognize a single unmodified texture result and a direct
     /// interpolated UV. Re-read the current sampler binding every draw.
-    pub(super) fn texture_varying(&self) -> Option<(usize, usize)> {
+    pub(super) fn texture_varying(&self) -> Option<(crate::texture::TextureUnit, usize)> {
         if self.writes_depth() || !self.outputs.single() {
             return None;
         }
         let stage = &self.stages[1];
         let [
             Op::Jump(1),
-            Op::Math(vm::Builtin::Tex, dst, _, _),
+            Op::Math(vm::Builtin::Tex | vm::Builtin::Tex1D, dst, _, _),
             Op::Mov(0, source),
             Op::Ret,
         ] = stage.code.ops.as_slice()
@@ -571,7 +629,7 @@ impl Executable {
 
     pub(super) fn fragment(
         &self,
-        tex: &Textures,
+        tex: ShaderInputs<'_>,
         coord: V,
         front: bool,
         samples: Option<(&crate::SampleTiles, usize, usize)>,
@@ -619,25 +677,32 @@ impl Executable {
             }
         }
     }
-    fn valid(&self) -> bool {
-        self.uniforms
-            .iter()
-            .filter(|u| matches!(u.ty, TEX | SHADOW))
-            .all(|u| {
-                u.regs.iter().zip(&self.stages).all(|(&at, s)| {
-                    at.is_none_or(|at| {
-                        s.state.borrow().r[at..at + u.count]
-                            .iter()
-                            .all(|v| (0.0..16.0).contains(&v[0]))
+    pub(super) fn valid(&self) -> bool {
+        let mut units = [0; TEXTURE_UNITS];
+        self.uniforms.iter().filter(|u| is_sampler(u.ty)).all(|u| {
+            u.regs.iter().zip(&self.stages).all(|(&at, s)| {
+                at.is_none_or(|at| {
+                    s.state.borrow().r[at..at + u.count].iter().all(|v| {
+                        if !(0.0..TEXTURE_UNITS as f32).contains(&v[0]) {
+                            return false;
+                        }
+                        let ty = &mut units[v[0] as usize];
+                        if *ty != 0 && *ty != u.ty {
+                            return false;
+                        }
+                        *ty = u.ty;
+                        true
                     })
                 })
             })
+        })
     }
 }
 #[derive(Default)]
 struct Shader {
     id: u32,
-    fragment: bool,
+    stage: u32,
+    kernel: Option<Rc<compute::Kernel>>,
     source: Vec<u8>,
     code: Option<Rc<Code>>,
     log: String,
@@ -645,13 +710,18 @@ struct Shader {
 }
 #[derive(Default)]
 struct Program {
+    parked: usize,
+    feedback_users: usize,
     selection: feedback::Selection,
     id: u32,
     attached: Vec<u32>,
     bindings: Vec<(String, usize)>,
     frag_bindings: Vec<(String, usize)>,
     log: String,
+    // A successful link replaces both slots. A failed relink retains the
+    // previous executable while the program is still current.
     exe: Option<Executable>,
+    compute: Option<compute::Instance>,
     linked: bool,
     valid: bool,
     deleted: bool,
@@ -659,14 +729,32 @@ struct Program {
 
 #[derive(Default)]
 pub struct Programs {
+    // Only the currently bound, unpaused recording emits vertices.
     pub(crate) capturing: Option<u32>,
     next: u32,
     shaders: Vec<Shader>,
     programs: Vec<Program>,
     current: Option<usize>,
+    parked_id: u32,
+}
+
+impl Program {
+    fn uniforms(&self) -> Gl<&[Uniform]> {
+        if !self.linked {
+            return Err(INVALID_OPERATION);
+        }
+        if let Some(c) = &self.compute {
+            return Ok(&c.kernel.uniforms);
+        }
+        Ok(&self.exe.as_ref().ok_or(INVALID_OPERATION)?.uniforms)
+    }
 }
 
 impl Programs {
+    pub(super) fn shareable_empty(&self) -> bool {
+        self.shaders.is_empty() && self.programs.is_empty()
+    }
+
     #[cfg(test)]
     pub(crate) fn force_interpreter(&mut self) {
         let e = self.programs[self.current.unwrap()].exe.as_mut().unwrap();
@@ -691,13 +779,13 @@ impl Programs {
     pub fn create(&mut self, stage: Option<u32>) -> Gl<u32> {
         let id = self.next.checked_add(1).ok_or(OUT_OF_MEMORY)?;
         if let Some(t) = stage {
-            if !matches!(t, 0x8b30 | 0x8b31) {
+            if !matches!(t, 0x8b30 | 0x8b31 | compute::SHADER) {
                 return Err(INVALID_ENUM);
             }
             self.shaders.try_reserve(1).map_err(|_| OUT_OF_MEMORY)?;
             self.shaders.push(Shader {
                 id,
-                fragment: t == 0x8b30,
+                stage: t,
                 ..Default::default()
             })
         } else {
@@ -716,19 +804,19 @@ impl Programs {
     }
     pub fn compile(&mut self, id: u32) -> Gl<()> {
         let s = self.shader(id)?;
+        s.code = None;
+        s.kernel = None;
         let result = core::str::from_utf8(&s.source)
             .map_err(|_| String::from("non-ASCII shader source"))
-            .and_then(|src| compile::compile(src, s.fragment));
-        match result {
-            Ok(code) => {
-                s.code = Some(Rc::new(code));
-                s.log.clear()
-            }
-            Err(e) => {
-                s.code = None;
-                s.log = e
-            }
-        }
+            .and_then(|src| {
+                if s.stage == compute::SHADER {
+                    s.kernel = Some(Rc::new(compute::compile(src)?));
+                } else {
+                    s.code = Some(Rc::new(compile::compile(src, s.stage == 0x8b30)?));
+                }
+                Ok(())
+            });
+        s.log = result.err().unwrap_or_default();
         Ok(())
     }
     pub fn attach(&mut self, program: u32, id: u32, attach: bool) -> Gl<()> {
@@ -745,9 +833,33 @@ impl Programs {
         }
         Ok(())
     }
+    pub(super) fn transfer(&mut self, to: &mut Self, retiring: bool) {
+        // collect() compacts the program table. Only names survive a switch.
+        if let Some(i) = self.current.take()
+            && !retiring
+        {
+            self.parked_id = self.programs[i].id;
+            self.programs[i].parked += 1;
+        }
+        core::mem::swap(&mut self.next, &mut to.next);
+        core::mem::swap(&mut self.shaders, &mut to.shaders);
+        core::mem::swap(&mut self.programs, &mut to.programs);
+        let id = core::mem::take(&mut to.parked_id);
+        if id != 0 {
+            to.current = to.programs.iter().position(|p| p.id == id);
+            if let Some(i) = to.current {
+                to.programs[i].parked -= 1;
+            }
+        }
+        if retiring {
+            to.collect();
+        }
+    }
+
     fn collect(&mut self) {
         let current = self.current_id();
-        self.programs.retain(|p| !p.deleted || p.id == current);
+        self.programs
+            .retain(|p| !p.deleted || p.id == current || p.parked != 0 || p.feedback_users != 0);
         self.current = self.programs.iter().position(|p| p.id == current);
         self.shaders
             .retain(|s| !s.deleted || self.programs.iter().any(|p| p.attached.contains(&s.id)));
@@ -784,6 +896,10 @@ impl Programs {
         Ok(())
     }
     pub fn fragment_location(&mut self, id: u32, name: &str) -> Gl<i32> {
+        let p = self.program(id).map_err(|_| INVALID_OPERATION)?;
+        if p.linked && p.compute.is_some() {
+            return Ok(-1);
+        }
         let exe = self.executable(id).map_err(|_| INVALID_OPERATION)?;
         let Outputs::Indexed(slots) = &exe.outputs else {
             return Ok(-1);
@@ -792,9 +908,10 @@ impl Programs {
             .code
             .globals
             .iter()
-            .find(|g| g.kind == Storage::Output && g.name == name);
+            .filter(|g| g.kind == Storage::Output && g.used)
+            .find_map(|g| g.element(name).map(|k| g.val.at + k));
         Ok(output
-            .and_then(|g| slots.iter().position(|&s| s == Some(g.val.at)))
+            .and_then(|at| slots.iter().position(|&s| s == Some(at)))
             .map_or(-1, |i| i as i32))
     }
     pub fn bind_attrib(&mut self, id: u32, index: u32, name: &str) -> Gl<()> {
@@ -810,20 +927,43 @@ impl Programs {
         Ok(())
     }
     pub fn link(&mut self, id: u32) -> Gl<()> {
-        if self.capturing.is_some() && self.current_id() == id {
+        if self.program(id)?.feedback_users != 0 {
             return Err(INVALID_OPERATION);
         }
-        self.program(id)?;
         let p = self
             .programs
             .iter_mut()
             .find(|p| p.id == id)
             .ok_or(INVALID_VALUE)?;
+        if let Some(s) = self
+            .shaders
+            .iter()
+            .find(|s| s.stage == compute::SHADER && p.attached.contains(&s.id))
+        {
+            p.valid = false;
+            p.linked = false;
+            if p.attached.len() != 1 || !p.selection.is_empty() {
+                p.log = "compute programs require a single stage and no feedback varyings".into();
+            } else if let Some(kernel) = &s.kernel {
+                match compute::Instance::link(kernel.clone()) {
+                    Ok(instance) => {
+                        p.exe = None;
+                        p.compute = Some(instance);
+                        p.linked = true;
+                        p.log.clear();
+                    }
+                    Err(e) => p.log = e.into(),
+                }
+            } else {
+                p.log = "missing compiled compute shader".into();
+            }
+            return Ok(());
+        }
         let stage = |fragment: bool| {
             let mut matching = self
                 .shaders
                 .iter()
-                .filter(|s| s.fragment == fragment && p.attached.contains(&s.id));
+                .filter(|s| (s.stage == 0x8b30) == fragment && p.attached.contains(&s.id));
             let code = matching
                 .next()
                 .and_then(|s| s.code.clone())
@@ -837,7 +977,7 @@ impl Programs {
             let has_fragment = self
                 .shaders
                 .iter()
-                .any(|s| s.fragment && p.attached.contains(&s.id));
+                .any(|s| s.stage == 0x8b30 && p.attached.contains(&s.id));
             let f = if has_fragment {
                 Some(stage(true)?)
             } else {
@@ -849,6 +989,7 @@ impl Programs {
         p.linked = result.is_ok();
         match result {
             Ok(exe) => {
+                p.compute = None;
                 p.exe = Some(exe);
                 p.log.clear()
             }
@@ -858,7 +999,8 @@ impl Programs {
     }
     pub fn validate(&mut self, id: u32) -> Gl<()> {
         let p = self.program(id)?;
-        p.valid = p.linked && p.exe.as_ref().is_some_and(Executable::valid);
+        p.valid =
+            p.linked && (p.compute.is_some() || p.exe.as_ref().is_some_and(Executable::valid));
         if p.linked {
             p.log = if p.valid {
                 String::new()
@@ -868,6 +1010,24 @@ impl Programs {
         }
         Ok(())
     }
+    pub(crate) fn start_feedback(&mut self, mode: u32) -> u32 {
+        // Begin validated the current executable. A paused capture keeps
+        // the program alive across selection changes and sharing transfers.
+        let p = &mut self.programs[self.current.unwrap()];
+        p.feedback_users += 1;
+        self.capturing = Some(mode);
+        p.id
+    }
+
+    pub(crate) fn release_feedback(&mut self, id: u32) {
+        if let Some(p) = self.programs.iter_mut().find(|p| p.id == id) {
+            p.feedback_users -= 1;
+            if p.deleted && p.feedback_users == 0 {
+                self.collect();
+            }
+        }
+    }
+
     pub fn select(&mut self, id: u32) -> Gl<()> {
         if self.capturing.is_some() {
             return Err(INVALID_OPERATION);
@@ -891,6 +1051,18 @@ impl Programs {
         self.programs[self.current?].exe.as_ref()
     }
 
+    pub(crate) fn active_compute(&self) -> Option<&compute::Instance> {
+        self.programs[self.current?].compute.as_ref()
+    }
+    pub fn work_group_size(&mut self, id: u32) -> Gl<[i32; 3]> {
+        let p = self.program(id)?;
+        let c = p
+            .compute
+            .as_ref()
+            .filter(|_| p.linked)
+            .ok_or(INVALID_OPERATION)?;
+        Ok(c.local.map(|n| n as i32))
+    }
     pub fn exists(&self, id: u32, shader: bool) -> bool {
         if shader {
             self.shaders.iter().any(|s| s.id == id)
@@ -904,16 +1076,10 @@ impl Programs {
             let s = self.shader(id)?;
             return Ok(match param {
                 0x8b80 => s.deleted as i32,
-                0x8b81 => s.code.is_some() as i32,
+                0x8b81 => (s.code.is_some() || s.kernel.is_some()) as i32,
                 0x8b84 => len(s.log.len()),
                 0x8b88 => len(s.source.len()),
-                0x8b4f => {
-                    if s.fragment {
-                        0x8b30
-                    } else {
-                        0x8b31
-                    }
-                }
+                0x8b4f => s.stage as i32,
                 _ => return Err(INVALID_ENUM),
             });
         }
@@ -936,19 +1102,18 @@ impl Programs {
                     .unwrap_or(0)
             }),
             0x8a36 => exe.map_or(0, |e| e.blocks.len() as i32),
-            0x8b86 => exe.map_or(0, |e| e.uniforms.len() as i32),
-            0x8b87 => exe.map_or(0, |e| {
-                e.uniforms
+            0x8b86 => p.uniforms().map_or(0, |u| u.len() as i32),
+            0x8b87 => p.uniforms().map_or(0, |uniforms| {
+                uniforms
                     .iter()
                     .map(|u| len(u.name.len()))
                     .max()
                     .unwrap_or(0)
             }),
-            0x8b89 => exe.map_or(0, |e| e.attributes.len() as i32),
+            0x8b89 => exe.map_or(0, |e| e.active_attributes().count() as i32),
             0x8b8a => exe.map_or(0, |e| {
-                e.attributes
-                    .iter()
-                    .map(|&(i, _)| len(e.stages[0].code.globals[i].name.len()))
+                e.active_attributes()
+                    .map(|g| len(g.name.len()))
                     .max()
                     .unwrap_or(0)
             }),
@@ -969,9 +1134,9 @@ impl Programs {
         p.exe.as_ref().filter(|_| p.linked).ok_or(INVALID_OPERATION)
     }
     pub fn location(&mut self, id: u32, name: &str, uniform: bool) -> Gl<i32> {
-        let e = self.executable(id)?;
+        let p = self.program(id)?;
         if uniform {
-            for u in e.uniforms.iter().filter(|u| u.field.is_none()) {
+            for u in p.uniforms()?.iter().filter(|u| u.field.is_none()) {
                 if name == u.name {
                     return Ok(u.location as i32);
                 }
@@ -990,84 +1155,39 @@ impl Programs {
                     }
                 }
             }
-        } else {
+        } else if !p.linked {
+            return Err(INVALID_OPERATION);
+        } else if let Some(e) = &p.exe {
             for &(i, slot) in &e.attributes {
-                if e.stages[0].code.globals[i].name == name {
-                    return Ok(slot as i32);
+                let g = &e.stages[0].code.globals[i];
+                if let Some(k) = g.element(name) {
+                    return Ok((slot + k * cols(g.val.ty)) as i32);
                 }
             }
         }
         Ok(-1)
     }
     pub fn variable(&mut self, id: u32, index: u32, uniform: bool) -> Gl<(&str, i32, u32)> {
-        let e = self.executable(id)?;
         if uniform {
-            let u = e.uniforms.get(index as usize).ok_or(INVALID_VALUE)?;
+            let u = self
+                .program(id)?
+                .uniforms()?
+                .get(index as usize)
+                .ok_or(INVALID_VALUE)?;
             Ok((&u.name, u.count as i32, u.ty))
         } else {
-            let &(j, _) = e.attributes.get(index as usize).ok_or(INVALID_VALUE)?;
-            let g = &e.stages[0].code.globals[j];
-            Ok((&g.name, 1, g.val.ty))
-        }
-    }
-    pub fn uniform(
-        &self,
-        location: i32,
-        count: i32,
-        ty: u32,
-        transpose: bool,
-        mut get: impl FnMut(usize) -> f32,
-    ) -> Gl<()> {
-        if count < 0 {
-            return Err(INVALID_VALUE);
-        }
-        let e = self.active().ok_or(INVALID_OPERATION)?;
-        if location == -1 {
-            return Ok(());
-        }
-        let loc = location as usize;
-        let u = e
-            .uniforms
-            .iter()
-            .find(|u| u.field.is_none() && (u.location..u.location + u.count).contains(&loc))
-            .ok_or(INVALID_OPERATION)?;
-        let compatible = u.ty == ty
-            || matches!(u.ty, TEX | SHADOW) && ty == INT
-            || u.ty == BOOL && matches!(ty, INT | FLOAT);
-        if !compatible || count > 1 && !u.name.ends_with("[0]") {
-            return Err(INVALID_OPERATION);
-        }
-        let offset = loc - u.location;
-        let n = width(u.ty);
-        let stride = cols(u.ty);
-        for j in 0..(count as usize).min(u.count - offset) {
-            for k in 0..stride {
-                let base = j * stride * n;
-                let mut v = [0.; 4];
-                if n == 1 {
-                    let val = get(base);
-                    v = [if u.ty == BOOL {
-                        (val != 0.) as u8 as f32
-                    } else {
-                        val
-                    }; 4]
-                } else {
-                    for i in 0..n {
-                        v[i] = get(base
-                            + if transpose && stride > 1 {
-                                i * n + k
-                            } else {
-                                k * n + i
-                            })
-                    }
-                }
-                for (&at, stage) in u.regs.iter().zip(&e.stages) {
-                    if let Some(at) = at {
-                        stage.state.borrow_mut().r[at + (offset + j) * stride + k] = v
-                    }
-                }
+            let p = self.program(id)?;
+            if !p.linked {
+                return Err(INVALID_OPERATION);
             }
+            let g = p
+                .exe
+                .as_ref()
+                .ok_or(INVALID_VALUE)?
+                .active_attributes()
+                .nth(index as usize)
+                .ok_or(INVALID_VALUE)?;
+            Ok((&g.name, g.val.array.max(1) as i32, g.val.ty))
         }
-        Ok(())
     }
 }

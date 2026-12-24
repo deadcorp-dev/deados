@@ -646,11 +646,15 @@ impl<'a, B: Memory> Backend<'a, B> {
             .ok_or(Error::InvalidHandle)?;
         let (width, height) = (info.width, info.height);
         for command in Decoder::new(words, width, height) {
-            if let Command::State(state) = command?
-                && state.combine() != f::COMBINE_COLOR
-                && self.texture(owner, state.texture).is_none()
-            {
-                return Err(Error::InvalidHandle.into());
+            if let Command::State(state) = command? {
+                for handle in [state.texture, state.second_texture] {
+                    if handle != 0 && self.texture(owner, handle).is_none() {
+                        return Err(Error::InvalidHandle.into());
+                    }
+                }
+                if !gfx6::supports_sampling(&state) {
+                    return Err(Error::Unsupported.into());
+                }
             }
         }
         self.resume(hw)?;
@@ -687,11 +691,11 @@ impl<'a, B: Memory> Backend<'a, B> {
                         None => break,
                     };
                     if let Command::State(state) = command {
-                        let texture = if state.combine() == f::COMBINE_COLOR {
-                            None
-                        } else {
-                            let (slot, t) =
-                                self.textures.find(owner, state.texture).expect("validated");
+                        let texture = [state.texture, state.second_texture].map(|id| {
+                            if id == 0 {
+                                return None;
+                            }
+                            let (slot, t) = self.textures.find(owner, id).expect("validated");
                             Some(gfx6::Texture {
                                 slot: slot as u16,
                                 width: u32::from(t.width),
@@ -699,7 +703,7 @@ impl<'a, B: Memory> Backend<'a, B> {
                                 levels: t.levels,
                                 plane: false,
                             })
-                        };
+                        });
                         encoder.set_state(state, texture);
                     }
                     match encoder.command(&mut out, &command) {
@@ -709,10 +713,10 @@ impl<'a, B: Memory> Backend<'a, B> {
                             break;
                         }
                         Some(n) => {
-                            if let Command::Triangles(data) = command
+                            if let Command::Triangles(color, data) = command
                                 && n < data.len()
                             {
-                                current = Some(Command::Triangles(&data[n..]));
+                                current = Some(Command::Triangles(color, &data[n..]));
                             }
                         }
                     }
@@ -786,9 +790,8 @@ impl<'a, B: Memory> Backend<'a, B> {
             .find(owner, surface)
             .ok_or(Error::InvalidHandle)?;
         let (width, height) = (info.width, info.height);
-        let end = u64::from(address)
-            + u64::from(height - 1) * u64::from(pitch)
-            + u64::from(width) * 4;
+        let end =
+            u64::from(address) + u64::from(height - 1) * u64::from(pitch) + u64::from(width) * 4;
         // RENDER_SURFACE_STATE holds a pitch below 128 KiB.
         if address % 4 != 0
             || pitch % 4 != 0
@@ -840,7 +843,9 @@ impl<'a, B: Memory> Backend<'a, B> {
         ];
         let mut out = Batch::new(batch.memory.words_mut(), &mut book);
         encoder.begin(&mut out).expect("batch fits a start");
-        encoder.present(&mut out, &outputs).expect("batch fits a present");
+        encoder
+            .present(&mut out, &outputs)
+            .expect("batch fits a present");
         encoder.end(&mut out);
         self.queue(hw, index, batch, seqno)?;
         self.presented = Some((width, height));

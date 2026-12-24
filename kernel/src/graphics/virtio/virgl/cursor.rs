@@ -78,6 +78,11 @@ impl<'a> CursorMove<'a> {
         self.damage
     }
 
+    /// The secondary slot holds either a fixed draw or a retained copy.
+    pub fn secondary_color(self) -> super::Resource {
+        super::Snapshot::resource(self.client)
+    }
+
     pub fn erased_pixels(self) -> u32 {
         self.erase.map_or(0, |r| r.width * r.height)
     }

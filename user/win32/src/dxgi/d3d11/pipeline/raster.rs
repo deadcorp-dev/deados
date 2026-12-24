@@ -2,11 +2,16 @@
 //! Positions are clipped before viewport projection.
 use super::super::program::{ConstantBuffers, Registers, Vector, ZERO};
 use super::*;
-use vertex::TypedBuffer;
+use vertex::ShaderBuffer;
 mod batch;
+pub(in crate::dxgi) mod draw12;
+mod frame;
 mod lines;
+mod outputs;
 mod samples;
+mod texture;
 pub(in crate::dxgi::d3d11) use batch::Batch;
+use outputs::Multiple;
 use samples::Hit;
 
 unsafe fn constants<'a>(
@@ -45,7 +50,7 @@ fn index(data: &[u8], s: &Pipeline, index: usize) -> Option<u32> {
     Some(value)
 }
 
-type Buffers<'a> = [Option<TypedBuffer<'a>>; program::GRAPHICS_SLOTS];
+type Buffers<'a> = [Option<ShaderBuffer<'a>>; program::GRAPHICS_SLOTS];
 
 // Each view pins its buffer for the draw. Check all write aliases before
 // borrowing bytes, even when the view covers only part of the allocation.
@@ -132,7 +137,7 @@ impl<'a> StageInputs<'a> {
             let texture = view
                 .source()
                 .expect("validated texture stays bound during draw");
-            fragment::read_texture(texture, self.samplers, read)
+            fragment::read_texture(texture, |i| self.samplers[i].sampler(), read)
         }
     }
 }
@@ -260,7 +265,8 @@ pub(super) unsafe fn draw(
             Some((shape?, targets, depth))
         };
         let mut active_slice = 0;
-        let mut raster = if s.output.mask == 0
+        let output = s.output.merger();
+        let mut raster = if output.mask == 0
             || depth_only && !depth_active
             || s.targets.iter().all(|t| t.0.is_null()) && s.depth.0.is_null()
             || s.viewports.selected(0).is_none()
@@ -335,7 +341,7 @@ pub(super) unsafe fn draw(
                 p.may_discard
                     || p.outputs.depth
                     || p.outputs.coverage
-                    || (s.output.blend.alpha_to_coverage() && p.outputs.values[0].is_some())
+                    || (output.coverage && p.outputs.values[0].is_some())
             });
             let mut r = Raster {
                 batch: None,
@@ -357,21 +363,20 @@ pub(super) unsafe fn draw(
                 primitive_id: 0,
                 buffers,
                 textures: &textures,
-                samplers: &s.samplers[0],
+                samplers: s.samplers[0].each_ref().map(Slot::sampler),
                 depth,
-                output: &s.output,
+                output,
             };
             // A nearest-depth readback cannot count intermediate passing fragments.
             if !measuring
                 && !late_tests
                 && desc.samples == 1
                 && ps.is_none_or(Program::perspective_inputs_only)
-                && s.topology == 4
+                && matches!(s.topology, 4 | 5)
                 && stream.is_none()
                 && gs.is_none()
-                && batch.accepts(&r, count * instances)
             {
-                r.batch = Some(batch);
+                r.batch = batch.select(&r, count * instances);
             }
             (s.output.mask & ((1 << desc.samples) - 1) != 0).then_some(r)
         };
@@ -500,14 +505,24 @@ pub(super) unsafe fn draw(
             }
             assembly.push(None, &mut submit)?;
         }
+        if let Some(r) = &mut raster
+            && let Some(DrawBatch::Multiple(outputs)) = r.batch.take()
+        {
+            outputs.finish(r);
+        }
     }
     Some(())
 }
 
 type Targets<'a> = [Option<(TextureDesc, &'a mut [u32])>; RENDER_TARGETS];
 
+enum DrawBatch<'a> {
+    Single(&'a mut Batch),
+    Multiple(Multiple<'a>),
+}
+
 struct Raster<'a> {
-    batch: Option<&'a mut Batch>,
+    batch: Option<DrawBatch<'a>>,
     pattern: &'static [Point],
     pending: Option<[samples::Pending; 4]>,
     coverage: &'a mut deados_softgl::CoverageSource,
@@ -524,11 +539,11 @@ struct Raster<'a> {
     layer: u32,
     viewport_index: u32,
     primitive_id: u32,
-    buffers: &'a [Option<TypedBuffer<'a>>],
+    buffers: &'a [Option<ShaderBuffer<'a>>],
     textures: &'a [Option<TextureSource<'a>>; program::GRAPHICS_SLOTS],
-    samplers: &'a [Slot<State>; program::SAMPLERS],
+    samplers: [Option<&'a SamplerDesc>; program::SAMPLERS],
     depth: Option<(u32, &'a mut [u32])>,
-    output: &'a Output,
+    output: Merger<'a>,
 }
 
 fn distance([x, y, z, w]: Vector, plane: usize) -> f32 {
@@ -727,6 +742,22 @@ impl Raster<'_> {
         }
         let mut inverse = vertices.map(|v| v.inverse);
         let mut z = vertices.map(|v| v.depth);
+        // Replay culls from the original winding, before the edge swap.
+        if let Some(mut batch) = self.batch.take() {
+            let accepted = match &mut batch {
+                DrawBatch::Single(b) => b.push(self, v, vertices),
+                DrawBatch::Multiple(b) => b.push(v, vertices),
+            };
+            if accepted {
+                self.batch = Some(batch);
+                return;
+            }
+            // A late incompatible triangle must follow the buffered prefix.
+            match batch {
+                DrawBatch::Single(b) => self.replay(b),
+                DrawBatch::Multiple(b) => b.replay(self),
+            }
+        }
         // Keep the original facing for stencil, but use clockwise edge
         // equations and matching attributes for both windings.
         if area < 0 {
@@ -737,21 +768,9 @@ impl Raster<'_> {
         }
         let area = area.abs();
         let screen = p.map(|xy| xy.map(|v| v as f32 / 256.));
-        if let Some(batch) = self.batch.take() {
-            if inverse[0] == inverse[1]
-                && inverse[0] == inverse[2]
-                && let Some(colors) = self.ps.and_then(|ps| ps.affine(&v, &self.pc))
-                && batch.push(v, screen, self.position, inverse[0], colors)
-            {
-                self.batch = Some(batch);
-                return;
-            }
-            // A late incompatible triangle must follow the buffered prefix.
-            self.replay(batch);
-        }
         // The affine tile path quantizes colors to UNORM8. Higher precision
         // targets, blending and sRGB encoding need the original fragment.
-        let precise = self.output.blend.blend(0).is_some_and(|b| b.enable != 0)
+        let precise = self.output.blend(0).is_some_and(|b| b.enable != 0)
             || self.targets[0]
                 .as_ref()
                 .is_some_and(|(t, _)| !matches!(t.format, 28 | BGRA));
@@ -769,7 +788,7 @@ impl Raster<'_> {
             self.coverage.shade(screen, colors)
         } else if single && let Some((slot, sampler, uv)) = direct
                 && let Some(texture) = self.textures[slot]
-                && let Some(state) = self.samplers[sampler].sampler()
+                && let Some(state) = self.samplers[sampler]
                 // Nearest UNORM8 reads are already quantized. Blending
                 // a filtered sample needs the original intermediate.
                 && (!precise || matches!(state.filter,0|1))
@@ -789,7 +808,7 @@ impl Raster<'_> {
                 .sample_inputs(&v)
                 .filter_map(|(pc, (slot, sampler, uv, offset))| {
                     let texture = self.textures[slot]?;
-                    let state = self.samplers[sampler].sampler()?;
+                    let state = self.samplers[sampler]?;
                     matches!(state.filter, 0 | 1).then_some((pc, (texture, state, uv, offset)))
                 });
             self.coverage
@@ -892,7 +911,7 @@ impl Raster<'_> {
                         // z/w is already in screen space, independent of w correction.
                         let passes = self.depth.as_mut().is_none_or(|(format, depth)| {
                             let value = depth_at(e).clamp(0., 1.);
-                            fragment::depth_test(self.output, *format, depth, at, value, front)
+                            fragment::depth_test(&self.output, *format, depth, at, value, front)
                         });
                         if passes {
                             *self.samples = self.samples.wrapping_add(1);
@@ -913,7 +932,7 @@ impl Raster<'_> {
                         for (at, color) in covered.into_iter().zip(shaded_colors) {
                             if let Some(Hit { base: at, .. }) = at {
                                 fragment::write_color(
-                                    self.output,
+                                    &self.output,
                                     0,
                                     pixels,
                                     at,
@@ -1002,7 +1021,7 @@ impl Raster<'_> {
                 let Some(texture) = self.textures[slot] else {
                     return [0.; 4];
                 };
-                fragment::read_texture(texture, self.samplers, read)
+                fragment::read_texture(texture, |i| self.samplers[i], read)
             },
             sampled,
         );
@@ -1025,7 +1044,7 @@ impl Raster<'_> {
                     while mask != 0 {
                         let at = hit.base + mask.trailing_zeros() as usize;
                         mask &= mask - 1;
-                        fragment::write_color(self.output, i, pixels, at, color, target.format);
+                        fragment::write_color(&self.output, i, pixels, at, color, target.format);
                     }
                 }
             }

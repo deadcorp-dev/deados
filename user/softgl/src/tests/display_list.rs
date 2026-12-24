@@ -56,8 +56,11 @@ fn compiled_lists_refresh_transforms_state_queries_and_replay() {
     assert!(c.submit_grouped(&mut s, Call(1)));
     assert!(s.reused_list());
     assert_eq!(c.normal, [1., 0., 0.]);
-    assert_eq!(c.texcoord, [0.25, 0., 0., 1.]);
-    assert_eq!(c.diffuse, [1., 0., 0.]);
+    assert_eq!(c.texcoord[0], [0.25, 0., 0., 1.]);
+    assert_eq!(
+        c.lighting_values(crate::LegacyParameter::Material(0x404), 0x1201),
+        Some(RED.as_slice())
+    );
     assert!(!c.flat);
     assert!(s.present_lists(&c, |v, _, _, g, id| v.len() == 6
         && id == Some(6)
@@ -66,8 +69,62 @@ fn compiled_lists_refresh_transforms_state_queries_and_replay() {
     c.end_query(0x8c87);
     assert_eq!(c.query_result(5, 0x8866), Some(1));
     assert_eq!(s.list_stats(), (1, 1, 6));
+    assert_eq!(s.list_device_stats(), (0, 1, 2));
     assert_eq!(s.pixels()[8 * 16 + 8], 0);
     assert_eq!(s.pixels()[8 * 16 + 12], 0xff0000);
+    assert_eq!(c.take_error(), 0);
+}
+
+#[test]
+fn retained_lists_sum_directional_lights_before_clamping_on_replay() {
+    let (mut c, mut s) = setup();
+    record(&mut c, &mut s, 1, 0., [1.; 4]);
+    c.submit(&mut s, Call(1));
+    assert_eq!(s.pixels()[8 * 16 + 8], 0xffffff);
+    // The first light plus global ambient exceeds one. A negative
+    // contribution from the last slot must still cancel part of it.
+    for cmd in [
+        Clear(0x4100),
+        Enable(0x4007, true),
+        Light(0x4007, 0x1203, [3., 0., 4., 0.]),
+        Light(0x4007, 0x1201, [-0.75, -0.5, 0., 1.]),
+    ] {
+        c.submit(&mut s, cmd);
+    }
+    assert!(c.submit_grouped(&mut s, Call(1)));
+    assert!(s.reused_list());
+    // Change live state before replay to exercise the group snapshot.
+    c.lighting.enabled = 1;
+    s.finish_list_batch(&mut c);
+    assert_eq!(s.pixels()[8 * 16 + 8], 0x99ccff);
+    assert_eq!(s.list_device_stats(), (0, 0, 2));
+    assert_eq!(s.list_stats(), (1, 1, 6));
+    assert_eq!(c.take_error(), 0);
+}
+
+#[test]
+fn retained_groups_keep_distinct_materials_with_eight_lights_and_with_none() {
+    let (mut c, mut s) = setup();
+    record(&mut c, &mut s, 1, -0.5, RED);
+    record(&mut c, &mut s, 2, 0.5, GREEN);
+    for light in 0x4000..=0x4007 {
+        c.submit(&mut s, Enable(light, true));
+        c.submit(&mut s, Light(light, 0x1201, [0.05, 0.075, 0., 1.]));
+    }
+    for (red, green) in [(0x990000, 0x00cc00), (0x330000, 0x003300)] {
+        c.submit(&mut s, Clear(0x4100));
+        for id in [1, 2] {
+            assert!(c.submit_grouped(&mut s, Call(id)));
+        }
+        s.finish_list_batch(&mut c);
+        assert_eq!(s.pixels()[8 * 16 + 4], red);
+        assert_eq!(s.pixels()[8 * 16 + 12], green);
+        for light in 0x4000..=0x4007 {
+            c.submit(&mut s, Enable(light, false));
+        }
+    }
+    assert_eq!(s.list_stats(), (2, 2, 12));
+    assert_eq!(s.list_device_stats(), (0, 0, 2));
     assert_eq!(c.take_error(), 0);
 }
 
@@ -332,4 +389,215 @@ fn untextured_swap_resolves_before_a_draw_using_the_new_binding() {
     assert!(c.is_enabled(0xde1));
     assert_eq!(c.textures.binding(), 5);
     assert_eq!(c.take_error(), 0);
+}
+
+#[test]
+fn cached_list_replays_new_light_products_and_both_material_faces() {
+    let (mut c, mut s) = setup();
+    c.new_list(1, 0x1300);
+    for cmd in [
+        Material(0x408, 0x1602, [1.; 4]),
+        Normal([0., 0., 1.]),
+        Shade(0x1d01),
+        Begin(4),
+        Vertex([-1., -1., 0.]),
+        Vertex([1., -1., 0.]),
+        Vertex([0., 1., 0.]),
+        End,
+    ] {
+        c.submit(&mut s, cmd);
+    }
+    c.end_list();
+    c.submit(&mut s, Call(1));
+    for cmd in [
+        Clear(0x4100),
+        Enable(0x4000, false),
+        Enable(0x4007, true),
+        LightModel(0xb53, [0.; 4]),
+        Light(0x4007, 0x1200, [0.25, 0., 0., 1.]),
+        Light(0x4007, 0x1201, [0., 0.5, 0., 1.]),
+        Material(0x404, 0x1600, [0., 0., 0.75, 1.]),
+        Material(0x405, 0x1201, RED),
+    ] {
+        c.submit(&mut s, cmd);
+    }
+    assert!(c.submit_grouped(&mut s, Call(1)));
+    assert!(s.reused_list());
+    assert_eq!(
+        c.lighting_values(crate::LegacyParameter::Material(0x405), 0x1201)
+            .unwrap(),
+        [1.; 4]
+    );
+    // Reject submission and check the CPU replay of the exact device rows.
+    s.finish_list_batch(&mut c);
+    assert_eq!(s.rgba(8, 8), [64, 128, 191, 255]);
+    assert_eq!(s.list_stats(), (1, 1, 3));
+    assert_eq!(c.take_error(), 0);
+}
+
+#[test]
+fn recorded_offsets_follow_redefinitions_and_capture_the_call_base() {
+    let (mut c, mut s) = target();
+    for (id, value) in [(7, 40), (8, 60), (42, 70), (62, 80)] {
+        c.new_list(id, 0x1300);
+        c.submit(&mut s, ListBase(value));
+        c.end_list();
+    }
+    let mut ids = [1u8, 2];
+    c.submit(&mut s, ListBase(6));
+    c.new_list(11, 0x1301);
+    // SAFETY: two initialized unsigned byte offsets.
+    unsafe { c.call_lists(&mut s, 2, 0x1401, ids.as_ptr()) };
+    assert_eq!(c.list_base, 60);
+    // The second call observes the base set by the first one.
+    unsafe { c.call_lists(&mut s, 1, 0x1401, ids[1..].as_ptr()) };
+    c.end_list();
+    assert_eq!(c.list_base, 80);
+    ids.fill(3);
+    c.submit(&mut s, ListBase(6));
+    c.submit(&mut s, Call(11));
+    assert_eq!(c.list_base, 80);
+    c.delete_lists(8, 1);
+    c.submit(&mut s, ListBase(6));
+    c.submit(&mut s, Call(11));
+    assert_eq!(c.list_base, 70);
+    c.new_list(8, 0x1300);
+    c.submit(&mut s, ListBase(99));
+    c.end_list();
+    c.submit(&mut s, ListBase(6));
+    c.submit(&mut s, Call(11));
+    assert_eq!(c.list_base, 99);
+    assert_eq!(c.take_error(), 0);
+}
+
+#[test]
+fn offset_types_sign_extend_truncate_and_wrap() {
+    let (mut c, mut s) = target();
+    c.new_list(9, 0x1300);
+    c.submit(&mut s, ListBase(99));
+    c.end_list();
+    for (kind, base, data) in [
+        (0x1400, 10, [255, 0, 0, 0]),
+        (0x1401, 0u32.wrapping_sub(246), [255, 0, 0, 0]),
+        (0x1402, 11, (-2i32).to_le_bytes()),
+        (0x1403, 10u32.wrapping_sub(65536), [255, 255, 0, 0]),
+        (0x1404, 12, (-3i32).to_ne_bytes()),
+        (0x1405, 10, u32::MAX.to_ne_bytes()),
+        (0x1406, 10, (-1.875f32).to_ne_bytes()),
+        (0x1407, 9u32.wrapping_sub(0x1234), [0x12, 0x34, 0, 0]),
+        (0x1408, 9u32.wrapping_sub(0x123456), [0x12, 0x34, 0x56, 0]),
+        (
+            0x1409,
+            9u32.wrapping_sub(0x12345678),
+            [0x12, 0x34, 0x56, 0x78],
+        ),
+    ] {
+        c.submit(&mut s, ListBase(base));
+        let mut bytes = [0; 5];
+        bytes[1..].copy_from_slice(&data);
+        // SAFETY: a full unaligned element of the selected type fits.
+        unsafe { c.call_lists(&mut s, 1, kind, bytes[1..].as_ptr()) };
+        assert_eq!(c.list_base, 99, "{kind:x}");
+        assert_eq!(c.take_error(), 0);
+    }
+}
+
+#[test]
+fn list_errors_and_failed_replacement_preserve_the_old_definition() {
+    let (mut c, mut s) = target();
+    let empty = core::ptr::null();
+    // SAFETY: no valid element is requested in these error cases.
+    unsafe {
+        c.call_lists(&mut s, 0, 0x140a, empty);
+        assert_eq!(c.take_error(), 0);
+        c.call_lists(&mut s, -1, 0x140a, empty);
+        assert_eq!(c.take_error(), crate::INVALID_VALUE);
+        c.new_list(1, 0x1300);
+        c.call_lists(&mut s, 1, 0x140a, empty);
+    }
+    c.submit(&mut s, ListBase(5));
+    c.end_list();
+    assert_eq!(c.take_error(), 0);
+    c.new_list(1, 0x1300);
+    c.submit(&mut s, Begin(4));
+    c.recording.as_mut().unwrap().failed = true;
+    c.submit(&mut s, End);
+    c.end_list();
+    assert!(c.recording.is_none());
+    c.submit(&mut s, Call(1));
+    assert_eq!(c.take_error(), crate::INVALID_ENUM);
+    assert_eq!(c.list_base, 5);
+    c.submit(&mut s, Call(0));
+    assert_eq!(c.take_error(), crate::INVALID_VALUE);
+    c.submit(&mut s, Begin(4));
+    c.submit(&mut s, ListBase(6));
+    c.submit(&mut s, End);
+    assert_eq!(c.take_error(), crate::INVALID_OPERATION);
+    assert_eq!(c.list_base, 5);
+}
+
+#[test]
+fn relative_calls_keep_both_resident_ranges_for_fallback() {
+    let (mut c, mut s) = setup();
+    record(&mut c, &mut s, 6, -0.5, RED);
+    record(&mut c, &mut s, 8, 0.5, GREEN);
+    c.submit(&mut s, ListBase(5));
+    for _ in 0..2 {
+        c.submit(&mut s, Clear(0x4100));
+        // SAFETY: three byte offsets. The missing middle list is ignored.
+        assert!(unsafe { c.call_lists(&mut s, 3, 0x1401, [1u8, 2, 3].as_ptr()) });
+        s.finish_list_batch(&mut c);
+        assert_eq!(s.pixels()[8 * 16 + 4], 0xff0000);
+        assert_eq!(s.pixels()[8 * 16 + 12], 0x00ff00);
+    }
+    assert_eq!(s.list_stats(), (2, 2, 12));
+    assert_eq!(s.list_device_stats(), (0, 0, 2));
+}
+
+#[test]
+fn relative_vertex_lists_inside_begin_execute_and_replay() {
+    let (mut c, mut s) = target();
+    for (id, x, y) in [(1, -1., -1.), (2, 1., -1.), (3, 1., 1.), (4, -1., 1.)] {
+        c.new_list(id, 0x1300);
+        c.submit(&mut s, Vertex([x, y, 0.]));
+        c.end_list();
+    }
+    c.new_list(5, 0x1301);
+    c.submit(&mut s, Begin(7));
+    // SAFETY: four unsigned byte offsets, each selecting one vertex.
+    unsafe { c.call_lists(&mut s, 4, 0x1401, [1u8, 2, 3, 4].as_ptr()) };
+    c.submit(&mut s, End);
+    c.end_list();
+    assert!(s.pixels().iter().all(|&rgb| rgb == 0xffffff));
+    c.submit(&mut s, Clear(0x4100));
+    c.submit(&mut s, Color([1., 0., 0.]));
+    c.submit(&mut s, Call(5));
+    assert!(s.pixels().iter().all(|&rgb| rgb == 0xff0000));
+    assert_eq!(c.take_error(), 0);
+}
+
+#[test]
+fn nested_offset_commands_obey_the_reported_limit() {
+    let (mut c, mut s) = target();
+    let limit = c.query(0xb31).unwrap().0[0] as u32;
+    assert_eq!(limit, 64);
+    for id in 1..=limit {
+        c.new_list(id, 0x1300);
+        if id == limit {
+            c.submit(&mut s, ListBase(77));
+        } else {
+            // SAFETY: one native unsigned integer offset.
+            unsafe { c.call_lists(&mut s, 1, 0x1405, (id + 1).to_ne_bytes().as_ptr()) };
+        }
+        c.end_list();
+    }
+    c.submit(&mut s, Call(1));
+    assert_eq!(c.list_base, 77);
+    assert_eq!(c.take_error(), 0);
+    c.submit(&mut s, ListBase(0));
+    c.new_list(limit, 0x1300);
+    c.submit(&mut s, Call(1));
+    c.end_list();
+    c.submit(&mut s, Call(1));
+    assert_eq!(c.take_error(), 0x503);
 }

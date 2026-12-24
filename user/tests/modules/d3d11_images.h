@@ -118,6 +118,7 @@ static void run(ID3D11Device *d, ID3D11DeviceContext *c) {
         check("cs_images_second",verify(c,read,dst,false));
         cubemap::compute(d,c,read,dst,false);
         cubemap::compute(d,c,read,dst,true);
+        volume::compute(d,c,read,dst);
         bc::compute(d,c,read,dst,a,b);
         srgb::compute(d,c,read,dst,a,b);
         c->ClearState();

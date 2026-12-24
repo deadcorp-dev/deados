@@ -1,7 +1,10 @@
-//! CS 4.x compute interpreter. Decode structured control flow and all
+//! CS 4.x and 5.0 compute interpreter. Decode structured control flow and all
 //! register, resource and component indices before accepting a shader.
 use super::arithmetic::{Modifier, dot_mask};
-use super::{CBUFFERS, IMMEDIATE_BUFFER, ShaderError, TextureKind, Tokens, Vector, container};
+use super::{
+    BufferKind, CBUFFERS, IMMEDIATE_BUFFER, ResourceType, ShaderError, TextureKind, Tokens, Vector,
+    container,
+};
 use alloc::vec::Vec;
 
 #[path = "compute/execute.rs"]
@@ -54,7 +57,7 @@ struct Step {
     discard_first: bool,
     mask: u8,
     shared: bool,
-    texel_offset: [i8; 2],
+    texel_offset: [i8; 3],
     info_mode: u8,
     sampler: usize,
     stride: u8,
@@ -70,6 +73,7 @@ struct Step {
 pub(in super::super) struct Compute {
     width: u32,
     height: u32,
+    depth: u32,
     steps: Vec<Step>,
     immediate: Vec<Vector>,
     pub constants: [usize; CBUFFERS],
@@ -87,6 +91,7 @@ impl Default for Compute {
         Self {
             width: 0,
             height: 0,
+            depth: 0,
             steps: Vec::new(),
             immediate: Vec::new(),
             constants: [0; CBUFFERS],
@@ -208,14 +213,24 @@ impl Declarations {
         })
     }
 
-    fn declaration(&mut self, p: &mut Compute, token: u32, args: &mut Tokens) -> Option<()> {
+    fn declaration(
+        &mut self,
+        p: &mut Compute,
+        token: u32,
+        args: &mut Tokens,
+        model: u32,
+    ) -> Option<()> {
         let opcode = token & 0x7ff;
+        let max_threads = if model == 0x50 { 1024 } else { 768 };
         match opcode {
             106 => {}
             88 => {
                 let dimension = (token >> 11) & 0x1fff;
                 let kind = match dimension {
+                    2 => TextureKind::Line,
+                    7 => TextureKind::LineArray,
                     3 => TextureKind::Flat,
+                    5 => TextureKind::Volume,
                     6 => TextureKind::Cube,
                     10 => TextureKind::CubeArray,
                     8 => TextureKind::Array,
@@ -268,7 +283,7 @@ impl Declarations {
                 }
                 p.shared_stride = stride(args)?;
                 self.shared_count = args.next()?;
-                if !(1..=768).contains(&self.shared_count) {
+                if !(1..=max_threads).contains(&self.shared_count) {
                     return None;
                 }
             }
@@ -297,7 +312,11 @@ impl Declarations {
             155 if p.width == 0 => {
                 p.width = args.next()?;
                 p.height = args.next()?;
-                if !(1..=768).contains(&p.width.checked_mul(p.height)?) || args.next()? != 1 {
+                p.depth = args.next()?;
+                if p.depth > if model == 0x50 { 64 } else { 1 }
+                    || !(1..=max_threads)
+                        .contains(&p.width.checked_mul(p.height)?.checked_mul(p.depth)?)
+                {
                     return None;
                 }
             }
@@ -325,9 +344,9 @@ impl Declarations {
         // Recheck the full address after the view dimension is known.
         let mut address = Tokens(args.0);
         let (mask, kind) = match step.opcode {
-            45 => (0xb, SourceKind::Bits),
+            45 => (0x9, SourceKind::Bits),
             61 => (1, SourceKind::Bits),
-            _ => (3, SourceKind::Float),
+            _ => (1, SourceKind::Float),
         };
         step.args[0] = self.operand(args, p, mask, false, kind)?;
         let resource = args.next()?;
@@ -337,7 +356,13 @@ impl Declarations {
         step.swizzle = (resource >> 4) as u8;
         step.slot = args.next()? as usize;
         let texture = (*p.textures.get(step.slot)?)?;
-        if texture != TextureKind::Flat && step.opcode != 61 {
+        if step.texel_offset[2] != 0 && texture != TextureKind::Volume {
+            return None;
+        }
+        if texture.is_line() {
+            step.texel_offset[1] = 0;
+        }
+        if texture != TextureKind::Line && step.opcode != 61 {
             self.operand(
                 &mut address,
                 p,
@@ -359,7 +384,7 @@ impl Declarations {
                 step.args[1] = self.operand(args, p, 1, true, SourceKind::Float)?;
             } else {
                 for grad in &mut step.args[1..] {
-                    let mask = if texture.is_cube() { 7 } else { 3 };
+                    let mask = texture.gradient_mask();
                     *grad = self.operand(args, p, mask, false, SourceKind::Float)?;
                 }
             }
@@ -533,10 +558,21 @@ impl Compute {
                 continue;
             }
             let opcode = token & 0x7ff;
-            let texel_offset = args.texel_offset(token)?;
-            match (opcode, token & 0xfff800) {
-                (88, 0x5000) if model == 0x41 => {}
-                (88, 0x1800 | 0x3000 | 0x4000) | (61, 0x800 | 0x1000) => {}
+            let (texel_offset, resource) = args.graphics_extensions(token, model)?;
+            // FXC propagates SM5 precise components back through loads
+            // and integer address arithmetic. These steps run in order
+            // and never contract an explicit multiply and add.
+            let mut flags = token & 0xfff800;
+            let mut precise = 0;
+            if model == 0x50 && matches!(opcode, 0 | 30 | 35 | 41 | 50 | 54 | 56 | 82 | 165 | 167) {
+                precise = ((flags >> 19) & 15) as u8;
+                flags &= !0x0078_0000;
+            }
+            match (opcode, flags) {
+                // declaration() checks the full dimension. Cube arrays
+                // additionally require SM4.1.
+                (88, 0x5000) if model != 0x41 => return None,
+                (88, _) | (61, 0x800 | 0x1000) => {}
                 (190, 0x1800) | (106, 0x800) | (3 | 31, 0x40000) => {}
                 (0 | 14..=17 | 25 | 26 | 47 | 50..=52 | 54..=56 | 64..=68 | 75 | 77, 0x2000) => {}
                 (190, _) => return None,
@@ -550,10 +586,12 @@ impl Compute {
                 88..=90 | 95 | 104 | 106 | 155 | 157 | 158 | 160 | 161 | 162
                     if p.steps.is_empty() =>
                 {
-                    d.declaration(&mut p, token, &mut args)?;
+                    d.declaration(&mut p, token, &mut args, model)?;
                 }
                 _ => {
-                    if p.width == 0 || d.shared_count != 0 && d.shared_count != p.width * p.height {
+                    if p.width == 0
+                        || d.shared_count != 0 && d.shared_count != p.width * p.height * p.depth
+                    {
                         return None;
                     }
                     let mut step = Step {
@@ -573,6 +611,28 @@ impl Compute {
                             control.decode(&mut p, &mut d, &mut step, &mut args)?
                         }
                         _ => d.instruction(&p, &mut step, &mut args)?,
+                    }
+                    if precise & !step.mask != 0 {
+                        return None;
+                    }
+                    // SM5 indexable loads describe the resource twice.
+                    // Never let an instruction override the bound stride.
+                    match resource {
+                        None => {}
+                        Some(ResourceType::Buffer(kind))
+                            if matches!(opcode, 165 | 167) && !step.shared =>
+                        {
+                            let declared = match step.stride {
+                                0 => BufferKind::Raw,
+                                n => BufferKind::Structured(u16::from(n) * 4),
+                            };
+                            if kind != declared {
+                                return None;
+                            }
+                        }
+                        Some(ResourceType::Texture(kind))
+                            if p.textures.get(step.slot) == Some(&Some(kind)) => {}
+                        _ => return None,
                     }
                     if matches!(opcode, 45 | 72 | 73)
                         && (opcode == 45 || token >> 31 != 0)

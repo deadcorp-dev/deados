@@ -1,7 +1,7 @@
-//! DXGI 1.1 adapter discovery. The boot graphics registry has stable LUIDs
-//! and no hotplug. D3D11 can bind the software render adapter on x64.
-#[cfg(target_arch = "x86_64")]
+//! DXGI adapter discovery and windowed presentation. The boot graphics registry has stable LUIDs
+//! and no hotplug. D3D11 and D3D12 can bind the software adapter.
 pub(crate) mod d3d11;
+mod d3d12;
 use crate::{d3dkmt::call, guid};
 use alloc::alloc::{Layout, alloc, dealloc};
 use core::{
@@ -12,6 +12,11 @@ use core::{
 use deados_abi::graphics as op;
 use deados_bindings::d3dkmt::Luid;
 
+mod color;
+mod factory;
+mod window;
+use color::unorm;
+
 type Guid = [u8; 16];
 type This = *mut Object;
 type Out = *mut This;
@@ -19,6 +24,9 @@ const UNKNOWN: Guid = guid(0x00000000_0000_0000_c000_000000000046);
 const OBJECT: Guid = guid(0xaec22fb8_76f3_4639_9be0_28eb43a67a2e);
 const FACTORY: Guid = guid(0x7b7166ec_21c7_44ae_b21a_c9ae321ae369);
 const FACTORY1: Guid = guid(0x770aae78_f26f_4dba_a829_253c83d1b387);
+const FACTORY2: Guid = guid(0x50c83a1c_e072_4c48_87b0_3630fa36a6d0);
+const FACTORY3: Guid = guid(0x25483823_cd46_4c7d_86ca_47aa95b837bd);
+const FACTORY4: Guid = guid(0x1bc6ea02_ef36_464f_bf0c_21ca39e5168a);
 const ADAPTER: Guid = guid(0x2411e7e1_12ac_4ccf_bd14_9798e8534dc0);
 const ADAPTER1: Guid = guid(0x29038f61_3839_4626_91fd_086879011a05);
 const INVALID: i32 = 0x887a0001u32 as i32;
@@ -86,7 +94,7 @@ unsafe extern "system" fn release(this: This) -> u32 {
 fn supports(factory: bool, id: Guid) -> bool {
     matches!(id, UNKNOWN | OBJECT)
         || if factory {
-            matches!(id, FACTORY | FACTORY1)
+            matches!(id, FACTORY | FACTORY1 | FACTORY2 | FACTORY3 | FACTORY4)
         } else {
             matches!(id, ADAPTER | ADAPTER1)
         }
@@ -198,21 +206,6 @@ unsafe fn reject(out: Out) -> i32 {
     unsafe { out.write(ptr::null_mut()) }
     UNSUPPORTED
 }
-unsafe extern "system" fn swap(
-    _factory: This,
-    _device: This,
-    _desc: *const c_void,
-    out: Out,
-) -> i32 {
-    #[cfg(target_arch = "x86_64")]
-    unsafe {
-        d3d11::create_swap(_factory, _device.cast(), _desc.cast(), out.cast())
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    unsafe {
-        reject(out)
-    }
-}
 unsafe extern "system" fn software(_: This, _: usize, out: Out) -> i32 {
     unsafe { reject(out) }
 }
@@ -277,20 +270,34 @@ unsafe extern "system" fn check(_: This, _: *const Guid, _: *mut i64) -> i32 {
     UNSUPPORTED
 }
 macro_rules! table {
-    ($($method:ident),*)=>{[
+    ($($method:path),*)=>{[
         Method(query as _),Method(add as _),Method(release as _),
         Method(set_data as _),Method(set_interface as _),Method(get_data as _),Method(parent as _),
         $(Method($method as _)),*
     ]}
 }
-static FACTORY_METHODS: [Method; 14] = table!(
+static FACTORY_METHODS: [Method; 28] = table!(
     enumerate,
     associate,
     association,
-    swap,
+    factory::legacy,
     software,
     enumerate,
-    current
+    current,
+    factory::zero,
+    d3d12::swap::create,
+    factory::core_window,
+    factory::shared,
+    factory::watch_window,
+    factory::watch_event,
+    factory::unregister,
+    factory::watch_window,
+    factory::watch_event,
+    factory::unregister,
+    factory::composition,
+    factory::zero,
+    factory::by_luid,
+    factory::warp
 );
 static ADAPTER_METHODS: [Method; 11] = table!(outputs, desc, check, desc1);
 
@@ -313,4 +320,14 @@ pub unsafe extern "system" fn CreateDXGIFactory1(id: *const Guid, out: Out) -> i
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn CreateDXGIFactory(id: *const Guid, out: Out) -> i32 {
     unsafe { CreateDXGIFactory1(id, out) }
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn CreateDXGIFactory2(flags: u32, id: *const Guid, out: Out) -> i32 {
+    unsafe {
+        if flags != 0 {
+            return reject(out);
+        }
+        CreateDXGIFactory1(id, out)
+    }
 }

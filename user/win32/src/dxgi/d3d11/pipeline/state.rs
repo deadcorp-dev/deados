@@ -45,18 +45,7 @@ const DEPTH: Guid = guid(0x03823efb_8d8f_4e1c_9aa2_f64bb2cbfdf1);
 const RASTERIZER: Guid = guid(0x9bb4ab81_ab1a_4d8f_b506_fc04200b6ee7);
 const RASTERIZER10: Guid = guid(0xa2a07292_89af_4345_be2e_c53d9fbb6e9f);
 
-#[repr(C)]
-#[derive(Clone, Copy, PartialEq)]
-pub(in crate::dxgi::d3d11) struct SamplerDesc {
-    pub filter: u32,
-    pub address: [u32; 3],
-    pub bias: f32,
-    anisotropy: u32,
-    pub(super) comparison: u32,
-    pub(super) border: [f32; 4],
-    pub min_lod: f32,
-    pub max_lod: f32,
-}
+pub(in crate::dxgi::d3d11) use deados_bindings::d3d12::SamplerDesc;
 #[repr(C)]
 #[derive(Clone, Copy, PartialEq)]
 pub(in crate::dxgi::d3d11) struct DepthStateDesc {
@@ -75,12 +64,35 @@ pub(super) struct TargetBlend {
     pub enable: i32,
     pub src: u32,
     pub dst: u32,
-    op: u32,
+    pub op: u32,
     pub src_alpha: u32,
     pub dst_alpha: u32,
-    alpha_op: u32,
+    pub alpha_op: u32,
     pub mask: u8,
 }
+impl TargetBlend {
+    // D3D10 through D3D12 assign the same codes to single-source
+    // equations. Color factors have no meaning in the alpha equation.
+    pub(super) fn validate(&self) -> Result<(), i32> {
+        if self.mask > 15 {
+            return Err(ARG);
+        }
+        if self.enable != 0
+            && (!matches!(self.op, 1..=5)
+                || !matches!(self.alpha_op, 1..=5)
+                || ![self.src, self.dst]
+                    .iter()
+                    .all(|k| matches!(k, 1..=11 | 14 | 15))
+                || ![self.src_alpha, self.dst_alpha]
+                    .iter()
+                    .all(|k| matches!(k, 1 | 2 | 5..=8 | 14 | 15)))
+        {
+            return Err(UNSUPPORTED);
+        }
+        Ok(())
+    }
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, PartialEq)]
 pub(in crate::dxgi::d3d11) struct BlendDesc {
@@ -182,15 +194,11 @@ impl Slot<State> {
             _ => None,
         }
     }
-    pub(super) fn blend(&self, index: usize) -> Option<&TargetBlend> {
+    fn blend_desc(&self) -> Option<&BlendDesc> {
         match unsafe { &self.0.as_ref()?.config } {
-            Config::Blend(s) => Some(&s.targets[if s.independent != 0 { index } else { 0 }]),
+            Config::Blend(s) => Some(s),
             _ => None,
         }
-    }
-
-    pub(super) fn alpha_to_coverage(&self) -> bool {
-        matches!(unsafe { self.0.as_ref() }.map(|s| &s.config), Some(Config::Blend(b)) if b.coverage != 0)
     }
 }
 pub(in crate::dxgi::d3d11) unsafe extern "system" fn state_device(
@@ -374,17 +382,8 @@ pub(in crate::dxgi::d3d11) unsafe extern "system" fn create_blend(
             1
         };
         for t in &s.targets[..n] {
-            if t.mask > 15 {
-                return ARG;
-            }
-            if t.enable != 0
-                && (t.op != 1
-                    || t.alpha_op != 1
-                    || ![t.src, t.dst, t.src_alpha, t.dst_alpha]
-                        .iter()
-                        .all(|f| matches!(f, 1 | 2 | 5 | 6 | 7 | 8 | 14 | 15)))
-            {
-                return UNSUPPORTED;
+            if let Err(hr) = t.validate() {
+                return hr;
             }
         }
         create_state(d, Config::Blend(*s), out)
@@ -460,6 +459,45 @@ pub(in crate::dxgi::d3d11) unsafe extern "system" fn create_blend10(
             },
             out,
         )
+    }
+}
+
+// Borrow only the immutable output state while rasterizing. D3D10/11
+// own their state objects in the context. D3D12 owns the descriptors in
+// the pipeline and snapshots the blend factor in the command list.
+pub(super) struct Merger<'a> {
+    pub targets: &'a [TargetBlend],
+    pub coverage: bool,
+    pub factor: [f32; 4],
+    pub mask: u32,
+    pub depth: Option<&'a DepthStateDesc>,
+    pub stencil_ref: u32,
+}
+
+impl Merger<'_> {
+    pub(super) fn blend(&self, index: usize) -> Option<&TargetBlend> {
+        self.targets
+            .get(if self.targets.len() == 1 { 0 } else { index })
+    }
+}
+
+impl Output {
+    pub(super) fn merger(&self) -> Merger<'_> {
+        let blend = self.blend.blend_desc();
+        Merger {
+            targets: blend.map_or(&[], |b| {
+                if b.independent == 0 {
+                    &b.targets[..1]
+                } else {
+                    &b.targets
+                }
+            }),
+            coverage: blend.is_some_and(|b| b.coverage != 0),
+            factor: self.factor,
+            mask: self.mask,
+            depth: self.depth.depth(),
+            stencil_ref: self.stencil_ref,
+        }
     }
 }
 
@@ -589,6 +627,14 @@ pub(in crate::dxgi::d3d11) unsafe extern "system" fn set_samplers<const STAGE: u
                 return fault(ctx);
             }
             slot.set(value);
+        }
+        if STAGE == 0
+            && (*ctx)
+                .batch
+                .sampled_slots()
+                .any(|(_, slot)| (first..first + n).contains(&slot))
+        {
+            resolve_draws(ctx);
         }
         let s = &mut (*ctx).state;
         s.samplers[STAGE][first..first + n].swap_with_slice(&mut next[..n]);
