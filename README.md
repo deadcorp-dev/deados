@@ -6,7 +6,8 @@
 
 DeadOS is an experimental operating system written in Rust. It targets NT 10
 and Windows application compatibility on x86-64. The desktop runs on AMD64.
-An [experimental ARM64 build](docs/HARDWARE.md#experimental-arm64-boot) boots on QEMU virt.
+Experimental [ARM64](docs/HARDWARE.md#experimental-arm64-boot) and
+[RISC-V](docs/HARDWARE.md#experimental-risc-v-boot) builds boot on QEMU virt.
 
 [Hardware and storage](docs/HARDWARE.md) | [User mode](user/README.md) | [Desktop compositor](user/CONTRACTS.md#desktop-compositor) | [Rust development image](docs/RUST-LAB.md)
 

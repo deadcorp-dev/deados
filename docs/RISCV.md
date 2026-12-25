@@ -1,0 +1,273 @@
+# RISC-V port plan
+
+Status: step 1 works in QEMU. No board has been booted. Everything after
+step 1 is still a plan.
+
+The goal is a native RISC-V DeadOS that also runs existing Windows programs:
+
+- The kernel, system DLLs and applications are native RISC-V code.
+- 32-bit x86 and x64 programs run through a first-party translator that
+  compiles them to RISC-V code.
+
+Runtime speed on the BPI-F3 decides between correct alternatives. Speed is
+measured on the board. QEMU timings do not predict it.
+
+The first board is the Banana Pi BPI-F3 with 4 GB RAM and a SpacemiT K1.
+QEMU `virt` is the development machine. The AMD64 build remains the
+distribution format and must keep passing its existing checks.
+
+## Target hardware
+
+Values are from the upstream Linux [K1](https://raw.githubusercontent.com/torvalds/linux/master/arch/riscv/boot/dts/spacemit/k1.dtsi)
+and [BPI-F3](https://raw.githubusercontent.com/torvalds/linux/master/arch/riscv/boot/dts/spacemit/k1-bananapi-f3.dts)
+device trees and the [QEMU virt source](https://raw.githubusercontent.com/qemu/qemu/master/hw/riscv/virt.c).
+Check them against the board's own device tree before relying on them.
+
+| Item | BPI-F3 (K1) | QEMU virt |
+| --- | --- | --- |
+| CPU | Eight X60 cores, 256-bit vector 1.0 | Configurable |
+| Paging used | Sv39 | Sv39 |
+| RAM | Low 2 GiB from 0, the rest from 4 GiB (see below) | From `0x80000000` |
+| Interrupt controller | PLIC at `0xe0000000` | PLIC at `0xc000000` |
+| Timer | 24 MHz, Sstc | From device tree |
+| Serial | UART0 at `0xd4017000`, 32-bit registers spaced 4 bytes apart | NS16550 at `0x10000000` |
+| Device DMA | Not cache coherent, 64-byte cache blocks | Coherent |
+| Storage | SD at `0xd4280000`, eMMC at `0xd4281000` | VirtIO |
+| USB 3 | DWC3 at `0xc0a00000` | xHCI on PCIe |
+
+The split RAM layout is inferred from the K1 network bus DMA ranges. The
+storage bus reaches only the first 2 GiB, so SD and eMMC buffers must come
+from low RAM. QEMU reproduces neither this limit nor non-coherent DMA.
+Both need testing on the board.
+
+## Performance priorities
+
+Listed by expected effect. Confirm each with a profile before building it.
+
+| Priority | Reason |
+| --- | --- |
+| Run system services on all cores | Waits, events, mutexes, semaphores, timers and yields already run on the calling core, one at a time. Files, memory, handles and graphics are still handed to core 0 and back. Eight slower cores make this the main kernel limit. |
+| Use the PowerVR GPU | Software 3D and composition otherwise compete with programs for the CPU |
+| Translate x86 code instead of interpreting it | An interpreter repeats decoding work on every instruction |
+| Call native DLLs from x64 programs | Time spent in system DLLs then runs at native speed |
+| Use vector instructions in hot loops | Copies, blits, text and software 3D currently rely on x86 SIMD paths |
+| Tune code for the K1 | rustc provides a `spacemit-x60` CPU model |
+
+## Design
+
+### Kernel
+
+- Build for `riscv64imac-unknown-none-elf`. Like the AMD64 kernel target, it
+  keeps floating-point registers out of kernel code. Enable the K1's integer
+  extensions. Save user floating-point and vector state only when used.
+- Design system services to run on any core, with locks owned by each
+  subsystem. Change the shared executive on AMD64 first, where existing tests
+  can check it. Then RISC-V does not inherit the single-processor design.
+- Avoid stopping other cores for a mapping change. Send TLB invalidations only
+  to cores that use the affected address space.
+- Enter in supervisor mode with the hart number in `a0`, the device tree in
+  `a1` and paging off. Use one position-independent early entry for both RAM
+  bases, then the existing high-half layout.
+- Separate the table format in [deados-paging](../crates/paging/src/lib.rs)
+  from its ownership logic. Sv39 has three levels, native execute-only pages
+  and two software bits. Set the accessed and dirty bits when mapping, since
+  hardware may fault instead of updating them.
+- Take RAM and the console from the
+  [device tree](../crates/bootinfo/src/fdt/platform.rs), which may have several
+  RAM banks, reserved memory and translated buses. Startup must not require
+  PCI, ACPI or a framebuffer.
+- Give system calls a neutral register frame. Today 523 lines in `syscall`
+  and `process` use x86 register names. This work can start on AMD64.
+- Add DMA direction, address limit and cache maintenance to the driver HAL.
+  Review device ordering in each reused driver. A Rust `SeqCst` fence orders
+  memory only. Device registers need a fence that includes I/O.
+
+### Native programs
+
+Windows has no RISC-V release, so there is no user-mode ABI to match. The
+[PE format](https://learn.microsoft.com/en-us/windows/win32/debug/pe-format)
+defines only the machine type (`0x5064`) and some relocation types. DeadOS
+needs a private ABI covering:
+
+- system call registers, the TEB register and the thread context layout
+- calling convention: standard RISC-V LP64D
+- PE files with machine type `0x5064` and 64-bit base relocations
+- a user address limit of 256 GiB instead of 128 TiB
+- a processor baseline of RVA22 with vector 1.0, so programs need no slower
+  fallback paths. Boards without vector support are out of scope.
+
+Stock Rust has no RISC-V Windows target. The proposed route builds each
+program for `riscv64gc-unknown-none-elf`, then uses a first-party host tool to
+convert the ELF file to PE with imports, exports, relocations and resources.
+This is unproven. Test it with one small EXE and one DLL before porting the
+providers. The fallback is a Rust toolchain built with an LLVM fork.
+
+The [architecture boundary](../user/win32/src/arch.rs) already serves x64 and
+x86 and gains a third case. Outside the tests, 36 user-mode files contain x86
+assembly or intrinsics and need portable or RISC-V versions. Table-based
+exception unwinding reports failure until a private format is defined.
+
+### x86 and x64 programs
+
+The translator is a first-party crate that runs in user mode inside the
+translated process. It compiles blocks of x86 code to RISC-V when they first
+run. It covers both instruction sets, x87 and SSE2. CPUID reports only what is
+implemented. A simple interpreter serves as the test reference and handles rare
+instructions.
+
+Speed measures, in order:
+
+1. Keep all 16 x64 general registers in RISC-V registers and SSE registers in
+   vector registers.
+2. Compute x86 flags only when a later instruction reads them.
+3. Link translated blocks directly and predict returns.
+4. Save translations on disk, so system DLLs and repeat launches skip the work.
+5. Recompile hot loops with stronger optimization.
+
+x86 orders memory more strictly than RISC-V, which needs added fences. Omit them
+only while a process has one thread and no shared writable memory. Discard
+affected translations before either condition changes. Do not trade correct
+ordering or x87 precision for speed by default.
+
+System DLLs are introduced in three stages:
+
+1. Translated programs load the existing x86 or x64 DLL sets unchanged. This
+   gives a correct baseline.
+2. Hot routines in those DLLs, such as memory copies, blits and software 3D,
+   call native versions. This serves both x86 and x64 programs.
+3. x64 programs load native DLLs directly, with generated conversions between
+   calling conventions, including callbacks and COM methods. Most structure
+   layouts match, but thread contexts need conversion. 32-bit programs stay at
+   stage 2 because their pointers and structures differ.
+
+Guest system calls (`SYSCALL` and `INT 0x2E`) become native calls with the same
+service numbers and arguments. Exceptions and thread contexts seen by the guest
+use the documented x86 or AMD64 layouts. x64 programs that require addresses
+above 256 GiB cannot run.
+
+The crate can be developed on an x64 PC from the start. Tests run the same
+instructions through the interpreter and on the real CPU, then compare
+registers, flags and memory. Generated RISC-V code needs QEMU or the board.
+
+### Graphics
+
+Start with the U-Boot framebuffer and software rendering using vector
+instructions. The K1's PowerVR GPU then needs a kernel driver, Imagination's
+firmware file and a first-party shader compiler. The shader compiler is
+the largest part. The CPU remains the fallback.
+
+## Order of work
+
+| Step | Complete when |
+| --- | --- |
+| 1. Early boot in QEMU (done) | Serial output works, and a page is allocated, written, read and released |
+| 2. Early boot on the BPI-F3 | The same image reaches the same checkpoint |
+| 3. Paging, traps and timer | Deliberate faults are reported correctly, and AMD64 tests and a guest run still pass |
+| 4. Kernel services and storage in QEMU | A volume mounts from a VirtIO disk, and services run on several cores at once |
+| 5. First native program | A converted EXE and DLL run and exit with the expected status |
+| 6. Native desktop in QEMU | Explorer runs with display, input and several cores |
+| 7. Native desktop on the BPI-F3 | It runs from SD with USB input on the U-Boot framebuffer. Record the speed baseline. |
+| 8. Translated console programs | Existing x86 and x64 user tests match AMD64 results individually |
+| 9. Translated desktop programs | Selected applications run in QEMU and on the board |
+| 10. Native DLLs for x64 programs | The same tests pass, with a measured speedup on the board |
+| 11. PowerVR GPU | Composition and a 3D test match software output and run faster |
+
+Four pieces of work do not depend on booting the board and can proceed in
+parallel: the register frame, multi-core system services, the converter
+prototype and the translator crate. Steps 8 to 10 need step 5.
+
+## Step 1: early boot in QEMU
+
+Done. [Experimental RISC-V boot](HARDWARE.md#experimental-risc-v-boot)
+describes the boot contract, the build and the run commands. The code is in
+[kernel/src/arch/riscv64](../kernel/src/arch/riscv64/mod.rs).
+
+Repeat these checks after a change:
+
+- Host tests cover multiple RAM banks, reserved memory, translated buses,
+  truncated trees and overflowing ranges.
+- Boot passes with 256 MB, with 4 GB, and with a second bank at 4 GiB. Each
+  bank's free page count equals its size minus the kernel, device tree and
+  firmware ranges.
+- The flat image passes at two different load addresses and is refused at one
+  that is not 2 MiB aligned.
+- The ARM64 checkpoint and AMD64 library tests still pass.
+
+## Step 2: early boot on the BPI-F3
+
+Before booting DeadOS:
+
+1. Check the serial adapter's voltage against the board documentation.
+   Connect it to header J25 at 115200 baud, 8N1.
+2. Save the full vendor boot log, including U-Boot and OpenSBI versions.
+3. Save the device tree used by the vendor system.
+4. Back up needed data from eMMC. Use a spare SD card for all tests.
+5. Optionally boot LiberNT's BPI-F3 image to check serial and HDMI.
+
+Keep the vendor firmware and do not write SPI flash or eMMC. Mainline U-Boot's
+[K1 first stage](https://docs.u-boot.org/en/latest/board/spacemit/k1-spl.html)
+initializes RAM but cannot yet load the next stage.
+
+Load the flat image from SD with U-Boot. Confirm that `booti` is available. The
+image already has the header it needs. The load address must be 2 MiB aligned.
+Compare the console's `compatible`, `reg-shift` and `reg-io-width` with the
+saved device tree, because the vendor's may differ from upstream. LiberNT uses
+`0x10000000` for its loader and `0x11000000` for the device tree. It also stops
+the K1 and power-chip watchdogs before booting. Without that, the board may
+reset during a long test.
+
+Checks:
+
+- The image is identical to the one tested in QEMU.
+- Reported RAM totals 4 GB minus firmware reservations, in two ranges.
+- Pages above 4 GiB can be allocated, written, read and released.
+- The checkpoint passes on ten consecutive cold boots.
+
+## References and licensing
+
+[LiberNT](https://github.com/LiberNT/LiberNT) has a RISC-V kernel and a BPI-F3
+image. Revision `ea9c0899a4673bfb1f7396c1a063df77cb1085ab` was read for this
+plan. It was not run.
+
+| Topic | LiberNT path |
+| --- | --- |
+| Kernel entry, traps and context switch | `ntos/ke/riscv64` |
+| Sv39 page tables | `ntos/mm/arch/riscv64` |
+| PLIC, timer, SBI and DMA | `hal/halriscv64` |
+| SD and eMMC | `drivers/bus/sd/k1x.c` |
+| USB | `drivers/usb/k1xdwc3`, `drivers/usb/k1xehci` |
+| Ethernet | `drivers/network/dd/k1xemac` |
+| Display | `drivers/directx/k1xdpu` |
+| PowerVR GPU | `drivers/directx/powervr` |
+| SD card layout and U-Boot script | `media/boot/spacemit-k1` |
+
+LiberNT's display driver reuses the HDMI mode set by U-Boot. DeadOS should
+do the same first. Setting other modes is later work.
+
+Most of these files state GPL-3.0-or-later. Check each file before adapting
+it, keep its notices and record the reuse in `DESIGN-REFERENCES.txt`. Linux
+is generally GPL-2.0-only, so use its drivers to understand hardware but do
+not copy their code. The PowerVR kernel driver files checked are dual-licensed
+GPL-2.0-only or MIT, so they can be adapted under MIT. The GPU firmware is a
+binary with its own redistribution license, like the Intel 6300 firmware.
+LiberNT's x64 emulator is a third-party project and
+cannot be included under the [first-party code rule](../CONTRIBUTING.md#pull-requests).
+
+## Proposed AGENTS.md change
+
+AGENTS.md currently targets x86-64 only and forbids inventing an API. Add this
+after the first sentence under "Sources of truth" if the plan is accepted:
+
+> RISC-V is an experimental second target. Its user-mode binary interface is
+> private to DeadOS, is documented in docs/RISCV.md and may change. NT and
+> Win32 API behavior on RISC-V must still match the Windows contract. x86 and
+> x64 programs translated to RISC-V keep their documented Windows ABIs.
+
+## Open questions
+
+- Which SBI version and extensions does the board firmware provide?
+- Does the vendor U-Boot pass its framebuffer address to the kernel?
+- Does the ELF-to-PE route work for DLL exports, thread-local storage and
+  resources?
+- Should the private ABI follow LiberNT's so native programs can run on both?
+- Which x86 and x64 applications are the first compatibility targets?

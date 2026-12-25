@@ -1,8 +1,11 @@
-//! Flattened devicetree handoff for the initial QEMU virt ARM64 profile.
-//! Format: Devicetree Specification v0.3, chapter 5. The supported profile
+//! Flattened devicetree handoff. Format: Devicetree Specification v0.3,
+//! chapter 5. [`VirtBoot`] is the initial QEMU virt ARM64 profile. It
 //! deliberately rejects additional memory banks, translated buses, reserved
 //! memory nodes and initrds rather than treating their resources as free RAM.
+//! [`platform`] accepts boards that have them.
 use crate::Region;
+
+pub mod platform;
 
 pub const MAX_BYTES: usize = 2 * 1024 * 1024;
 pub const HEADER_BYTES: usize = 40;
@@ -49,6 +52,105 @@ fn compatible(value: &[u8], name: &[u8]) -> bool {
     value.last() == Some(&0) && value.split(|b| *b == 0).any(|item| item == name)
 }
 
+/// The parts of a tree, inside the bounds its header gives.
+#[derive(Clone, Copy, Debug)]
+struct Blob<'a> {
+    tree: &'a [u8],
+    strings: &'a [u8],
+    reservations: &'a [u8],
+}
+
+enum Token<'a> {
+    Begin(&'a [u8]),
+    End,
+    Property(&'a [u8], &'a [u8]),
+    /// The end of the tree, which is also the end of its block.
+    Finish,
+}
+
+impl<'a> Blob<'a> {
+    fn parse(bytes: &'a [u8]) -> Result<Self, Error> {
+        if total_bytes(bytes)? != bytes.len() {
+            return Err(Error::Header);
+        }
+        let field = |offset| word(bytes, offset).ok_or(Error::Header).map(|n| n as usize);
+        let structure = field(8)?;
+        let strings = field(12)?;
+        let reserved = field(16)?;
+        let strings_end = strings.checked_add(field(32)?).ok_or(Error::Header)?;
+        let structure_end = structure.checked_add(field(36)?).ok_or(Error::Header)?;
+        if reserved < HEADER_BYTES
+            || reserved % 8 != 0
+            || structure % 4 != 0
+            || structure < reserved
+            || structure_end > strings
+            || strings_end > bytes.len()
+        {
+            return Err(Error::Header);
+        }
+        let mut reservations_end = reserved;
+        loop {
+            let item = bytes
+                .get(reservations_end..reservations_end + 16)
+                .ok_or(Error::Header)?;
+            reservations_end += 16;
+            if reservations_end > structure {
+                return Err(Error::Header);
+            }
+            let base = wide(item, 0).ok_or(Error::Header)?;
+            let size = wide(item, 8).ok_or(Error::Header)?;
+            if base == 0 && size == 0 {
+                break;
+            }
+            base.checked_add(size).ok_or(Error::Geometry)?;
+        }
+        Ok(Self {
+            tree: &bytes[structure..structure_end],
+            strings: &bytes[strings..strings_end],
+            reservations: &bytes[reserved..reservations_end - 16],
+        })
+    }
+
+    /// Read the token at `p` and move past it and any padding.
+    fn token(&self, p: &mut usize) -> Result<Token<'a>, Error> {
+        loop {
+            let token = word(self.tree, *p).ok_or(Error::Tree)?;
+            *p += 4;
+            match token {
+                1 => {
+                    let (name, n) =
+                        cstring(self.tree.get(*p..).ok_or(Error::Tree)?).ok_or(Error::Tree)?;
+                    *p = (*p + n).next_multiple_of(4);
+                    return Ok(Token::Begin(name));
+                }
+                2 => return Ok(Token::End),
+                3 => {
+                    let len = word(self.tree, *p).ok_or(Error::Tree)? as usize;
+                    let name = word(self.tree, *p + 4).ok_or(Error::Tree)? as usize;
+                    let (name, _) =
+                        cstring(self.strings.get(name..).ok_or(Error::Tree)?).ok_or(Error::Tree)?;
+                    *p += 8;
+                    let end = p.checked_add(len).ok_or(Error::Tree)?;
+                    let value = self.tree.get(*p..end).ok_or(Error::Tree)?;
+                    *p = end.next_multiple_of(4);
+                    return Ok(Token::Property(name, value));
+                }
+                4 => {}
+                9 if *p == self.tree.len() => return Ok(Token::Finish),
+                _ => return Err(Error::Tree),
+            }
+        }
+    }
+
+    fn reserved(self) -> impl Iterator<Item = Region> + 'a {
+        self.reservations.chunks_exact(16).map(|r| Region {
+            base: wide(r, 0).expect("validated address"),
+            length: wide(r, 8).expect("validated extent"),
+            kind: 2,
+        })
+    }
+}
+
 fn register(value: Option<&[u8]>) -> Result<Region, Error> {
     let value = value.ok_or(Error::Geometry)?;
     if value.len() != 16 {
@@ -90,48 +192,12 @@ pub struct VirtBoot<'a> {
     pub ram: Region,
     pub uart: Region,
     pub uart_hz: u32,
-    reservations: &'a [u8],
+    blob: Blob<'a>,
 }
 
 impl<'a> VirtBoot<'a> {
     pub fn parse(bytes: &'a [u8]) -> Result<Self, Error> {
-        if total_bytes(bytes)? != bytes.len() {
-            return Err(Error::Header);
-        }
-        let field = |offset| word(bytes, offset).ok_or(Error::Header).map(|n| n as usize);
-        let structure = field(8)?;
-        let strings = field(12)?;
-        let reserved = field(16)?;
-        let strings_end = strings.checked_add(field(32)?).ok_or(Error::Header)?;
-        let structure_end = structure.checked_add(field(36)?).ok_or(Error::Header)?;
-        if reserved < HEADER_BYTES
-            || reserved % 8 != 0
-            || structure % 4 != 0
-            || structure < reserved
-            || structure_end > strings
-            || strings_end > bytes.len()
-        {
-            return Err(Error::Header);
-        }
-        let mut reservations_end = reserved;
-        loop {
-            let item = bytes
-                .get(reservations_end..reservations_end + 16)
-                .ok_or(Error::Header)?;
-            reservations_end += 16;
-            if reservations_end > structure {
-                return Err(Error::Header);
-            }
-            let base = wide(item, 0).ok_or(Error::Header)?;
-            let size = wide(item, 8).ok_or(Error::Header)?;
-            if base == 0 && size == 0 {
-                break;
-            }
-            base.checked_add(size).ok_or(Error::Geometry)?;
-        }
-
-        let strings = &bytes[strings..strings_end];
-        let tree = &bytes[structure..structure_end];
+        let blob = Blob::parse(bytes)?;
         let mut p = 0;
         let mut depth = 0usize;
         let mut root_seen = false;
@@ -142,13 +208,8 @@ impl<'a> VirtBoot<'a> {
         let mut node = Node::default();
         let (mut ram, mut uart, mut clock, mut uart_clock) = (None, None, None, None);
         loop {
-            let token = word(tree, p).ok_or(Error::Tree)?;
-            p += 4;
-            match token {
-                1 => {
-                    let (name, n) =
-                        cstring(tree.get(p..).ok_or(Error::Tree)?).ok_or(Error::Tree)?;
-                    p = (p + n).next_multiple_of(4);
+            match blob.token(&mut p)? {
+                Token::Begin(name) => {
                     if depth == 0 {
                         if root_seen || !name.is_empty() {
                             return Err(Error::Tree);
@@ -176,7 +237,7 @@ impl<'a> VirtBoot<'a> {
                     }
                     depth += 1;
                 }
-                2 => {
+                Token::End => {
                     depth = depth.checked_sub(1).ok_or(Error::Tree)?;
                     if depth == 0 {
                         root_closed = true;
@@ -221,18 +282,10 @@ impl<'a> VirtBoot<'a> {
                         }
                     }
                 }
-                3 => {
+                Token::Property(name, value) => {
                     if depth == 0 {
                         return Err(Error::Tree);
                     }
-                    let len = word(tree, p).ok_or(Error::Tree)? as usize;
-                    let name = word(tree, p + 4).ok_or(Error::Tree)? as usize;
-                    let (name, _) =
-                        cstring(strings.get(name..).ok_or(Error::Tree)?).ok_or(Error::Tree)?;
-                    p += 8;
-                    let end = p.checked_add(len).ok_or(Error::Tree)?;
-                    let value = tree.get(p..end).ok_or(Error::Tree)?;
-                    p = end.next_multiple_of(4);
                     if depth == 1 {
                         if root_children {
                             return Err(Error::Tree);
@@ -285,9 +338,8 @@ impl<'a> VirtBoot<'a> {
                         return Err(Error::Profile);
                     }
                 }
-                4 => {}
-                9 if root_closed && depth == 0 && p == tree.len() => break,
-                _ => return Err(Error::Tree),
+                Token::Finish if root_closed && depth == 0 => break,
+                Token::Finish => return Err(Error::Tree),
             }
         }
         let ram = ram.ok_or(Error::Profile)?;
@@ -312,16 +364,12 @@ impl<'a> VirtBoot<'a> {
             ram,
             uart,
             uart_hz,
-            reservations: &bytes[reserved..reservations_end - 16],
+            blob,
         })
     }
 
     pub fn regions(&self) -> impl Iterator<Item = Region> + '_ {
-        core::iter::once(self.ram).chain(self.reservations.chunks_exact(16).map(|r| Region {
-            base: wide(r, 0).expect("validated address"),
-            length: wide(r, 8).expect("validated extent"),
-            kind: 2,
-        }))
+        core::iter::once(self.ram).chain(self.blob.reserved())
     }
 }
 
@@ -332,7 +380,7 @@ mod tests {
     use std::{vec, vec::Vec};
 
     #[derive(Default)]
-    struct Tree {
+    pub(super) struct Tree {
         structure: Vec<u8>,
         strings: Vec<u8>,
     }
@@ -345,16 +393,16 @@ mod tests {
             self.structure
                 .resize(self.structure.len().next_multiple_of(4), 0);
         }
-        fn begin(&mut self, name: &[u8]) {
+        pub(in crate::fdt) fn begin(&mut self, name: &[u8]) {
             self.word(1);
             self.structure.extend(name);
             self.structure.push(0);
             self.pad();
         }
-        fn end(&mut self) {
+        pub(in crate::fdt) fn end(&mut self) {
             self.word(2);
         }
-        fn prop(&mut self, name: &[u8], value: &[u8]) {
+        pub(in crate::fdt) fn prop(&mut self, name: &[u8], value: &[u8]) {
             let offset = self.strings.len() as u32;
             self.strings.extend(name);
             self.strings.push(0);
@@ -370,13 +418,16 @@ mod tests {
             pair[8..].copy_from_slice(&length.to_be_bytes());
             self.prop(b"reg", &pair);
         }
-        fn finish(mut self) -> Vec<u8> {
+        fn finish(self) -> Vec<u8> {
+            self.finish_with(0x4010_0000, 0x1000)
+        }
+        pub(in crate::fdt) fn finish_with(mut self, base: u64, length: u64) -> Vec<u8> {
             self.end();
             self.word(9);
             let mut bytes = vec![0; 40];
             // One reserved extent, then the required zero terminator.
-            bytes.extend(0x4010_0000u64.to_be_bytes());
-            bytes.extend(0x1000u64.to_be_bytes());
+            bytes.extend(base.to_be_bytes());
+            bytes.extend(length.to_be_bytes());
             bytes.extend([0; 16]);
             let structure = bytes.len() as u32;
             bytes.extend(&self.structure);

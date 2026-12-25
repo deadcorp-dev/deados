@@ -19,7 +19,7 @@ and does not authenticate the kernel or modules.
   BIOS USB keyboard support is firmware-dependent until the kernel takes over.
 - Both paths need NX and contiguous RAM below 4 GiB for each of the kernel,
   boot package and handoff. Large verification trees increase memory use.
-  ARM64 has a separate boot path.
+  ARM64 and RISC-V have separate boot paths.
 
 The standard image starts in verbose mode after five seconds. **Up** and
 **Down** pause automatic startup and wrap through the menu. Press
@@ -1574,6 +1574,66 @@ format.
 Interface references: [QEMU virt boot contract](https://www.qemu.org/docs/master/system/arm/virt.html#hardware-configuration-information-for-bare-metal-programming),
 [Devicetree Specification, flattened format](https://devicetree-specification.readthedocs.io/en/stable/flattened-format.html),
 [Arm DDI 0183G (PL011)](https://support.arm.com/documentation/ddi0183/g/).
+
+## Experimental RISC-V boot
+
+The optional RISC-V target brings up the first hart and checks physical
+memory on QEMU `virt`. It is the first step of the [RISC-V plan](RISCV.md).
+No board has run it yet.
+
+The firmware must start one hart in S-mode with paging off, the hart number
+in `a0` and the address of a version-17-compatible device tree in `a1`. The
+image can be loaded at any 2 MiB boundary in RAM and relocates itself. It
+starts with the RISC-V boot image header, so U-Boot's `booti` should accept
+the flat form.
+
+Memory comes only from the device tree:
+
+- Every enabled bank below 64 GiB is used, up to 64 banks and reservations in
+  total.
+- The kernel, the device tree, page zero, header reservations and
+  `/reserved-memory` nodes with an address are excluded. A disabled
+  reservation is still excluded.
+- An initrd is not used, and its memory counts as free.
+
+The console is the 16550 UART that `/chosen` names, directly or through an
+alias, or the first supported one if none is named. Buses with translated
+addresses and 32-bit registers are supported. Line settings stay as the
+firmware left them. If there is no usable UART, output goes to the firmware
+(SBI) console. The first two lines and all boot failures always go there.
+
+Build from the repository root in PowerShell:
+
+```powershell
+rustup target add riscv64imac-unknown-none-elf
+cargo build -p deados-kernel --release --locked --offline --target riscv64imac-unknown-none-elf --bin deados-kernel
+```
+
+Run it with QEMU's bundled OpenSBI firmware:
+
+```sh
+qemu-system-riscv64 -machine virt -m 256M -smp 1 -nographic \
+  -nodefaults -serial stdio \
+  -kernel target/riscv64imac-unknown-none-elf/release/deados-kernel
+```
+
+Boot loaders on boards need the flat image. QEMU accepts it too. The
+toolchain includes the tool that writes it:
+
+```powershell
+$tools = "$(rustc --print sysroot)/lib/rustlib/x86_64-pc-windows-msvc/bin"
+& "$tools/rust-objcopy.exe" -O binary target/riscv64imac-unknown-none-elf/release/deados-kernel target/deados-riscv64.img
+```
+
+Success is the serial checkpoint `riscv64 early boot PASS; executive
+unavailable` after a page has been allocated, written, read and released in
+each RAM bank. The hart then parks. A refused boot prints its reason. Paging,
+traps, timers, other harts, drivers and user mode are not implemented.
+
+Interface references: [RISC-V boot requirements](https://docs.kernel.org/arch/riscv/boot.html),
+[boot image header](https://docs.kernel.org/arch/riscv/boot-image-header.html),
+[Supervisor Binary Interface](https://github.com/riscv-non-isa/riscv-sbi-doc),
+[Devicetree Specification](https://devicetree-specification.readthedocs.io/en/stable/).
 
 ## AMD64 address translation and 32-bit execution
 

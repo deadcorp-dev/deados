@@ -31,5 +31,9 @@ fn panic(info: &core::panic::PanicInfo<'_>) -> ! {
     arch::stop(0x11)
 }
 
-#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[cfg(not(any(
+    target_arch = "x86_64",
+    target_arch = "aarch64",
+    target_arch = "riscv64"
+)))]
 compile_error!("DeadOS has no kernel entry for this architecture");
