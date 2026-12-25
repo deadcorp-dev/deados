@@ -1,27 +1,68 @@
-//! Four-level AMD64 table construction over exclusively borrowed inactive
-//! storage. Physical ownership and CPU activation remain outside this crate.
-//! Seal consumes every mutable table loan before hardware page walks begin.
+//! User page tables over exclusively borrowed inactive storage. Physical
+//! ownership and CPU activation remain outside this crate. Seal consumes every
+//! mutable table loan before hardware page walks begin. The owner is the same
+//! for every processor; a [`Format`] supplies its entries and address limits.
 #![no_std]
 #![forbid(unsafe_code)]
-const ADDRESS: u64 = 0x000f_ffff_ffff_f000;
-const PRESENT: u64 = 1;
-const USER: u64 = 4;
-const ACCESSED: u64 = 1 << 5;
-const NX: u64 = 1 << 63;
-// Software bits distinguish an owned no-access leaf from an unused slot,
-// and retain the requested execute-only policy on AMD64 (which has no
-// separate hardware read bit for an executable user page).
-const NO_ACCESS: u64 = 1 << 9;
-const EXECUTE_ONLY: u64 = 1 << 10;
-// A committed zero-on-first-access leaf with no physical address.
-const DEMAND_ZERO: u64 = 1 << 11;
-// The same software bit on a PRESENT user leaf marks a read-only COW alias.
-const COPY_ON_WRITE: u64 = 1 << 11;
-// Nonpresent mapped-section placeholder, distinct from private demand-zero.
-const SECTION_PENDING: u64 = 1 << 10;
-// Committed private data stored in a paging slot; the slot identity stays in
-// the address-space owner, never in a hardware-interpreted address field.
-const PAGED_OUT: u64 = DEMAND_ZERO | SECTION_PENDING;
+mod amd64;
+mod sv39;
+
+use core::fmt::Debug;
+
+pub use amd64::{Amd64, KERNEL_SLOT_FLAGS, KERNEL_SLOTS};
+pub use sv39::{KernelAccess, KernelTables, Sv39};
+
+/// The format of the processor this kernel runs on.
+#[cfg(not(target_arch = "riscv64"))]
+pub type Native = Amd64;
+#[cfg(target_arch = "riscv64")]
+pub type Native = Sv39;
+pub type KernelLinks = <Native as Format>::Links;
+/// User tables in the processor's own format.
+pub type Builder<'a, T = ()> = TableBuilder<'a, T, Native>;
+pub type Root<T = ()> = TableRoot<T, Native>;
+
+/// Entries and address limits of one hardware page-table format. Tables have
+/// 512 entries of eight bytes and the last level maps 4 KiB pages.
+pub trait Format {
+    const LEVELS: usize;
+    /// The physical page addresses that an entry can hold.
+    const ADDRESS: u64;
+    /// Exclusive end of the user range, 64 KiB below the hardware's limit.
+    const USER_END: u64;
+    const ACCESSED: u64;
+    /// Hardware-written bits of a leaf that survive a protection change.
+    const ACTIVITY: u64;
+    /// Bits that a page walk may set in an entry linking to a table.
+    const WALKED: u64;
+    /// A committed zero-on-first-access leaf with no physical address.
+    const DEMAND_ZERO: u64;
+    /// Nonpresent mapped-section placeholder, distinct from private demand-zero.
+    const SECTION_PENDING: u64;
+    /// Committed private data stored in a paging slot; the slot identity stays
+    /// in the address-space owner, never in a hardware-interpreted field.
+    const PAGED_OUT: u64 = Self::DEMAND_ZERO | Self::SECTION_PENDING;
+    /// Supervisor entries that every user root shares but never owns.
+    type Links: Copy + Debug;
+
+    fn link(table: u64) -> u64;
+    /// The next table's address, if the entry links one the user may own.
+    fn child(entry: u64) -> Result<u64, Error>;
+    fn leaf(physical: u64, protection: Protection) -> u64;
+    fn decode(entry: u64) -> Option<(u64, Protection)>;
+    /// Whether a page holds one of the shared supervisor tables.
+    fn owns(links: &Self::Links, physical: u64) -> bool;
+    fn valid(links: &Self::Links) -> bool;
+    fn overlaps(links: &Self::Links, start: u64, end: u64) -> bool;
+    /// Slots and contents of the shared entries in a user root.
+    fn supervisor(links: &Self::Links) -> impl Iterator<Item = (usize, u64)>;
+}
+
+/// Address bits below the ones that select a slot at this level.
+const fn shift<F: Format>(level: usize) -> usize {
+    12 + 9 * (F::LEVELS - 1 - level)
+}
+
 /// Fixed NT-compatible system facts page. This one read-only OS mapping has a
 /// separate API; ordinary mappings never enter its allocation unit.
 pub const SYSTEM_DATA: u64 = 0x7ffe0000;
@@ -30,27 +71,6 @@ pub const SYSTEM_DATA: u64 = 0x7ffe0000;
 pub const SYSTEM_DATA_UNIT: u64 = 0x10000;
 /// Lowest user address (the first 64 KiB stay unmapped in every profile).
 pub const USER_START: u64 = 0x10000;
-/// Supervisor PML4 slots shared by every user root: the physical-memory
-/// window, the high MMIO aperture and the kernel image.
-pub const KERNEL_SLOTS: [usize; 3] = [256, 509, 511];
-/// Exact PML4 entry flags of [`KERNEL_SLOTS`]: present, writable,
-/// supervisor. Only the kernel image slot permits instruction fetch.
-pub const KERNEL_SLOT_FLAGS: [u64; 3] = [NX | 3, NX | 3, 3];
-/// Supervisor tables that every user root links but never owns. The lower
-/// half (PML4 0..255) belongs entirely to the process.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct KernelLinks {
-    /// PDPT pages published at [`KERNEL_SLOTS`].
-    pub upper: [u64; 3],
-}
-impl KernelLinks {
-    fn contains(&self, physical: u64) -> bool {
-        self.upper.contains(&physical)
-    }
-    fn valid(&self) -> bool {
-        self.upper.iter().all(|&p| p != 0 && p & !ADDRESS == 0)
-    }
-}
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Protection {
     NoAccess,
@@ -73,17 +93,6 @@ impl Protection {
             self,
             Self::Execute | Self::ExecuteRead | Self::ExecuteReadWrite
         )
-    }
-    fn flags(self) -> u64 {
-        USER | match self {
-            Self::NoAccess => NO_ACCESS | NX,
-            Self::Read => PRESENT | NX,
-            Self::ReadWrite => PRESENT | NX | 2,
-            Self::WriteCopy => PRESENT | NX | COPY_ON_WRITE,
-            Self::Execute => PRESENT | EXECUTE_ONLY,
-            Self::ExecuteRead => PRESENT,
-            Self::ExecuteReadWrite => PRESENT | 2,
-        }
     }
     pub const fn win32(self) -> u32 {
         match self {
@@ -171,7 +180,7 @@ impl<T> Bank<T> {
     }
     fn provide(&mut self, mut page: TablePage<T>) -> Result<(), (Error, TablePage<T>)> {
         if page.physical == 0
-            || page.physical & !ADDRESS != 0
+            || page.physical & 4095 != 0
             || self.find(page.physical, false).is_some()
         {
             return Err((Error::TableAlias, page));
@@ -275,8 +284,9 @@ pub enum UserLayout {
     Compat32,
 }
 /// Exclusive end of the native user range (NT 10 x64 highest user address
-/// 0x7FFFFFFEFFFF; the last 64 KiB below 128 TiB stay unmapped).
-pub const NATIVE64_END: u64 = 0x7fff_ffff_0000;
+/// 0x7FFFFFFEFFFF; the last 64 KiB below 128 TiB stay unmapped). Processors
+/// with three-level tables have 256 GiB instead.
+pub const NATIVE64_END: u64 = Native::USER_END;
 /// Exclusive end of a 32-bit process without /LARGEADDRESSAWARE (NT 10 WoW64
 /// highest user address 0x7FFEFFFF).
 pub const COMPAT32_END: u64 = 0x7fff_0000;
@@ -313,15 +323,15 @@ impl UserLayout {
     }
 }
 #[derive(Debug)]
-pub struct Root<T = ()> {
+pub struct TableRoot<T, F: Format> {
     physical: u64,
     table_pages: usize,
     pool_pages: usize,
-    kernel: KernelLinks,
+    kernel: F::Links,
     profile: UserLayout,
     bank: Option<Bank<T>>,
 }
-impl<T> Root<T> {
+impl<T, F: Format> TableRoot<T, F> {
     pub fn physical(&self) -> u64 {
         self.physical
     }
@@ -336,7 +346,7 @@ impl<T> Root<T> {
         &mut self,
         words: &mut [[u64; 512]],
         physical: u64,
-        action: impl FnOnce(&mut Builder<'_, T>) -> R,
+        action: impl FnOnce(&mut TableBuilder<'_, T, F>) -> R,
     ) -> Result<R, Error> {
         if self.bank.is_some()
             || physical != self.physical
@@ -345,7 +355,7 @@ impl<T> Root<T> {
         {
             return Err(Error::ForeignTable);
         }
-        let mut builder = Builder {
+        let mut builder = TableBuilder {
             storage: Storage::Fixed(words),
             physical,
             used: self.table_pages,
@@ -361,10 +371,10 @@ impl<T> Root<T> {
     /// No mutable table-content reference is retained by the active root.
     pub fn edit_dynamic<R>(
         &mut self,
-        action: impl FnOnce(&mut Builder<'_, T>) -> R,
+        action: impl FnOnce(&mut TableBuilder<'_, T, F>) -> R,
     ) -> Result<R, Error> {
         let bank = self.bank.as_mut().ok_or(Error::ForeignTable)?;
-        let mut builder = Builder {
+        let mut builder = TableBuilder {
             storage: Storage::Borrowed(bank),
             physical: self.physical,
             used: self.table_pages,
@@ -385,18 +395,18 @@ impl<T> Root<T> {
     }
 }
 #[derive(Debug)]
-pub struct Builder<'a, T = ()> {
+pub struct TableBuilder<'a, T, F: Format> {
     storage: Storage<'a, T>,
     physical: u64,
     used: usize,
-    kernel: KernelLinks,
+    kernel: F::Links,
     profile: UserLayout,
 }
-impl<'a> Builder<'a, ()> {
+impl<'a, F: Format> TableBuilder<'a, (), F> {
     pub fn new(
         words: &'a mut [[u64; 512]],
         physical: u64,
-        kernel: KernelLinks,
+        kernel: F::Links,
     ) -> Result<Self, Error> {
         Self::new_fixed(words, physical, kernel)
     }
@@ -404,25 +414,25 @@ impl<'a> Builder<'a, ()> {
     pub fn new_compat32(
         words: &'a mut [[u64; 512]],
         physical: u64,
-        kernel: KernelLinks,
+        kernel: F::Links,
     ) -> Result<Self, Error> {
         Self::new_fixed_profile(words, physical, kernel, UserLayout::Compat32)
     }
 }
-impl<'a, T> Builder<'a, T> {
+impl<'a, T, F: Format> TableBuilder<'a, T, F> {
     /// Fixed contiguous storage remains available for the bootstrap/test
     /// profile. The desktop uses independently allocated physical tables.
     pub fn new_fixed(
         words: &'a mut [[u64; 512]],
         physical: u64,
-        kernel: KernelLinks,
+        kernel: F::Links,
     ) -> Result<Self, Error> {
         Self::new_fixed_profile(words, physical, kernel, UserLayout::Native64)
     }
     fn new_fixed_profile(
         words: &'a mut [[u64; 512]],
         physical: u64,
-        kernel: KernelLinks,
+        kernel: F::Links,
         profile: UserLayout,
     ) -> Result<Self, Error> {
         let length = (words.len() as u64)
@@ -431,17 +441,17 @@ impl<'a, T> Builder<'a, T> {
         let end = physical.checked_add(length).ok_or(Error::Geometry)?;
         if words.len() < 2
             || physical == 0
-            || physical & !ADDRESS != 0
-            || end > 1 << 52
-            || !kernel.valid()
-            || kernel.upper.iter().any(|p| (physical..end).contains(p))
+            || physical & !F::ADDRESS != 0
+            || end > F::ADDRESS + 4096
+            || !F::valid(&kernel)
+            || F::overlaps(&kernel, physical, end)
         {
             return Err(Error::Geometry);
         }
         words.fill([0; 512]);
-        words[0][0] = (physical + 4096) | 7;
-        for (index, slot) in KERNEL_SLOTS.iter().enumerate() {
-            words[0][*slot] = kernel.upper[index] | KERNEL_SLOT_FLAGS[index];
+        words[0][0] = F::link(physical + 4096);
+        for (slot, entry) in F::supervisor(&kernel) {
+            words[0][slot] = entry;
         }
         Ok(Self {
             storage: Storage::Fixed(words),
@@ -452,7 +462,7 @@ impl<'a, T> Builder<'a, T> {
         })
     }
     pub fn new_dynamic(
-        kernel: KernelLinks,
+        kernel: F::Links,
         io: TableIo<T>,
         pages: [TablePage<T>; 2],
     ) -> Result<Self, (Error, [TablePage<T>; 2])> {
@@ -462,7 +472,7 @@ impl<'a, T> Builder<'a, T> {
     /// starts empty apart from the root's permanent first PDPT.
     pub fn new_dynamic_for(
         profile: UserLayout,
-        kernel: KernelLinks,
+        kernel: F::Links,
         io: TableIo<T>,
         pages: [TablePage<T>; 2],
     ) -> Result<Self, (Error, [TablePage<T>; 2])> {
@@ -470,9 +480,9 @@ impl<'a, T> Builder<'a, T> {
         let pdpt = pages[1].physical;
         if root == pdpt
             || pages.iter().any(|p| {
-                p.physical == 0 || p.physical & !ADDRESS != 0 || kernel.contains(p.physical)
+                p.physical == 0 || p.physical & !F::ADDRESS != 0 || F::owns(&kernel, p.physical)
             })
-            || !kernel.valid()
+            || !F::valid(&kernel)
         {
             return Err((Error::Geometry, pages));
         }
@@ -482,9 +492,9 @@ impl<'a, T> Builder<'a, T> {
             assert!(bank.provide(page).is_ok());
             bank.activate();
         }
-        bank.write(0, 0, pdpt | 7);
-        for (index, slot) in KERNEL_SLOTS.iter().enumerate() {
-            bank.write(0, *slot, kernel.upper[index] | KERNEL_SLOT_FLAGS[index]);
+        bank.write(0, 0, F::link(pdpt));
+        for (slot, entry) in F::supervisor(&kernel) {
+            bank.write(0, slot, entry);
         }
         Ok(Self {
             storage: Storage::Owned(bank),
@@ -507,11 +517,9 @@ impl<'a, T> Builder<'a, T> {
     }
     fn validate_boot_links(&self) -> Result<(), Error> {
         if self.address(0) != self.physical
-            || self.read(0, 0) & !0x20 != self.address(1) | 7
-            || KERNEL_SLOTS.iter().enumerate().any(|(index, slot)| {
-                self.read(0, *slot) & !ACCESSED
-                    != self.kernel.upper[index] | KERNEL_SLOT_FLAGS[index]
-            })
+            || self.read(0, 0) & !F::WALKED != F::link(self.address(1))
+            || F::supervisor(&self.kernel)
+                .any(|(slot, entry)| self.read(0, slot) & !F::WALKED != entry)
         {
             return Err(Error::ForeignTable);
         }
@@ -539,7 +547,7 @@ impl<'a, T> Builder<'a, T> {
         }
     }
     pub fn provide(&mut self, page: TablePage<T>) -> Result<(), (Error, TablePage<T>)> {
-        if self.kernel.contains(page.physical) {
+        if page.physical & !F::ADDRESS != 0 || F::owns(&self.kernel, page.physical) {
             return Err((Error::TableAlias, page));
         }
         let Some(bank) = self.storage.bank_mut() else {
@@ -576,30 +584,31 @@ impl<'a, T> Builder<'a, T> {
             _ => panic!("fixed test storage"),
         }
     }
+    /// Exclusive end of the addresses this root can map.
+    fn end(&self) -> u64 {
+        self.profile.end().min(F::USER_END)
+    }
+    fn page(&self, address: u64) -> bool {
+        self.profile.page(address) && address < self.end()
+    }
+    /// Table slots from the root down; the first `F::LEVELS` are used.
     fn indices(&self, virtual_address: u64) -> Result<[usize; 4], Error> {
         // Translation may inspect the shared facts unit; only
         // map_system_data may publish a leaf in it.
         if virtual_address < self.profile.start() {
             return Err(Error::KernelRange);
         }
-        if virtual_address >= self.profile.end() {
+        if virtual_address >= self.end() {
             return Err(Error::Address);
         }
-        Ok([
-            ((virtual_address >> 39) & 511) as usize,
-            ((virtual_address >> 30) & 511) as usize,
-            ((virtual_address >> 21) & 511) as usize,
-            ((virtual_address >> 12) & 511) as usize,
-        ])
+        let mut indices = [0; 4];
+        for (level, index) in indices[..F::LEVELS].iter_mut().enumerate() {
+            *index = ((virtual_address >> shift::<F>(level)) & 511) as usize;
+        }
+        Ok(indices)
     }
     fn child(&self, entry: u64) -> Result<usize, Error> {
-        if entry & PRESENT == 0 {
-            return Err(Error::Absent);
-        }
-        if entry & (PRESENT | USER) != (PRESENT | USER) || entry & 0x80 != 0 {
-            return Err(Error::KernelRange);
-        }
-        let address = entry & ADDRESS;
+        let address = F::child(entry)?;
         if let Some(bank) = self.storage.bank() {
             return bank.find(address, true).ok_or(Error::ForeignTable);
         }
@@ -613,7 +622,7 @@ impl<'a, T> Builder<'a, T> {
         Ok(index)
     }
     fn validate_frame(&self, physical: u64) -> Result<(), Error> {
-        if physical == 0 || physical & !ADDRESS != 0 {
+        if physical == 0 || physical & !F::ADDRESS != 0 {
             return Err(Error::Address);
         }
         let aliases = match &self.storage {
@@ -622,7 +631,7 @@ impl<'a, T> Builder<'a, T> {
             }
             _ => self.storage.bank().unwrap().find(physical, false).is_some(),
         };
-        if aliases || self.kernel.contains(physical) {
+        if aliases || F::owns(&self.kernel, physical) {
             return Err(Error::TableAlias);
         }
         Ok(())
@@ -634,13 +643,13 @@ impl<'a, T> Builder<'a, T> {
         protection: Protection,
     ) -> Result<(), Error> {
         self.validate_frame(physical)?;
-        self.map_leaf(virtual_address, physical | protection.flags())
+        self.map_leaf(virtual_address, F::leaf(physical, protection))
     }
     fn map_leaf(&mut self, virtual_address: u64, value: u64) -> Result<(), Error> {
         if virtual_address < self.profile.start() {
             return Err(Error::KernelRange);
         }
-        if !self.profile.page(virtual_address) {
+        if !self.page(virtual_address) {
             return Err(Error::Address);
         }
         self.map_leaf_at(virtual_address, value)
@@ -650,7 +659,7 @@ impl<'a, T> Builder<'a, T> {
         // Inspect the entire path and its capacity before publishing any links.
         let mut table = 0;
         let mut missing = None;
-        for (level, slot) in indices[..3].iter().enumerate() {
+        for (level, slot) in indices[..F::LEVELS - 1].iter().enumerate() {
             let entry = self.read(table, *slot);
             if entry == 0 {
                 missing = Some((table, level));
@@ -659,21 +668,21 @@ impl<'a, T> Builder<'a, T> {
             table = self.child(entry)?;
         }
         if let Some((_, level)) = missing {
-            if 3 - level > self.available_tables() {
+            if F::LEVELS - 1 - level > self.available_tables() {
                 return Err(Error::Storage);
             }
-        } else if self.read(table, indices[3]) != 0 {
+        } else if self.read(table, indices[F::LEVELS - 1]) != 0 {
             return Err(Error::AlreadyMapped);
         }
         if let Some((mut parent, level)) = missing {
-            for slot in &indices[level..3] {
+            for slot in &indices[level..F::LEVELS - 1] {
                 let next = self.activate_table();
-                self.write(parent, *slot, self.address(next) | 7);
+                self.write(parent, *slot, F::link(self.address(next)));
                 parent = next;
             }
             table = parent;
         }
-        self.write(table, indices[3], value);
+        self.write(table, indices[F::LEVELS - 1], value);
         Ok(())
     }
     /// Preflight a contiguous reservation's intermediate tables. Missing
@@ -681,7 +690,7 @@ impl<'a, T> Builder<'a, T> {
     pub fn required_tables(&self, start: u64, end: u64) -> Result<usize, Error> {
         if start < self.profile.start()
             || start >= end
-            || end > self.profile.end()
+            || end > self.end()
             || start & 4095 != 0
             || end & 4095 != 0
         {
@@ -695,11 +704,11 @@ impl<'a, T> Builder<'a, T> {
             let address = (prefix << 21).max(start);
             let indices = self.indices(address)?;
             let mut table = 0;
-            for (level, slot) in indices[..3].iter().enumerate() {
+            for (level, slot) in indices[..F::LEVELS - 1].iter().enumerate() {
                 let entry = self.read(table, *slot);
                 if entry == 0 {
-                    for missing in level..3 {
-                        let prefix = address >> [39, 30, 21][missing];
+                    for missing in level..F::LEVELS - 1 {
+                        let prefix = address >> shift::<F>(missing);
                         if last[missing] != prefix {
                             last[missing] = prefix;
                             needed += 1;
@@ -724,15 +733,16 @@ impl<'a, T> Builder<'a, T> {
         }
         let indices = self.indices(address).expect("validated user address");
         let mut path = [0usize; 4];
-        for level in 0..3 {
+        for level in 0..F::LEVELS - 1 {
             path[level + 1] = self
                 .child(self.read(path[level], indices[level]))
                 .expect("validated leaf path");
         }
-        for level in (1..4).rev() {
+        for level in (1..F::LEVELS).rev() {
             let child = path[level];
-            // Root and its first PDPT are permanent until retirement. Other tables survive any nonzero leaf, including
-            // software-only pending/no-access entries.
+            // The root and its first child are permanent until retirement.
+            // Other tables survive any nonzero leaf, including software-only
+            // pending/no-access entries.
             if child <= 1 || !self.storage.bank().unwrap().empty(child) {
                 break;
             }
@@ -744,10 +754,10 @@ impl<'a, T> Builder<'a, T> {
     fn leaf_index(&self, address: u64) -> Result<(usize, usize), Error> {
         let indices = self.indices(address)?;
         let mut table = 0;
-        for slot in &indices[..3] {
+        for slot in &indices[..F::LEVELS - 1] {
             table = self.child(self.read(table, *slot))?;
         }
-        Ok((table, indices[3]))
+        Ok((table, indices[F::LEVELS - 1]))
     }
     pub fn vacant(&self, address: u64) -> Result<bool, Error> {
         match self.leaf_index(address) {
@@ -757,11 +767,11 @@ impl<'a, T> Builder<'a, T> {
         }
     }
     pub fn reserve_demand(&mut self, address: u64) -> Result<(), Error> {
-        self.map_leaf(address, DEMAND_ZERO)
+        self.map_leaf(address, F::DEMAND_ZERO)
     }
     pub fn is_demand(&self, address: u64) -> bool {
         self.leaf_index(address)
-            .is_ok_and(|(table, slot)| self.read(table, slot) == DEMAND_ZERO)
+            .is_ok_and(|(table, slot)| self.read(table, slot) == F::DEMAND_ZERO)
     }
     pub fn materialize(
         &mut self,
@@ -770,22 +780,22 @@ impl<'a, T> Builder<'a, T> {
         protection: Protection,
     ) -> Result<(), Error> {
         self.validate_frame(physical)?;
-        if !self.profile.page(address) {
+        if !self.page(address) {
             return Err(Error::Address);
         }
         let (table, slot) = self.leaf_index(address)?;
-        if self.read(table, slot) != DEMAND_ZERO {
+        if self.read(table, slot) != F::DEMAND_ZERO {
             return Err(Error::Absent);
         }
-        self.write(table, slot, physical | protection.flags());
+        self.write(table, slot, F::leaf(physical, protection));
         Ok(())
     }
     pub fn clear_demand(&mut self, address: u64) -> Result<(), Error> {
-        if !self.profile.page(address) {
+        if !self.page(address) {
             return Err(Error::Address);
         }
         let (table, slot) = self.leaf_index(address)?;
-        if self.read(table, slot) != DEMAND_ZERO {
+        if self.read(table, slot) != F::DEMAND_ZERO {
             return Err(Error::Absent);
         }
         self.write(table, slot, 0);
@@ -794,7 +804,7 @@ impl<'a, T> Builder<'a, T> {
     }
     pub fn is_paged_out(&self, address: u64) -> bool {
         self.leaf_index(address)
-            .is_ok_and(|(table, slot)| self.read(table, slot) == PAGED_OUT)
+            .is_ok_and(|(table, slot)| self.read(table, slot) == F::PAGED_OUT)
     }
     pub fn page_out_private(
         &mut self,
@@ -802,7 +812,7 @@ impl<'a, T> Builder<'a, T> {
         expected: u64,
         protection: Protection,
     ) -> Result<(), Error> {
-        if !self.profile.page(address) || protection == Protection::WriteCopy {
+        if !self.page(address) || protection == Protection::WriteCopy {
             return Err(Error::Address);
         }
         let old = self.translate(address)?;
@@ -810,7 +820,7 @@ impl<'a, T> Builder<'a, T> {
             return Err(Error::AlreadyMapped);
         }
         let (table, slot) = self.leaf_index(address)?;
-        self.write(table, slot, PAGED_OUT);
+        self.write(table, slot, F::PAGED_OUT);
         Ok(())
     }
     pub fn page_in_private(
@@ -820,22 +830,22 @@ impl<'a, T> Builder<'a, T> {
         protection: Protection,
     ) -> Result<(), Error> {
         self.validate_frame(physical)?;
-        if !self.profile.page(address) || protection == Protection::WriteCopy {
+        if !self.page(address) || protection == Protection::WriteCopy {
             return Err(Error::Address);
         }
         let (table, slot) = self.leaf_index(address)?;
-        if self.read(table, slot) != PAGED_OUT {
+        if self.read(table, slot) != F::PAGED_OUT {
             return Err(Error::Absent);
         }
-        self.write(table, slot, physical | protection.flags());
+        self.write(table, slot, F::leaf(physical, protection));
         Ok(())
     }
     pub fn clear_paged_out(&mut self, address: u64) -> Result<(), Error> {
-        if !self.profile.page(address) {
+        if !self.page(address) {
             return Err(Error::Address);
         }
         let (table, slot) = self.leaf_index(address)?;
-        if self.read(table, slot) != PAGED_OUT {
+        if self.read(table, slot) != F::PAGED_OUT {
             return Err(Error::Absent);
         }
         self.write(table, slot, 0);
@@ -843,11 +853,11 @@ impl<'a, T> Builder<'a, T> {
         Ok(())
     }
     pub fn reserve_section(&mut self, address: u64) -> Result<(), Error> {
-        self.map_leaf(address, SECTION_PENDING)
+        self.map_leaf(address, F::SECTION_PENDING)
     }
     pub fn is_section_pending(&self, address: u64) -> bool {
         self.leaf_index(address)
-            .is_ok_and(|(table, slot)| self.read(table, slot) == SECTION_PENDING)
+            .is_ok_and(|(table, slot)| self.read(table, slot) == F::SECTION_PENDING)
     }
     pub fn attach_section(
         &mut self,
@@ -856,14 +866,14 @@ impl<'a, T> Builder<'a, T> {
         protection: Protection,
     ) -> Result<(), Error> {
         self.validate_frame(physical)?;
-        if !self.profile.page(address) {
+        if !self.page(address) {
             return Err(Error::Address);
         }
         let (table, slot) = self.leaf_index(address)?;
-        if self.read(table, slot) != SECTION_PENDING {
+        if self.read(table, slot) != F::SECTION_PENDING {
             return Err(Error::Absent);
         }
-        self.write(table, slot, physical | protection.flags());
+        self.write(table, slot, F::leaf(physical, protection));
         Ok(())
     }
     /// Remove a retained section alias without discarding its committed
@@ -874,7 +884,7 @@ impl<'a, T> Builder<'a, T> {
         expected: u64,
         protection: Protection,
     ) -> Result<(), Error> {
-        if !self.profile.page(address) {
+        if !self.page(address) {
             return Err(Error::Address);
         }
         if !matches!(
@@ -893,7 +903,7 @@ impl<'a, T> Builder<'a, T> {
         expected: u64,
         protection: Protection,
     ) -> Result<(), Error> {
-        if !self.profile.page(address) {
+        if !self.page(address) {
             return Err(Error::Address);
         }
         if !matches!(protection, Protection::Read | Protection::ExecuteRead) {
@@ -912,13 +922,13 @@ impl<'a, T> Builder<'a, T> {
             return Err(Error::AlreadyMapped);
         }
         let (table, slot) = self.leaf_index(address)?;
-        self.write(table, slot, SECTION_PENDING);
+        self.write(table, slot, F::SECTION_PENDING);
         Ok(())
     }
     /// Detach a clean COW initializer, restoring the private-demand marker.
     /// The address-space owner retains the charge and verifies provenance.
     pub fn detach_image_copy(&mut self, address: u64, expected: u64) -> Result<(), Error> {
-        if !self.profile.page(address) {
+        if !self.page(address) {
             return Err(Error::Address);
         }
         let old = self.translate(address)?;
@@ -926,7 +936,7 @@ impl<'a, T> Builder<'a, T> {
             return Err(Error::AlreadyMapped);
         }
         let (table, slot) = self.leaf_index(address)?;
-        self.write(table, slot, DEMAND_ZERO);
+        self.write(table, slot, F::DEMAND_ZERO);
         Ok(())
     }
     pub fn sample_image_accessed(
@@ -935,7 +945,7 @@ impl<'a, T> Builder<'a, T> {
         expected: u64,
         protection: Protection,
     ) -> Result<bool, Error> {
-        if !self.profile.page(address) {
+        if !self.page(address) {
             return Err(Error::Address);
         }
         if !matches!(
@@ -955,7 +965,7 @@ impl<'a, T> Builder<'a, T> {
         expected: u64,
         protection: Protection,
     ) -> Result<bool, Error> {
-        if !self.profile.page(address) {
+        if !self.page(address) {
             return Err(Error::Address);
         }
         if !matches!(
@@ -974,7 +984,7 @@ impl<'a, T> Builder<'a, T> {
         expected: u64,
         protection: Protection,
     ) -> Result<bool, Error> {
-        if !self.profile.page(address) || protection == Protection::WriteCopy {
+        if !self.page(address) || protection == Protection::WriteCopy {
             return Err(Error::Address);
         }
         self.sample_accessed(address, expected, protection)
@@ -991,16 +1001,16 @@ impl<'a, T> Builder<'a, T> {
         }
         let (table, slot) = self.leaf_index(address)?;
         let entry = self.read(table, slot);
-        let accessed = entry & ACCESSED != 0;
-        self.write(table, slot, entry & !ACCESSED);
+        let accessed = entry & F::ACCESSED != 0;
+        self.write(table, slot, entry & !F::ACCESSED);
         Ok(accessed)
     }
     pub fn clear_section(&mut self, address: u64) -> Result<(), Error> {
-        if !self.profile.page(address) {
+        if !self.page(address) {
             return Err(Error::Address);
         }
         let (table, slot) = self.leaf_index(address)?;
-        if self.read(table, slot) != SECTION_PENDING {
+        if self.read(table, slot) != F::SECTION_PENDING {
             return Err(Error::Absent);
         }
         self.write(table, slot, 0);
@@ -1010,37 +1020,19 @@ impl<'a, T> Builder<'a, T> {
     /// Map the read-only facts page, the one leaf in the system-owned unit.
     pub fn map_system_data(&mut self, physical: u64) -> Result<(), Error> {
         self.validate_frame(physical)?;
-        self.map_leaf_at(SYSTEM_DATA, physical | Protection::Read.flags())
+        self.map_leaf_at(SYSTEM_DATA, F::leaf(physical, Protection::Read))
     }
     pub fn translate(&self, virtual_address: u64) -> Result<Translation, Error> {
         let indices = self.indices(virtual_address)?;
         let mut table = 0;
-        for slot in &indices[..3] {
+        for slot in &indices[..F::LEVELS - 1] {
             table = self.child(self.read(table, *slot))?;
         }
-        let entry = self.read(table, indices[3]);
-        if entry & USER == 0 || entry & (PRESENT | NO_ACCESS) == 0 {
-            return Err(Error::Absent);
-        }
+        let entry = self.read(table, indices[F::LEVELS - 1]);
+        let (frame, protection) = F::decode(entry).ok_or(Error::Absent)?;
         Ok(Translation {
-            physical: (entry & ADDRESS) + (virtual_address & 4095),
-            protection: if entry & PRESENT == 0 {
-                Protection::NoAccess
-            } else if entry & NX == 0 {
-                if entry & 2 != 0 {
-                    Protection::ExecuteReadWrite
-                } else if entry & EXECUTE_ONLY != 0 {
-                    Protection::Execute
-                } else {
-                    Protection::ExecuteRead
-                }
-            } else if entry & 2 != 0 {
-                Protection::ReadWrite
-            } else if entry & COPY_ON_WRITE != 0 {
-                Protection::WriteCopy
-            } else {
-                Protection::Read
-            },
+            physical: frame + (virtual_address & 4095),
+            protection,
         })
     }
     /// Replace a checked read-only COW alias with its newly owned private
@@ -1064,7 +1056,7 @@ impl<'a, T> Builder<'a, T> {
         after: Protection,
     ) -> Result<(), Error> {
         self.validate_frame(physical)?;
-        if !self.profile.page(address) || physical == expected {
+        if !self.page(address) || physical == expected {
             return Err(Error::Address);
         }
         let old = self.translate(address)?;
@@ -1072,7 +1064,7 @@ impl<'a, T> Builder<'a, T> {
             return Err(Error::AlreadyMapped);
         }
         let (table, slot) = self.leaf_index(address)?;
-        self.write(table, slot, physical | after.flags());
+        self.write(table, slot, F::leaf(physical, after));
         Ok(())
     }
 
@@ -1085,21 +1077,21 @@ impl<'a, T> Builder<'a, T> {
         if virtual_address < self.profile.start() {
             return Err(Error::KernelRange);
         }
-        if !self.profile.page(virtual_address) {
+        if !self.page(virtual_address) {
             return Err(Error::Address);
         }
         let old = self.translate(virtual_address)?;
         let indices = self.indices(virtual_address)?;
         let mut table = 0;
-        for slot in &indices[..3] {
+        for slot in &indices[..F::LEVELS - 1] {
             table = self.child(self.read(table, *slot))?;
         }
         // Retain the PFN and hardware accessed/dirty information.
-        let leaf = self.read(table, indices[3]);
+        let leaf = self.read(table, indices[F::LEVELS - 1]);
         self.write(
             table,
-            indices[3],
-            old.physical | protection.flags() | (leaf & 0x60),
+            indices[F::LEVELS - 1],
+            F::leaf(old.physical, protection) | (leaf & F::ACTIVITY),
         );
         Ok(old.protection)
     }
@@ -1107,26 +1099,26 @@ impl<'a, T> Builder<'a, T> {
         if virtual_address < self.profile.start() {
             return Err(Error::KernelRange);
         }
-        if !self.profile.page(virtual_address) {
+        if !self.page(virtual_address) {
             return Err(Error::Address);
         }
         let translated = self.translate(virtual_address)?;
         let indices = self.indices(virtual_address)?;
         let mut table = 0;
-        for slot in &indices[..3] {
+        for slot in &indices[..F::LEVELS - 1] {
             table = self.child(self.read(table, *slot))?;
         }
-        self.write(table, indices[3], 0);
+        self.write(table, indices[F::LEVELS - 1], 0);
         self.reclaim_path(virtual_address);
         Ok(translated)
     }
-    pub fn seal(self) -> Root<T> {
+    pub fn seal(self) -> TableRoot<T, F> {
         let (pool_pages, bank) = match self.storage {
             Storage::Fixed(w) => (w.len(), None),
             Storage::Owned(b) => (0, Some(b)),
             Storage::Borrowed(_) => unreachable!("cannot seal an editor"),
         };
-        Root {
+        TableRoot {
             physical: self.physical,
             table_pages: self.used,
             pool_pages,
@@ -1583,7 +1575,10 @@ mod tests {
         assert_eq!(builder.fixed_words(), &before[..]);
         assert_eq!(builder.used, 2);
     }
-    use super::*;
+    use super::{
+        amd64::{ACCESSED, ADDRESS, NX, PRESENT, USER},
+        *,
+    };
     const KERNEL: KernelLinks = KernelLinks {
         upper: [0x204000, 0x205000, 0x206000],
     };
