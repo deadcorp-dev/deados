@@ -55,9 +55,14 @@ impl FramePool {
         if self.available == 0 {
             return None;
         }
-        let index = (0..RESIDENT_SLOTS)
-            .map(|n| (self.hint + n) % RESIDENT_SLOTS)
-            .find(|&i| self.frames[i].is_none())?;
+        let hint = self.hint.min(RESIDENT_SLOTS);
+        let index = if hint < RESIDENT_SLOTS && self.frames[hint].is_none() {
+            hint
+        } else if let Some(off) = self.frames[hint..].iter().position(Option::is_none) {
+            hint + off
+        } else {
+            self.frames[..hint].iter().position(Option::is_none)?
+        };
         let frame = memory.allocate().ok()?;
         if Physical.initialize(frame.address(), prefix).is_err() {
             memory.release(frame).expect("unpublished cache frame");
@@ -65,7 +70,11 @@ impl FramePool {
         }
         self.frames[index] = Some(frame);
         self.available -= 1;
-        self.hint = (index + 1) % RESIDENT_SLOTS;
+        self.hint = if index + 1 == RESIDENT_SLOTS {
+            0
+        } else {
+            index + 1
+        };
         Some((index + 1) as u16)
     }
     fn release(&mut self, slot: u16, memory: &mut PhysicalMemory<'_>) {
@@ -261,7 +270,9 @@ impl Record {
         let pages = self.resident;
         if pages != 0 {
             for i in 0..self.frames().len() {
-                self.remove(pool, i, memory);
+                if self.remove(pool, i, memory) && self.resident == 0 {
+                    break;
+                }
             }
         }
         pages

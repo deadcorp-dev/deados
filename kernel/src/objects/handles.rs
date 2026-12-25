@@ -29,6 +29,8 @@ struct Entry {
 }
 #[derive(Debug)]
 pub struct HandleTable<const N: usize> {
+    len: usize,
+    first_free: usize,
     entries: [Option<Entry>; N],
 }
 impl<const N: usize> Default for HandleTable<N> {
@@ -41,8 +43,11 @@ impl<const N: usize> HandleTable<N> {
         assert!(N < (u32::MAX as usize) / 4);
         Self {
             entries: core::array::from_fn(|_| None),
+            len: 0,
+            first_free: 0,
         }
     }
+    #[inline]
     fn slot(&self, handle: Handle) -> Result<usize, Error> {
         if handle.0 == 0 || handle.0 & 3 != 0 {
             return Err(Error::InvalidHandle);
@@ -53,11 +58,48 @@ impl<const N: usize> HandleTable<N> {
         }
         Ok(index)
     }
-    fn vacant(&self) -> Result<usize, Error> {
+    #[inline]
+    fn entry(&self, handle: Handle) -> Result<&Entry, Error> {
+        if handle.0 == 0 || handle.0 & 3 != 0 {
+            return Err(Error::InvalidHandle);
+        }
+        let index = (handle.0 / 4 - 1) as usize;
         self.entries
+            .get(index)
+            .and_then(|v| v.as_ref())
+            .ok_or(Error::InvalidHandle)
+    }
+    #[inline]
+    fn entry_mut(&mut self, handle: Handle) -> Result<&mut Entry, Error> {
+        if handle.0 == 0 || handle.0 & 3 != 0 {
+            return Err(Error::InvalidHandle);
+        }
+        let index = (handle.0 / 4 - 1) as usize;
+        self.entries
+            .get_mut(index)
+            .and_then(|v| v.as_mut())
+            .ok_or(Error::InvalidHandle)
+    }
+    #[inline]
+    fn vacant(&self) -> Result<usize, Error> {
+        if self.len == N {
+            return Err(Error::Capacity);
+        }
+        let start = self.first_free;
+        if start < N && self.entries[start].is_none() {
+            return Ok(start);
+        }
+        self.entries[start..]
             .iter()
             .position(|v| v.is_none())
+            .map(|off| start + off)
             .ok_or(Error::Capacity)
+    }
+    #[inline]
+    fn insert_vacant(&mut self, index: usize, entry: Entry) {
+        self.entries[index] = Some(entry);
+        self.len += 1;
+        self.first_free = index + 1;
     }
     pub fn open<T: Secured, const O: usize, const G: usize>(
         &mut self,
@@ -79,11 +121,14 @@ impl<const N: usize> HandleTable<N> {
         )
         .map_err(Error::Security)?;
         let reference = objects.retain(reference)?;
-        self.entries[index] = Some(Entry {
-            reference,
-            access: grant.mask(),
-            flags,
-        });
+        self.insert_vacant(
+            index,
+            Entry {
+                reference,
+                access: grant.mask(),
+                flags,
+            },
+        );
         Ok(Handle((index as u32 + 1) * 4))
     }
     /// Install the creator's initial handle to a newly constructed object.
@@ -96,41 +141,39 @@ impl<const N: usize> HandleTable<N> {
     ) -> Result<Handle, Error> {
         let index = self.vacant()?;
         let access = objects.inspect(reference)?.valid_access();
-        self.entries[index] = Some(Entry {
-            reference: objects.retain(reference)?,
-            access,
-            flags: HandleFlags::default(),
-        });
+        let retained = objects.retain(reference)?;
+        self.insert_vacant(
+            index,
+            Entry {
+                reference: retained,
+                access,
+                flags: HandleFlags::default(),
+            },
+        );
         Ok(Handle((index as u32 + 1) * 4))
     }
     pub fn reference(&self, handle: Handle, required: u32) -> Result<&Reference, Error> {
-        let entry = self.entries[self.slot(handle)?]
-            .as_ref()
-            .expect("live handle");
+        let entry = self.entry(handle)?;
         if required & !entry.access != 0 {
             return Err(Error::AccessDenied);
         }
         Ok(&entry.reference)
     }
     pub fn count_references(&self, reference: &Reference) -> u32 {
+        if self.len == 0 {
+            return 0;
+        }
         self.entries.iter().flatten().filter(|e| &e.reference == reference).count() as u32
     }
     pub fn granted_access(&self, handle: Handle) -> Result<u32, Error> {
-        Ok(self.entries[self.slot(handle)?]
-            .as_ref()
-            .expect("live handle")
-            .access)
+        Ok(self.entry(handle)?.access)
     }
     pub fn set_flags(&mut self, handle: Handle, flags: HandleFlags) -> Result<(), Error> {
-        let index = self.slot(handle)?;
-        self.entries[index].as_mut().expect("live handle").flags = flags;
+        self.entry_mut(handle)?.flags = flags;
         Ok(())
     }
     pub fn flags(&self, handle: Handle) -> Result<HandleFlags, Error> {
-        Ok(self.entries[self.slot(handle)?]
-            .as_ref()
-            .expect("live handle")
-            .flags)
+        Ok(self.entry(handle)?.flags)
     }
 
     pub fn inheritable(&self) -> impl Iterator<Item = Handle> + '_ {
@@ -173,6 +216,10 @@ impl<const N: usize> HandleTable<N> {
             source.access,
             source.flags,
         )?);
+        target.len += 1;
+        if index == target.first_free {
+            target.first_free = index + 1;
+        }
         Ok(handle)
     }
 
@@ -184,14 +231,13 @@ impl<const N: usize> HandleTable<N> {
         desired: u32,
         flags: HandleFlags,
     ) -> Result<Handle, Error> {
-        let source = self.entries[self.slot(handle)?]
-            .as_ref()
-            .expect("live handle");
+        let source = self.entry(handle)?;
         if desired & !source.access != 0 {
             return Err(Error::AccessDenied);
         }
         let index = target.vacant()?;
-        target.entries[index] = Some(Self::duplicate_entry(source, objects, desired, flags)?);
+        let entry = Self::duplicate_entry(source, objects, desired, flags)?;
+        target.insert_vacant(index, entry);
         Ok(Handle((index as u32 + 1) * 4))
     }
 
@@ -216,7 +262,8 @@ impl<const N: usize> HandleTable<N> {
         }
         let index = self.vacant()?;
         let source = self.entries[slot].as_ref().expect("live handle");
-        self.entries[index] = Some(Self::duplicate_entry(source, objects, desired, flags)?);
+        let entry = Self::duplicate_entry(source, objects, desired, flags)?;
+        self.insert_vacant(index, entry);
         Ok(Handle((index as u32 + 1) * 4))
     }
     pub fn close<T, const O: usize>(
@@ -232,23 +279,35 @@ impl<const N: usize> HandleTable<N> {
         objects.inspect(&entry.reference)?;
         let entry = self.entries[index].take().expect("validated handle");
         match objects.release(entry.reference) {
-            Ok(value) => Ok(value),
+            Ok(value) => {
+                self.len -= 1;
+                if index < self.first_free {
+                    self.first_free = index;
+                }
+                Ok(value)
+            }
             Err((error, reference)) => {
                 self.entries[index] = Some(Entry { reference, ..entry });
                 Err(error)
             }
         }
     }
+    #[inline]
     pub fn len(&self) -> usize {
-        self.entries.iter().filter(|v| v.is_some()).count()
+        self.len
     }
+    #[inline]
     pub fn available(&self) -> usize {
-        N - self.len()
+        N - self.len
     }
+    #[inline]
     pub fn is_empty(&self) -> bool {
-        self.len() == 0
+        self.len == 0
     }
     pub fn first(&self) -> Option<Handle> {
+        if self.len == 0 {
+            return None;
+        }
         self.entries
             .iter()
             .position(|v| v.is_some())

@@ -32,6 +32,8 @@ struct Slot<T> {
 #[derive(Debug)]
 pub struct ObjectStore<T, const N: usize> {
     domain: u64,
+    first_free: usize,
+    live_objects: usize,
     slots: [Slot<T>; N],
 }
 impl<T, const N: usize> ObjectStore<T, N> {
@@ -57,6 +59,8 @@ impl<T, const N: usize> ObjectStore<T, N> {
     pub const fn empty() -> Self {
         Self {
             domain: 0,
+            first_free: 0,
+            live_objects: 0,
             slots: [const {
                 Slot {
                     value: None,
@@ -67,11 +71,17 @@ impl<T, const N: usize> ObjectStore<T, N> {
         }
     }
 
+    pub fn initialize(&mut self) -> Result<(), Error> {
+        if self.domain == 0 {
+            self.domain = Self::next_domain()?;
+        }
+        Ok(())
+    }
+
     pub fn new() -> Result<Self, Error> {
-        Ok(Self {
-            domain: Self::next_domain()?,
-            ..Self::empty()
-        })
+        let mut store = Self::empty();
+        store.domain = Self::next_domain()?;
+        Ok(store)
     }
 
     pub fn create(&mut self, value: T) -> Result<Reference, (Error, T)> {
@@ -81,28 +91,54 @@ impl<T, const N: usize> ObjectStore<T, N> {
                 Err(error) => return Err((error, value)),
             };
         }
-        let Some((index, slot)) = self
-            .slots
-            .iter_mut()
-            .enumerate()
-            .find(|(_, s)| s.value.is_none() && s.generation != u32::MAX)
-        else {
+        if self.live_objects == N {
             return Err((Error::Capacity, value));
+        }
+        let start = self.first_free;
+        let index = if start < N
+            && self.slots[start].value.is_none()
+            && self.slots[start].generation != u32::MAX
+        {
+            start
+        } else {
+            let Some(off) = self.slots[start..]
+                .iter()
+                .position(|s| s.value.is_none() && s.generation != u32::MAX)
+            else {
+                return Err((Error::Capacity, value));
+            };
+            start + off
         };
+        let slot = &mut self.slots[index];
         slot.generation += 1;
         slot.references = 1;
         slot.value = Some(value);
+        let generation = slot.generation;
+        self.live_objects += 1;
+        self.first_free = index + 1;
         Ok(Reference {
             domain: self.domain,
             slot: index,
-            generation: slot.generation,
+            generation,
         })
     }
+    #[inline]
     fn slot(&self, reference: &Reference) -> Result<&Slot<T>, Error> {
         if reference.domain != self.domain {
             return Err(Error::ForeignOwner);
         }
         let slot = self.slots.get(reference.slot).ok_or(Error::Stale)?;
+        if slot.generation != reference.generation || slot.value.is_none() || slot.references == 0 {
+            return Err(Error::Stale);
+        }
+        Ok(slot)
+    }
+    #[inline]
+    fn slot_mut(&mut self, reference: &Reference) -> Result<&mut Slot<T>, Error> {
+        if reference.domain != self.domain {
+            return Err(Error::ForeignOwner);
+        }
+        let slot = self.slots.get_mut(reference.slot).ok_or(Error::Stale)?;
         if slot.generation != reference.generation || slot.value.is_none() || slot.references == 0 {
             return Err(Error::Stale);
         }
@@ -115,19 +151,18 @@ impl<T, const N: usize> ObjectStore<T, N> {
         Ok(self.slot(reference)?.value.as_ref().expect("live object"))
     }
     pub fn inspect_mut(&mut self, reference: &Reference) -> Result<&mut T, Error> {
-        self.slot(reference)?;
-        Ok(self.slots[reference.slot]
+        Ok(self
+            .slot_mut(reference)?
             .value
             .as_mut()
             .expect("live object"))
     }
     pub fn retain(&mut self, reference: &Reference) -> Result<Reference, Error> {
-        let count = self
-            .slot(reference)?
+        let slot = self.slot_mut(reference)?;
+        slot.references = slot
             .references
             .checked_add(1)
             .ok_or(Error::CounterExhausted)?;
-        self.slots[reference.slot].references = count;
         Ok(Reference {
             domain: reference.domain,
             slot: reference.slot,
@@ -135,21 +170,32 @@ impl<T, const N: usize> ObjectStore<T, N> {
         })
     }
     pub fn release(&mut self, reference: Reference) -> Result<Option<T>, (Error, Reference)> {
-        if let Err(error) = self.slot(&reference) {
-            return Err((error, reference));
+        let (taken, retired_generation) = {
+            let slot = match self.slot_mut(&reference) {
+                Ok(slot) => slot,
+                Err(error) => return Err((error, reference)),
+            };
+            slot.references -= 1;
+            if slot.references == 0 {
+                (slot.value.take(), slot.generation)
+            } else {
+                return Ok(None);
+            }
+        };
+        self.live_objects -= 1;
+        if retired_generation != u32::MAX && reference.slot < self.first_free {
+            self.first_free = reference.slot;
         }
-        let slot = &mut self.slots[reference.slot];
-        slot.references -= 1;
-        Ok(if slot.references == 0 {
-            slot.value.take()
-        } else {
-            None
-        })
+        Ok(taken)
     }
     pub fn statistics(&self) -> Statistics {
         Statistics {
-            objects: self.slots.iter().filter(|s| s.value.is_some()).count(),
-            references: self.slots.iter().map(|s| s.references as usize).sum(),
+            objects: self.live_objects,
+            references: if self.live_objects == 0 {
+                0
+            } else {
+                self.slots.iter().map(|s| s.references as usize).sum()
+            },
         }
     }
     pub fn bodies(&self) -> impl Iterator<Item = &T> {
@@ -164,6 +210,9 @@ impl<T, const N: usize> ObjectStore<T, N> {
         &mut self,
         predicate: impl Fn(&T) -> bool,
     ) -> Result<Option<Reference>, Error> {
+        if self.live_objects == 0 {
+            return Ok(None);
+        }
         let Some((index, slot)) = self
             .slots
             .iter_mut()

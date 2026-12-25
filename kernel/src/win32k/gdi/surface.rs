@@ -128,6 +128,9 @@ impl Pixels for Surface<'_> {
     fn solid(&mut self, rect: Rect, color: u32) -> usize {
         self.fill(rect, color)
     }
+    fn write_row(&mut self, x: u32, y: u32, pixels: &[u32]) {
+        Surface::write_row(self, x, y, pixels);
+    }
 }
 pub fn fill_rect(surface: &mut impl Pixels, rect: Rect, bgrx: u32) -> usize {
     surface.solid(rect, bgrx)

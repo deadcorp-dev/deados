@@ -445,11 +445,13 @@ static mut WORLD: MaybeUninit<World> = MaybeUninit::uninit();
 macro_rules! boot_store {
     ($object:ty, $capacity:expr) => {{
         type Store = ObjectStore<$object, $capacity>;
-        static mut STORAGE: MaybeUninit<Store> = MaybeUninit::uninit();
+        static mut STORAGE: Store = Store::empty();
         #[inline(never)]
         unsafe fn initialize() -> &'static mut Store {
             // SAFETY: the boot CPU enters run exactly once, before dispatch.
-            unsafe { (&mut *(&raw mut STORAGE)).write(Store::new().unwrap()) }
+            let store = unsafe { &mut *(&raw mut STORAGE) };
+            store.initialize().unwrap();
+            store
         }
         unsafe { initialize() }
     }};

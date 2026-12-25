@@ -117,6 +117,26 @@ impl<'a> Surface<'a> {
         };
         self.bytes[at..at + 4].copy_from_slice(&result.to_le_bytes());
     }
+    pub fn write_row(&mut self, x: u32, y: u32, pixels: &[u32]) {
+        if y >= self.layout.height || x >= self.layout.width || pixels.is_empty() {
+            return;
+        }
+        let count = pixels.len().min((self.layout.width - x) as usize);
+        let at = self.layout.at(x as usize, y as usize);
+        let (dst, _) = self.bytes[at..at + count * 4].as_chunks_mut::<4>();
+        match self.layout.format {
+            Format::Bgrx => {
+                for (out, &px) in dst.iter_mut().zip(&pixels[..count]) {
+                    *out = (px & 0x00ff_ffff).to_le_bytes();
+                }
+            }
+            Format::Bgra => {
+                for (out, &px) in dst.iter_mut().zip(&pixels[..count]) {
+                    *out = px.to_le_bytes();
+                }
+            }
+        }
+    }
 }
 
 /// Exact `(front * coverage + back * (255 - coverage) + 127) / 255` across all
