@@ -590,25 +590,69 @@ pub unsafe extern "C" fn strrchr(s: *const u8, c: i32) -> *mut u8 {
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn strspn(s: *const u8, set: *const u8) -> usize {
-    let mut n = 0;
     unsafe {
-        while *s.add(n) != 0 && !strchr(set, *s.add(n) as i32).is_null() {
-            n += 1
+        let first = *set;
+        if first == 0 {
+            return 0;
+        }
+        if *set.add(1) == 0 {
+            let mut n = 0;
+            while *s.add(n) == first {
+                n += 1;
+            }
+            return n;
+        }
+        let mut map = [0u8; 32];
+        let mut q = set;
+        loop {
+            let b = *q;
+            if b == 0 {
+                break;
+            }
+            map[(b >> 3) as usize] |= 1u8 << (b & 7);
+            q = q.add(1);
+        }
+        let mut n = 0;
+        loop {
+            let b = *s.add(n);
+            if b == 0 || (map[(b >> 3) as usize] & (1u8 << (b & 7))) == 0 {
+                return n;
+            }
+            n += 1;
         }
     }
-    n
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn strpbrk(mut s: *const u8, set: *const u8) -> *mut u8 {
     unsafe {
-        while *s != 0 {
-            if !strchr(set, *s as i32).is_null() {
+        let first = *set;
+        if first == 0 {
+            return ptr::null_mut();
+        }
+        if *set.add(1) == 0 {
+            return strchr(s, first as i32);
+        }
+        let mut map = [0u8; 32];
+        let mut q = set;
+        loop {
+            let b = *q;
+            if b == 0 {
+                break;
+            }
+            map[(b >> 3) as usize] |= 1u8 << (b & 7);
+            q = q.add(1);
+        }
+        loop {
+            let b = *s;
+            if b == 0 {
+                return ptr::null_mut();
+            }
+            if (map[(b >> 3) as usize] & (1u8 << (b & 7))) != 0 {
                 return s.cast_mut();
             }
-            s = s.add(1)
+            s = s.add(1);
         }
     }
-    ptr::null_mut()
 }
 static mut NEXT: *mut u8 = ptr::null_mut();
 #[unsafe(no_mangle)]
@@ -649,25 +693,38 @@ pub unsafe extern "C" fn _strupr(s: *mut u8) -> *mut u8 {
     s
 }
 
+const CTYPE: [u8; 256] = {
+    let mut table = [0u8; 256];
+    let mut i = 0;
+    while i < 256 {
+        let c = i as u8;
+        let mut bits = match c {
+            b'A'..=b'Z' => 1,
+            b'a'..=b'z' => 2,
+            b'0'..=b'9' => 4,
+            b' ' => 64,
+            0..=31 | 127 => 32,
+            33..=126 => 16,
+            _ => 0,
+        };
+        if matches!(c, b'0'..=b'9' | b'A'..=b'F' | b'a'..=b'f') {
+            bits |= 128;
+        }
+        if matches!(c, 9..=13 | 32) {
+            bits |= 8;
+        }
+        table[i] = bits;
+        i += 1;
+    }
+    table
+};
+
 #[unsafe(no_mangle)]
 pub extern "C" fn _isctype(c: i32, mask: i32) -> i32 {
-    let Ok(c) = u8::try_from(c) else { return 0 };
-    let mut bits = match c {
-        b'A'..=b'Z' => 1,
-        b'a'..=b'z' => 2,
-        b'0'..=b'9' => 4,
-        b' ' => 64,
-        0..=31 | 127 => 32,
-        33..=126 => 16,
-        _ => 0,
-    };
-    if c.is_ascii_hexdigit() {
-        bits |= 128
+    if (c as u32) > 255 {
+        return 0;
     }
-    if matches!(c, 9..=13 | 32) {
-        bits |= 8
-    }
-    bits & mask
+    i32::from(CTYPE[c as usize]) & mask
 }
 macro_rules! classification{
     ($($name:ident: $mask:expr),* $(,)?) => {
@@ -692,30 +749,64 @@ pub extern "C" fn tolower(c: i32) -> i32 {
     if isupper(c) != 0 { c + 32 } else { c }
 }
 
+const DEC_PAIRS: &[u8; 200] = b"00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899";
+const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
+
 unsafe fn digits(mut v: u64, negative: bool, dst: *mut u8, base: i32) -> *mut u8 {
     if !(2..=36).contains(&base) || dst.is_null() {
         errno(22);
         return ptr::null_mut();
     }
-    unsafe {
-        let mut n = 0;
+    let mut buf = [0u8; 66];
+    let mut pos = buf.len();
+    if base == 10 {
+        while v >= 100 {
+            let rem = (v % 100) as usize * 2;
+            v /= 100;
+            pos -= 2;
+            buf[pos] = DEC_PAIRS[rem];
+            buf[pos + 1] = DEC_PAIRS[rem + 1];
+        }
+        if v >= 10 {
+            let rem = v as usize * 2;
+            pos -= 2;
+            buf[pos] = DEC_PAIRS[rem];
+            buf[pos + 1] = DEC_PAIRS[rem + 1];
+        } else {
+            pos -= 1;
+            buf[pos] = b'0' + v as u8;
+        }
+    } else if base == 16 {
         loop {
-            let d = (v % base as u64) as u8;
-            *dst.add(n) = if d < 10 { 48 + d } else { 87 + d };
-            n += 1;
-            v /= base as u64;
+            pos -= 1;
+            buf[pos] = HEX_DIGITS[(v & 15) as usize];
+            v >>= 4;
             if v == 0 {
                 break;
             }
         }
-        if negative {
-            *dst.add(n) = 45;
-            n += 1
+    } else {
+        let b = base as u64;
+        loop {
+            let d = (v % b) as u8;
+            pos -= 1;
+            buf[pos] = if d < 10 { b'0' + d } else { (b'a' - 10) + d };
+            v /= b;
+            if v == 0 {
+                break;
+            }
         }
-        *dst.add(n) = 0;
-        core::slice::from_raw_parts_mut(dst, n).reverse();
-        dst
     }
+    if negative {
+        pos -= 1;
+        buf[pos] = b'-';
+    }
+    let len = buf.len() - pos;
+    unsafe {
+        ptr::copy_nonoverlapping(buf.as_ptr().add(pos), dst, len);
+        *dst.add(len) = 0;
+    }
+    dst
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn _ui64toa(v: u64, d: *mut u8, b: i32) -> *mut u8 {

@@ -85,9 +85,81 @@ pub unsafe extern "C" fn bsearch(
     }
     ptr::null_mut()
 }
-// In-place heapsort keeps the C comparator on real elements in the input array.
+#[inline(always)]
+unsafe fn swap_elem(a: *mut u8, b: *mut u8, width: usize) {
+    if a == b {
+        return;
+    }
+    unsafe {
+        if width == 8 && ((a as usize | b as usize) & 7) == 0 {
+            let pa = a.cast::<u64>();
+            let pb = b.cast::<u64>();
+            let t = *pa;
+            *pa = *pb;
+            *pb = t;
+        } else if width == 4 && ((a as usize | b as usize) & 3) == 0 {
+            let pa = a.cast::<u32>();
+            let pb = b.cast::<u32>();
+            let t = *pa;
+            *pa = *pb;
+            *pb = t;
+        } else {
+            ptr::swap_nonoverlapping(a, b, width);
+        }
+    }
+}
+
+unsafe fn heapsort_range(base: *mut u8, count: usize, width: usize, compare: Compare) {
+    let at = |i: usize| unsafe { base.add(i * width) };
+    let sift = |mut root: usize, end: usize| unsafe {
+        while root < end / 2 {
+            let mut child = root * 2 + 1;
+            if child + 1 < end && compare(at(child), at(child + 1)) < 0 {
+                child += 1;
+            }
+            if compare(at(root), at(child)) >= 0 {
+                break;
+            }
+            swap_elem(at(root), at(child), width);
+            root = child;
+        }
+    };
+    for root in (0..count / 2).rev() {
+        sift(root, count);
+    }
+    for end in (1..count).rev() {
+        unsafe { swap_elem(at(0), at(end), width) };
+        sift(0, end);
+    }
+}
+
+unsafe fn insertion_sort(base: *mut u8, count: usize, width: usize, compare: Compare) {
+    for i in 1..count {
+        let mut j = i;
+        while j > 0 {
+            unsafe {
+                let prev = base.add((j - 1) * width);
+                let cur = base.add(j * width);
+                if compare(cur, prev) >= 0 {
+                    break;
+                }
+                swap_elem(prev, cur, width);
+            }
+            j -= 1;
+        }
+    }
+}
+
+// In-place introsort (median-of-3 quicksort with heapsort fallback and
+// insertion sort for small runs) keeps the C comparator on real array elements
+// with zero heap allocations and guaranteed O(N log N) worst-case time.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn qsort(base: *mut u8, count: usize, width: usize, compare: Compare) {
+pub unsafe extern "C" fn qsort(
+    mut base: *mut u8,
+    mut count: usize,
+    width: usize,
+    compare: Compare,
+) {
     if count < 2 {
         return;
     }
@@ -95,28 +167,80 @@ pub unsafe extern "C" fn qsort(base: *mut u8, count: usize, width: usize, compar
         errno(22);
         return;
     }
-    let at = |i: usize| unsafe { base.add(i * width) };
-    let swap = |a, b| unsafe { ptr::swap_nonoverlapping(at(a), at(b), width) };
-    let less = |a, b| unsafe { compare(at(a), at(b)) < 0 };
-    let sift = |mut root: usize, end: usize| {
-        while root < end / 2 {
-            let mut child = root * 2 + 1;
-            if child + 1 < end && less(child, child + 1) {
-                child += 1
+    let mut stack = [(ptr::null_mut::<u8>(), 0usize, 0u32); 64];
+    let mut sp = 0usize;
+    let mut depth = 2 * (usize::BITS - count.leading_zeros());
+    loop {
+        if count <= 16 {
+            unsafe { insertion_sort(base, count, width, compare) };
+        } else if depth == 0 {
+            unsafe { heapsort_range(base, count, width, compare) };
+        } else {
+            depth -= 1;
+            unsafe {
+                let mid = count / 2;
+                let p0 = base;
+                let pm = base.add(mid * width);
+                let pl = base.add((count - 1) * width);
+                if compare(pm, p0) < 0 {
+                    swap_elem(pm, p0, width);
+                }
+                if compare(pl, pm) < 0 {
+                    swap_elem(pl, pm, width);
+                    if compare(pm, p0) < 0 {
+                        swap_elem(pm, p0, width);
+                    }
+                }
+                let pivot_idx = count - 2;
+                let pivot = base.add(pivot_idx * width);
+                swap_elem(pm, pivot, width);
+                let mut i = 1usize;
+                let mut j = pivot_idx;
+                loop {
+                    while i < pivot_idx && compare(base.add(i * width), pivot) < 0 {
+                        i += 1;
+                    }
+                    loop {
+                        j -= 1;
+                        if j <= i || compare(base.add(j * width), pivot) <= 0 {
+                            break;
+                        }
+                    }
+                    if i >= j {
+                        break;
+                    }
+                    swap_elem(base.add(i * width), base.add(j * width), width);
+                    i += 1;
+                }
+                swap_elem(base.add(i * width), pivot, width);
+                let left_n = i;
+                let right_n = count - i - 1;
+                let right_base = base.add((i + 1) * width);
+                if left_n > right_n {
+                    if left_n > 1 {
+                        stack[sp] = (base, left_n, depth);
+                        sp += 1;
+                    }
+                    base = right_base;
+                    count = right_n;
+                } else {
+                    if right_n > 1 {
+                        stack[sp] = (right_base, right_n, depth);
+                        sp += 1;
+                    }
+                    count = left_n;
+                }
+                continue;
             }
-            if !less(root, child) {
-                break;
-            }
-            swap(root, child);
-            root = child;
         }
-    };
-    for root in (0..count / 2).rev() {
-        sift(root, count)
-    }
-    for end in (1..count).rev() {
-        swap(0, end);
-        sift(0, end)
+        if sp == 0 {
+            break;
+        }
+        sp -= 1;
+        let (nb, nc, nd) = stack[sp];
+        base = nb;
+        count = nc;
+        depth = nd;
     }
 }
 
