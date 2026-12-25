@@ -1,7 +1,7 @@
 # RISC-V port plan
 
-Status: step 1 works in QEMU. No board has been booted. Everything after
-step 1 is still a plan.
+Status: steps 1 and 3 work in QEMU. No board has been booted. Everything else
+is still a plan.
 
 The goal is a native RISC-V DeadOS that also runs existing Windows programs:
 
@@ -65,13 +65,14 @@ Listed by expected effect. Confirm each with a profile before building it.
   can check it. Then RISC-V does not inherit the single-processor design.
 - Avoid stopping other cores for a mapping change. Send TLB invalidations only
   to cores that use the affected address space.
-- Enter in supervisor mode with the hart number in `a0`, the device tree in
-  `a1` and paging off. Use one position-independent early entry for both RAM
-  bases, then the existing high-half layout.
-- Separate the table format in [deados-paging](../crates/paging/src/lib.rs)
-  from its ownership logic. Sv39 has three levels, native execute-only pages
-  and two software bits. Set the accessed and dirty bits when mapping, since
-  hardware may fault instead of updating them.
+- Keep one entry that works at any load address, then run at a fixed high
+  address. The [memory layout](HARDWARE.md#experimental-risc-v-boot) follows
+  the AMD64 one within Sv39's smaller address space.
+- Share the ownership logic in [deados-paging](../crates/paging/src/lib.rs)
+  between processors. Each has its own table format. Set the accessed and
+  dirty bits when mapping, since hardware may fault instead of updating them.
+- Keep execute-only pages readable, as on AMD64, although Sv39 could forbid
+  it. x64 programs can read such pages, and the translator must.
 - Take RAM and the console from the
   [device tree](../crates/bootinfo/src/fdt/platform.rs), which may have several
   RAM banks, reserved memory and translated buses. Startup must not require
@@ -162,7 +163,7 @@ the largest part. The CPU remains the fallback.
 | --- | --- |
 | 1. Early boot in QEMU (done) | Serial output works, and a page is allocated, written, read and released |
 | 2. Early boot on the BPI-F3 | The same image reaches the same checkpoint |
-| 3. Paging, traps and timer | Deliberate faults are reported correctly, and AMD64 tests and a guest run still pass |
+| 3. Paging, traps and timer (done in QEMU) | Deliberate faults are reported correctly, and AMD64 tests and a guest run still pass |
 | 4. Kernel services and storage in QEMU | A volume mounts from a VirtIO disk, and services run on several cores at once |
 | 5. First native program | A converted EXE and DLL run and exit with the expected status |
 | 6. Native desktop in QEMU | Explorer runs with display, input and several cores |
@@ -191,6 +192,7 @@ Repeat these checks after a change:
   firmware ranges.
 - The flat image passes at two different load addresses and is refused at one
   that is not 2 MiB aligned.
+- Boot passes when the device tree reserves its own memory, as U-Boot may do.
 - The ARM64 checkpoint and AMD64 library tests still pass.
 
 ## Step 2: early boot on the BPI-F3
@@ -212,8 +214,9 @@ Load the flat image from SD with U-Boot. Confirm that `booti` is available. The
 image already has the header it needs. The load address must be 2 MiB aligned.
 Compare the console's `compatible`, `reg-shift` and `reg-io-width` with the
 saved device tree, because the vendor's may differ from upstream. LiberNT uses
-`0x10000000` for its loader and `0x11000000` for the device tree. It also stops
-the K1 and power-chip watchdogs before booting. Without that, the board may
+`0x10000000` for its loader and `0x11000000` for the device tree. DeadOS needs
+more than the 16 MiB between them, so place its device tree higher. LiberNT also
+stops the K1 and power-chip watchdogs before booting. Without that, the board may
 reset during a long test.
 
 Checks:
@@ -222,6 +225,33 @@ Checks:
 - Reported RAM totals 4 GB minus firmware reservations, in two ranges.
 - Pages above 4 GiB can be allocated, written, read and released.
 - The checkpoint passes on ten consecutive cold boots.
+
+## Step 3: paging, traps and timer
+
+Done in QEMU. The boot checks listed under
+[Experimental RISC-V boot](HARDWARE.md#experimental-risc-v-boot) run on every
+start.
+
+Repeat these checks after a change:
+
+- Host tests cover Sv39 entries, table growth and reclaim, address limits and
+  the kernel's own mappings.
+- The page tables read back from the emulator have no page that is both
+  writable and executable, and none that user mode can reach.
+- Boot passes with `-cpu rv64,sstc=false`, which uses the firmware's timer, and
+  with `-cpu rv64,svadu=false,svade=true`, which faults on clear accessed and
+  dirty bits. It is refused with `sv39=false`.
+- An unexpected fault and a real stack overflow each print a report and stop.
+- AMD64 library tests and a guest run still pass.
+
+Left for later steps:
+
+- Sampling page use clears the accessed bit. On processors that then fault,
+  the user fault handler in step 4 must set it again.
+- Traps are handled only from the kernel. Entry from user mode, per-hart stacks
+  and invalidating translations on other harts belong to step 4.
+- Align the kernel's code to 2 MiB once the executive is linked, so that it
+  uses large pages.
 
 ## References and licensing
 

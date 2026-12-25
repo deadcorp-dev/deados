@@ -21,6 +21,8 @@ pub struct Platform<'a> {
     pub model: &'a str,
     /// The console named by `/chosen`, or the first supported one if none is.
     pub serial: Option<Serial>,
+    /// Counts per second of the processors' time counter, if `/cpus` gives it.
+    pub timebase: Option<u64>,
     regions: [Region; MAX_REGIONS],
     count: usize,
 }
@@ -272,6 +274,7 @@ impl<'a> Platform<'a> {
         let mut platform = Self {
             model: "unknown",
             serial: None,
+            timebase: None,
             regions: [Region {
                 base: 0,
                 length: 0,
@@ -292,6 +295,15 @@ impl<'a> Platform<'a> {
                         .ok_or(Error::Tree)?;
                 }
                 continue;
+            }
+            if level == 1
+                && walk.nodes[1].name == b"cpus"
+                && let Some(value) = walk.get(1, b"timebase-frequency")
+            {
+                if !matches!(value.len(), 4 | 8) {
+                    return Err(Error::Tree);
+                }
+                platform.timebase = Some(number(value, value.len() / 4)).filter(|&rate| rate != 0);
             }
             let memory = level == 1 && walk.get(level, b"device_type") == Some(b"memory\0");
             if memory && walk.enabled(level) {
@@ -342,7 +354,7 @@ impl<'a> Platform<'a> {
     }
 
     /// RAM banks and the reservations that may overlap them.
-    pub fn regions(&self) -> impl Iterator<Item = Region> + '_ {
+    pub fn regions(&self) -> impl Iterator<Item = Region> + Clone + '_ {
         self.regions[..self.count].iter().copied()
     }
 
@@ -576,6 +588,30 @@ mod tests {
         assert_eq!(serial(Some(b"/display\0")), Ok(None));
         assert_eq!(serial(Some(b"serial9:115200\0")), Ok(None));
         assert_eq!(serial(Some(b"/serial@4000")), Err(Error::Tree));
+    }
+
+    #[test]
+    fn reads_the_rate_of_the_time_counter() {
+        let rate = |parent: &[u8], value: Option<&[u8]>| {
+            let mut t = Tree::default();
+            root(&mut t);
+            memory(&mut t, b"memory@0", &[0, 0x1000]);
+            t.begin(parent);
+            if let Some(value) = value {
+                t.prop(b"timebase-frequency", value);
+            }
+            t.end();
+            Platform::parse(&t.finish_with(0x1000, 0x1000)).map(|p| p.timebase)
+        };
+        let short = 24_000_000u32.to_be_bytes();
+        let long = 10_000_000_000u64.to_be_bytes();
+        assert_eq!(rate(b"cpus", Some(&short)), Ok(Some(24_000_000)));
+        assert_eq!(rate(b"cpus", Some(&long)), Ok(Some(10_000_000_000)));
+        assert_eq!(rate(b"cpus", Some(&[0; 4])), Ok(None));
+        assert_eq!(rate(b"cpus", None), Ok(None));
+        assert_eq!(rate(b"timer", Some(&short)), Ok(None));
+        assert_eq!(rate(b"cpus", Some(&short[..3])), Err(Error::Tree));
+        assert_eq!(rate(b"cpus", Some(&[])), Err(Error::Tree));
     }
 
     #[test]

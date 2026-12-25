@@ -1,28 +1,25 @@
-//! Experimental RISC-V boot backend. No NT executive or paging yet.
+//! Experimental RISC-V boot backend. No NT executive yet.
+mod checks;
+mod image;
+mod paging;
 mod sbi;
+mod timer;
+mod trap;
 
 use core::{
     arch::{asm, global_asm},
     fmt::{self, Write},
     ptr::{read_volatile, write_volatile},
 };
-use deados_bootinfo::{
-    Region,
-    fdt::{
-        self,
-        platform::{Platform, Serial},
-    },
+use deados_bootinfo::fdt::{
+    self,
+    platform::{Platform, Serial},
 };
-use deados_kernel::memory::{MANAGED_BYTES, PAGE_BYTES, PhysicalMemory, Range};
+use deados_kernel::memory::{MANAGED_BYTES, PAGE_BYTES, Range};
+use paging::WINDOW;
 
 global_asm!(include_str!("entry.S"));
 
-unsafe extern "C" {
-    static __kernel_start: u8;
-    static __kernel_end: u8;
-}
-
-const LARGE_PAGE: u64 = 2 << 20;
 const BITMAP_WORDS: usize = (MANAGED_BYTES / PAGE_BYTES / 64) as usize;
 static mut BITMAP: [u64; BITMAP_WORDS] = [0; BITMAP_WORDS];
 
@@ -39,7 +36,8 @@ fn lines(text: &str, mut byte: impl FnMut(u8) -> fmt::Result) -> fmt::Result {
 
 /// The console UART. Its line settings belong to the firmware, which has
 /// already used it. The K1's variant also keeps its enable bit in the
-/// interrupt register, so only the transmit registers are touched.
+/// interrupt register, so only the transmit registers are touched. The base
+/// is where paging.rs mapped the registers.
 struct Uart(Serial);
 
 impl Uart {
@@ -52,7 +50,7 @@ impl Uart {
         // No unbounded wait if the device never becomes ready.
         for _ in 0..1_000_000 {
             // SAFETY: the device tree describes these registers, with this
-            // spacing and width, and paging is off on the only running hart.
+            // spacing and width, and only this hart runs.
             let ready = unsafe {
                 if self.0.width == 4 {
                     read_volatile(status as *const u32)
@@ -116,65 +114,9 @@ fn panic(info: &core::panic::PanicInfo<'_>) -> ! {
     halt()
 }
 
-/// Allocate, write, read and release a page from the given RAM. Returns its
-/// address and the free pages, or `None` if nothing there is available.
-/// The allocator needs about 4 MiB of stack, so keep its frame out of callers.
-#[inline(never)]
-fn exercise(
-    platform: &Platform<'_>,
-    retained: &[Range],
-    bank: Option<Region>,
-) -> Option<(u64, usize)> {
-    const PATTERN: u64 = 0x4445_4144_5256_3634;
-    // SAFETY: only the boot hart runs, and the previous borrow has ended.
-    let bits = unsafe { &mut *(&raw mut BITMAP) };
-    let admitted = |r: &Region| !r.usable() || bank.is_none_or(|bank| *r == bank);
-    let mut memory = PhysicalMemory::from_regions(
-        || platform.regions().filter(admitted),
-        bits,
-        || retained.iter().copied(),
-    )
-    .expect("physical memory handoff");
-    let before = memory.statistics();
-    // The bitmap lies below the stack, so an overflow would show up here.
-    let pages: u64 = platform
-        .banks()
-        .filter(admitted)
-        .map(|r| r.length / PAGE_BYTES)
-        .sum();
-    assert!(before.free_pages as u64 <= pages);
-    if before.free_pages == 0 {
-        return None;
-    }
-    let frame = memory.allocate().expect("boot frame");
-    let address = frame.address();
-    let end = address + PAGE_BYTES;
-    assert!(
-        platform
-            .banks()
-            .any(|r| admitted(&r) && address >= r.base && end <= r.end())
-    );
-    assert!(!retained.iter().any(|r| address < r.end && end > r.start));
-    assert!(
-        !platform
-            .regions()
-            .any(|r| !r.usable() && r.overlaps(address, end))
-    );
-    // SAFETY: unique frame in RAM, addressed physically because paging is off.
-    unsafe {
-        write_volatile(address as *mut u64, PATTERN);
-        assert_eq!(read_volatile(address as *const u64), PATTERN);
-        write_volatile(address as *mut u64, 0);
-    }
-    memory.release(frame).expect("release boot frame");
-    let after = memory.statistics();
-    assert_eq!(before.free_pages, after.free_pages);
-    assert_eq!(before.allocated_pages, after.allocated_pages);
-    Some((address, after.free_pages))
-}
-
 #[unsafe(no_mangle)]
-extern "C" fn riscv64_main(hart: usize, tree: usize) -> ! {
+extern "C" fn riscv64_main(hart: usize, tree: u64, load: u64) -> ! {
+    image::loaded_at(load);
     // The firmware console comes first, so a refused boot can say why.
     let mut early = sbi::Console;
     let _ = writeln!(
@@ -183,30 +125,33 @@ extern "C" fn riscv64_main(hart: usize, tree: usize) -> ! {
         env!("CARGO_PKG_VERSION")
     );
     let _ = sbi::describe(&mut early);
-    if tree == 0 || tree % 8 != 0 {
+    let reachable = |bytes: usize| {
+        tree.checked_add(bytes as u64)
+            .is_some_and(|end| end <= MANAGED_BYTES)
+    };
+    if tree == 0 || tree % 8 != 0 || !reachable(fdt::HEADER_BYTES) {
         refuse(format_args!("device tree address {tree:#x}"));
     }
-    // SAFETY: the boot contract passes a readable device tree in a1.
-    let header = unsafe { core::slice::from_raw_parts(tree as *const u8, fdt::HEADER_BYTES) };
+    let bytes = (WINDOW + tree) as *const u8;
+    // SAFETY: the boot contract passes a readable device tree in a1, and the
+    // boot tables map all physical memory that `reachable` accepts.
+    let header = unsafe { core::slice::from_raw_parts(bytes, fdt::HEADER_BYTES) };
     let length = fdt::total_bytes(header)
         .unwrap_or_else(|error| refuse(format_args!("device tree header {error:?}")));
+    if !reachable(length) {
+        refuse(format_args!("device tree of {length:#x} bytes"));
+    }
     // SAFETY: the firmware provides the whole tree its header describes. The
     // kernel is checked against it below and writes to no other memory first.
-    let bytes = unsafe { core::slice::from_raw_parts(tree as *const u8, length) };
+    let bytes = unsafe { core::slice::from_raw_parts(bytes, length) };
     let platform = Platform::parse(bytes)
         .unwrap_or_else(|error| refuse(format_args!("device tree {error:?}")));
 
-    let kernel = Range {
-        start: &raw const __kernel_start as u64,
-        end: &raw const __kernel_end as u64,
-    };
+    let kernel = image::range();
     let blob = Range {
-        start: tree as u64,
-        end: (tree + length) as u64,
+        start: tree,
+        end: tree + length as u64,
     };
-    if kernel.start % LARGE_PAGE != 0 {
-        refuse(format_args!("kernel at {:#x} is not aligned", kernel.start));
-    }
     if !platform
         .banks()
         .any(|r| kernel.start >= r.base && kernel.end <= r.end())
@@ -221,9 +166,13 @@ extern "C" fn riscv64_main(hart: usize, tree: usize) -> ! {
         ));
     }
 
-    let mut console = match platform.serial {
-        Some(serial) => Console::Uart(Uart(serial)),
-        None => Console::Firmware(sbi::Console),
+    // SAFETY: only the boot hart runs, and this is the only call. The tree
+    // stays mapped at the same address.
+    let space = unsafe { paging::activate(&platform, blob) }
+        .unwrap_or_else(|error| refuse(format_args!("kernel page tables {error:?}")));
+    let mut console = match (platform.serial, space.serial) {
+        (Some(serial), Some(base)) => Console::Uart(Uart(Serial { base, ..serial })),
+        _ => Console::Firmware(sbi::Console),
     };
     let _ = writeln!(
         console,
@@ -248,6 +197,11 @@ extern "C" fn riscv64_main(hart: usize, tree: usize) -> ! {
             region.end()
         );
     }
+    let _ = writeln!(
+        console,
+        "deados: riscv64 paging=sv39 tables={}",
+        space.tables
+    );
 
     // RAM can start at address zero, where a page would look like a null
     // pointer.
@@ -267,17 +221,39 @@ extern "C" fn riscv64_main(hart: usize, tree: usize) -> ! {
             bank.base,
             bank.end()
         );
-        let _ = match exercise(&platform, &retained, Some(bank)) {
+        let _ = match checks::memory(&platform, &retained, Some(bank)) {
             Some((frame, free)) => {
                 writeln!(console, "frame={frame:#x} free_pages={free} released=true")
             }
             None => writeln!(console, "free_pages=0"),
         };
     }
-    let (frame, free) = exercise(&platform, &retained, None).expect("no free memory");
+    let (frame, free) = checks::memory(&platform, &retained, None).expect("no free memory");
     let _ = writeln!(
         console,
         "deados: riscv64 shared allocator frame={frame:#x} free_pages={free} released=true"
+    );
+
+    let faults = checks::kernel_faults(&platform, blob);
+    let _ = writeln!(console, "deados: riscv64 faults={faults} recovered=true");
+    checks::user_root(&space);
+    let _ = writeln!(console, "deados: riscv64 user root checked");
+
+    let Some(frequency) = platform.timebase else {
+        refuse(format_args!("device tree without a timebase-frequency"));
+    };
+    let _ = write!(
+        console,
+        "deados: riscv64 timer={} frequency={frequency} ",
+        timer::detect()
+    );
+    const TICKS: u64 = 100;
+    let interval = (frequency / 1000).max(1);
+    let (elapsed, missed) = checks::ticks(interval, TICKS);
+    let _ = writeln!(
+        console,
+        "ticks={TICKS} missed={missed} elapsed_us={}",
+        u128::from(elapsed) * 1_000_000 / u128::from(frequency)
     );
     let _ = writeln!(
         console,

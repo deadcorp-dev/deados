@@ -6,6 +6,7 @@ use core::{
 
 const BASE: u32 = 0x10;
 const LEGACY_PUTCHAR: u32 = 1;
+const TIME: u32 = u32::from_be_bytes(*b"TIME");
 const DEBUG_CONSOLE: u32 = u32::from_be_bytes(*b"DBCN");
 /// Extensions the kernel can use, by the name the specification encodes.
 const EXTENSIONS: [&[u8; 4]; 6] = [b"TIME", b"\0sPI", b"RFNC", b"\0HSM", b"SRST", b"DBCN"];
@@ -38,6 +39,11 @@ impl Write for Console {
     fn write_str(&mut self, text: &str) -> fmt::Result {
         super::lines(text, Self::byte)
     }
+}
+
+/// Interrupt this hart when the time counter reaches the deadline.
+pub(super) fn set_timer(deadline: u64) -> Result<(), isize> {
+    call(TIME, 0, deadline as usize).map(drop)
 }
 
 /// Report what the firmware offers, since boards differ.

@@ -33,6 +33,38 @@ pub struct Range {
     pub start: u64,
     pub end: u64,
 }
+impl Range {
+    /// Whole pages of this range that no hole touches, as ascending runs.
+    /// Holes may overlap each other and come in any order.
+    pub fn pages_outside(
+        self,
+        holes: impl Iterator<Item = Range> + Clone,
+    ) -> impl Iterator<Item = Range> {
+        let end = self.end / PAGE_BYTES;
+        let mut cursor = self.start.div_ceil(PAGE_BYTES);
+        core::iter::from_fn(move || {
+            while cursor < end {
+                // The nearest hole that is not entirely behind the cursor.
+                let hole = holes
+                    .clone()
+                    .filter(|hole| hole.start < hole.end)
+                    .map(|hole| (hole.start / PAGE_BYTES, hole.end.div_ceil(PAGE_BYTES)))
+                    .filter(|hole| hole.1 > cursor)
+                    .min();
+                let (start, resume) = hole.map_or((end, end), |h| (h.0.min(end), h.1));
+                let run = (cursor, start);
+                cursor = resume;
+                if run.0 < run.1 {
+                    return Some(Range {
+                        start: run.0 * PAGE_BYTES,
+                        end: run.1 * PAGE_BYTES,
+                    });
+                }
+            }
+            None
+        })
+    }
+}
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
     Geometry,
@@ -870,6 +902,39 @@ mod tests {
     extern crate std;
     use super::*;
     use std::{vec, vec::Vec};
+    #[test]
+    fn pages_outside_holes_match_a_page_by_page_check() {
+        const HALF: u64 = PAGE_BYTES / 2;
+        let range = |start, end| Range { start, end };
+        let runs = |whole: Range, holes: &[Range]| -> Vec<Range> {
+            whole.pages_outside(holes.iter().copied()).collect()
+        };
+        // Every pair of holes on half-page boundaries, in both orders.
+        let ends = || (0..=12u64).map(|n| n * HALF);
+        for whole in [range(0, 12 * HALF), range(HALF, 11 * HALF)] {
+            for (a, b) in ends().flat_map(|a| ends().map(move |b| (a, b))) {
+                for (c, d) in ends().flat_map(|c| ends().map(move |d| (c, d))) {
+                    let holes = [range(a, b), range(c, d)];
+                    let found = runs(whole, &holes);
+                    for page in 0..6 {
+                        let (start, end) = (page * PAGE_BYTES, (page + 1) * PAGE_BYTES);
+                        let free = start >= whole.start
+                            && end <= whole.end
+                            && !holes
+                                .iter()
+                                .any(|h| h.start < h.end && h.start < end && h.end > start);
+                        let runs = found.iter().filter(|r| r.start <= start && r.end >= end);
+                        assert_eq!(runs.count(), usize::from(free), "{whole:?} {holes:?}");
+                    }
+                    assert!(found.iter().all(|r| r.start < r.end));
+                    assert!(found.is_sorted_by(|a, b| a.end <= b.start));
+                }
+            }
+        }
+        // Without holes the range stays whole, so it can use large pages.
+        assert_eq!(runs(range(0, 4 << 30), &[]), [range(0, 4 << 30)]);
+        assert_eq!(runs(range(HALF, PAGE_BYTES), &[]), []);
+    }
     fn boot_map() -> Vec<u8> {
         let mut bytes = vec![0; 8];
         bytes.extend(6u32.to_le_bytes());

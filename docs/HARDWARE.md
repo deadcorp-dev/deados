@@ -1577,15 +1577,16 @@ Interface references: [QEMU virt boot contract](https://www.qemu.org/docs/master
 
 ## Experimental RISC-V boot
 
-The optional RISC-V target brings up the first hart and checks physical
-memory on QEMU `virt`. It is the first step of the [RISC-V plan](RISCV.md).
-No board has run it yet.
+The optional RISC-V target brings up the first hart on QEMU `virt` and checks
+physical memory, paging, traps and the timer. It covers steps 1 and 3 of the
+[RISC-V plan](RISCV.md). No board has run it yet.
 
 The firmware must start one hart in S-mode with paging off, the hart number
 in `a0` and the address of a version-17-compatible device tree in `a1`. The
-image can be loaded at any 2 MiB boundary in RAM and relocates itself. It
-starts with the RISC-V boot image header, so U-Boot's `booti` should accept
-the flat form.
+image can be loaded at any 2 MiB boundary in RAM and always runs at the same
+high address. It starts with the RISC-V boot image header, so U-Boot's `booti`
+should accept the flat form. The header gives the memory the image needs from
+its load address, about 19 MiB. The device tree must lie outside it.
 
 Memory comes only from the device tree:
 
@@ -1595,6 +1596,23 @@ Memory comes only from the device tree:
   `/reserved-memory` nodes with an address are excluded. A disabled
   reservation is still excluded.
 - An initrd is not used, and its memory counts as free.
+
+The processor must support Sv39 paging. The upper half of the address space
+belongs to the kernel and is the same in every address space:
+
+| Address | Contents | Access |
+| --- | --- | --- |
+| `0xffffffc000000000` | Usable RAM below 64 GiB, by physical address | Read and write. The device tree is read-only. |
+| `0xffffffff40000000` | Device registers | Read and write |
+| `0xffffffff80000000` | Kernel image | Code: read and run. Constants: read. Data and stack: read and write. |
+
+Reserved memory, the kernel's own RAM and a guard page below the stack have no
+address in the first range. The boot log lists the reservations. User addresses
+range from `0x10000` through `0x3ffffeffff`.
+
+The timer uses the hart's own deadline register (Sstc) if the firmware has
+enabled it. Otherwise it uses the firmware's timer call. Its rate comes from
+`timebase-frequency` in the device tree, which is required.
 
 The console is the 16550 UART that `/chosen` names, directly or through an
 alias, or the first supported one if none is named. Buses with translated
@@ -1626,13 +1644,23 @@ $tools = "$(rustc --print sysroot)/lib/rustlib/x86_64-pc-windows-msvc/bin"
 ```
 
 Success is the serial checkpoint `riscv64 early boot PASS; executive
-unavailable` after a page has been allocated, written, read and released in
-each RAM bank. The hart then parks. A refused boot prints its reason. Paging,
-traps, timers, other harts, drivers and user mode are not implemented.
+unavailable`. Before it, the kernel:
+
+- allocates, writes, reads and releases a page in each RAM bank
+- causes faults on purpose, including a stack overflow, and compares the
+  reported cause and addresses
+- activates a user address space and compares what each page protection allows
+- takes 100 timer interrupts at 1 kHz. `missed` counts ticks that came too
+  late, which is normal in an emulator.
+
+The hart then parks. A refused boot prints its reason. Any other trap prints
+its cause and all registers, then stops. Other harts, device interrupts,
+drivers and user-mode code are not implemented.
 
 Interface references: [RISC-V boot requirements](https://docs.kernel.org/arch/riscv/boot.html),
 [boot image header](https://docs.kernel.org/arch/riscv/boot-image-header.html),
 [Supervisor Binary Interface](https://github.com/riscv-non-isa/riscv-sbi-doc),
+[privileged architecture](https://github.com/riscv/riscv-isa-manual),
 [Devicetree Specification](https://devicetree-specification.readthedocs.io/en/stable/).
 
 ## AMD64 address translation and 32-bit execution
