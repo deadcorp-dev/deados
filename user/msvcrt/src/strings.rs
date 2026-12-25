@@ -5,15 +5,80 @@ use core::ptr;
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn memchr(s: *const u8, c: i32, n: usize) -> *mut u8 {
-    for i in 0..n {
-        unsafe {
-            let p = s.add(i);
-            if *p == c as u8 {
-                return p.cast_mut();
+    let target = c as u8;
+    #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+    {
+        #[cfg(target_arch = "x86")]
+        use core::arch::x86::*;
+        #[cfg(target_arch = "x86_64")]
+        use core::arch::x86_64::*;
+
+        let mut p = s;
+        let mut rem = n;
+        if rem >= 16 {
+            unsafe {
+                let needle = _mm_set1_epi8(target as i8);
+                while rem >= 64 {
+                    let m0 = _mm_cmpeq_epi8(_mm_loadu_si128(p.cast()), needle);
+                    let m1 = _mm_cmpeq_epi8(_mm_loadu_si128(p.add(16).cast()), needle);
+                    let m2 = _mm_cmpeq_epi8(_mm_loadu_si128(p.add(32).cast()), needle);
+                    let m3 = _mm_cmpeq_epi8(_mm_loadu_si128(p.add(48).cast()), needle);
+                    let any = _mm_or_si128(_mm_or_si128(m0, m1), _mm_or_si128(m2, m3));
+                    if _mm_movemask_epi8(any) != 0 {
+                        for off in [0usize, 16, 32, 48] {
+                            let k = _mm_movemask_epi8(_mm_cmpeq_epi8(
+                                _mm_loadu_si128(p.add(off).cast()),
+                                needle,
+                            ));
+                            if k != 0 {
+                                return p.add(off + k.trailing_zeros() as usize).cast_mut();
+                            }
+                        }
+                    }
+                    p = p.add(64);
+                    rem -= 64;
+                }
+                while rem >= 16 {
+                    let k = _mm_movemask_epi8(_mm_cmpeq_epi8(_mm_loadu_si128(p.cast()), needle));
+                    if k != 0 {
+                        return p.add(k.trailing_zeros() as usize).cast_mut();
+                    }
+                    p = p.add(16);
+                    rem -= 16;
+                }
+                if rem != 0 {
+                    let tail = s.add(n - 16);
+                    let k =
+                        _mm_movemask_epi8(_mm_cmpeq_epi8(_mm_loadu_si128(tail.cast()), needle));
+                    if k != 0 {
+                        return tail.add(k.trailing_zeros() as usize).cast_mut();
+                    }
+                }
+            }
+            return ptr::null_mut();
+        }
+        for i in 0..rem {
+            unsafe {
+                let q = p.add(i);
+                if *q == target {
+                    return q.cast_mut();
+                }
             }
         }
+        return ptr::null_mut();
     }
-    ptr::null_mut()
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "x86")))]
+    {
+        for i in 0..n {
+            unsafe {
+                let p = s.add(i);
+                if *p == target {
+                    return p.cast_mut();
+                }
+            }
+        }
+        ptr::null_mut()
+    }
 }
 unsafe fn compare<T: Copy + Into<u32>>(a: *const T, b: *const T, n: usize, fold: bool) -> i32 {
     let read = |p: *const T, i| {

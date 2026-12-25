@@ -5,6 +5,8 @@
 #![allow(non_snake_case)]
 extern crate alloc;
 mod allocation;
+mod memory;
+pub use memory::{memcmp, memcpy, memmove, memset, strlen, wcslen};
 mod printing;
 mod trust;
 mod accessibility;
@@ -2131,98 +2133,6 @@ pub unsafe fn paint_text(dc: Handle, x: i32, y: i32, text: &str) {
 #[panic_handler]
 fn panic(_: &core::panic::PanicInfo<'_>) -> ! {
     unsafe { ExitProcess(1) }
-}
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn memcpy(
-    destination: *mut core::ffi::c_void,
-    source: *const core::ffi::c_void,
-    length: usize,
-) -> *mut core::ffi::c_void {
-    for index in 0..length {
-        unsafe {
-            destination
-                .cast::<u8>()
-                .add(index)
-                .write_volatile(source.cast::<u8>().add(index).read_volatile());
-        }
-    }
-    destination
-}
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn memmove(
-    destination: *mut core::ffi::c_void,
-    source: *const core::ffi::c_void,
-    length: usize,
-) -> *mut core::ffi::c_void {
-    if (destination as usize) > (source as usize) {
-        for index in (0..length).rev() {
-            unsafe {
-                destination
-                    .cast::<u8>()
-                    .add(index)
-                    .write_volatile(source.cast::<u8>().add(index).read_volatile());
-            }
-        }
-    } else {
-        for index in 0..length {
-            unsafe {
-                destination
-                    .cast::<u8>()
-                    .add(index)
-                    .write_volatile(source.cast::<u8>().add(index).read_volatile());
-            }
-        }
-    }
-    destination
-}
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn wcslen(text: *const u16) -> usize {
-    let mut count = 0;
-    while unsafe { text.add(count).read_volatile() } != 0 {
-        count += 1;
-    }
-    count
-}
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn strlen(text: *const core::ffi::c_char) -> usize {
-    let mut count = 0;
-    while unsafe { text.add(count).read_volatile() } != 0 {
-        count += 1;
-    }
-    count
-}
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn memset(
-    destination: *mut core::ffi::c_void,
-    value: i32,
-    length: usize,
-) -> *mut core::ffi::c_void {
-    for index in 0..length {
-        unsafe {
-            destination
-                .cast::<u8>()
-                .add(index)
-                .write_volatile(value as u8);
-        }
-    }
-    destination
-}
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn memcmp(
-    first: *const core::ffi::c_void,
-    second: *const core::ffi::c_void,
-    length: usize,
-) -> i32 {
-    let first = first.cast::<u8>();
-    let second = second.cast::<u8>();
-    for index in 0..length {
-        let a = unsafe { first.add(index).read_volatile() };
-        let b = unsafe { second.add(index).read_volatile() };
-        if a != b {
-            return i32::from(a) - i32::from(b);
-        }
-    }
-    0
 }
 #[unsafe(no_mangle)]
 pub static _fltused: i32 = 0;
