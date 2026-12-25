@@ -63,6 +63,11 @@ path = "../smp_threads.rs"
 test = false
 
 [[bin]]
+name = "clock-services"
+path = "../clock_services.rs"
+test = false
+
+[[bin]]
 name = "sync-services"
 path = "../sync_services.rs"
 test = false

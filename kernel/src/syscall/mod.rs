@@ -1,5 +1,7 @@
 //! Native ABI capture and dispatch handoff; subsystem state stays with owners.
 use crate::arch::user::Context;
+use crate::drivers::clock::Epoch;
+use deados_abi as abi;
 type Handler = unsafe fn(Context) -> *const Context;
 static mut HANDLER: Option<Handler> = None;
 /// Install once on the stopped boot CPU. The handler retains permanent context
@@ -11,6 +13,30 @@ pub(crate) unsafe fn install(handler: Handler) {
     );
     unsafe {
         (&raw mut HANDLER).write(Some(handler));
+    }
+}
+/// Services that need neither the World nor user memory. The originating
+/// processor answers them, so they never wait for the executive or end an AP
+/// slice. None leaves the call to the executive.
+fn local_service(frame: &Context) -> Option<u64> {
+    if frame.rax == abi::CURRENT_PROCESSOR_SERVICE {
+        return Some(u64::from(crate::arch::smp::processor_number()));
+    }
+    let clock = || {
+        crate::arch::smp::counter_in_step()
+            .then(Epoch::system)
+            .flatten()
+    };
+    match frame.rax {
+        abi::TICK_SERVICE => Some(clock()?.milliseconds()),
+        // A 32-bit caller passes the operation in user memory.
+        abi::CLOCK_SERVICE if !frame.is_compat() => match frame.r10 {
+            0 => Some(clock()?.file_time().map_or(u64::MAX, |value| value as u64)),
+            1 => Some(clock()?.performance_count()),
+            2 => Some(clock()?.frequency()),
+            _ => None,
+        },
+        _ => None,
     }
 }
 #[unsafe(no_mangle)]
@@ -32,12 +58,15 @@ unsafe extern "C" fn syscall_dispatch(context: *const Context) -> *const Context
             (&raw mut (*context).rip).write(frame.rip);
         }
     }
-    if frame.rax == deados_abi::CURRENT_PROCESSOR_SERVICE {
-        // No World or user-buffer access: answer on the originating CPU.
+    if let Some(result) = local_service(&frame) {
         // SAFETY: the assembly entry owns this writable aligned frame.
         unsafe {
             let context = context.cast_mut();
-            (&raw mut (*context).rax).write(u64::from(crate::arch::smp::processor_number()));
+            (&raw mut (*context).rax).write(result);
+            if frame.is_compat() {
+                // As in session::service, EDX:EAX holds a 64-bit result.
+                (&raw mut (*context).rdx).write(result >> 32);
+            }
             (&raw mut (*context).flags).write((frame.flags & 0x0000_0000_0024_0cd5) | 0x202);
         }
         return context;

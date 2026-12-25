@@ -593,6 +593,7 @@ pub(crate) unsafe fn run(
         crate::drivers::elitebook::Monitor::start(devices.elitebook_lpc, firmware, boot);
     bootlog::line(format_args!("deados: boot: calibrating platform clock"));
     let clock = Clock::new().expect("platform time owner");
+    clock.publish();
     let power_controls = arch::power::Controls::start(firmware, battery.is_some(), sleep, &clock);
     if let Some(monitor) = &mut battery {
         monitor.refresh(&clock);

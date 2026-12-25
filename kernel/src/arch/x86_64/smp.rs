@@ -4,7 +4,8 @@
 //! apicsmp.c (8987d721ced02111ca356d3199dc5979a975d9db), checked against
 //! Intel MP 1.4 B.4 and ACPI MADT. No foreign runtime is linked. User address
 //! mappings, device owners and the executive World remain BSP-owned. APs
-//! execute either scoped kernel RAM work or admitted CPL3 slices. Before any
+//! execute either scoped kernel RAM work or admitted CPL3 slices, and answer
+//! services that need neither the World nor user memory. Before any
 //! user-memory access or table mutation, the BSP joins all user slices.
 use super::{
     faults, physical,
@@ -12,7 +13,7 @@ use super::{
     user::{self, Context},
 };
 use crate::drivers::{
-    clock::{Clock, ticks},
+    clock::{Clock, stamp, ticks},
     serial::Serial,
 };
 use core::{
@@ -54,6 +55,7 @@ const PARKED: u8 = 8;
 const USER_READY: u8 = 9;
 const USER_RUNNING: u8 = 10;
 const USER_DONE: u8 = 11;
+const COMPARE: u8 = 12;
 
 #[derive(Clone, Copy)]
 pub(crate) enum UserReturn {
@@ -106,6 +108,8 @@ struct Cpu {
     user_launched: AtomicU64,
     // The idle AP checks its mailbox before HLT while this is set.
     polling: AtomicBool,
+    // Set by the BSP while the AP is idle, before it launches a slice.
+    counter_in_step: AtomicBool,
     user: UnsafeCell<UserSlice>,
 }
 impl Cpu {
@@ -126,6 +130,7 @@ impl Cpu {
             user_root: AtomicU64::new(0),
             user_launched: AtomicU64::new(0),
             polling: AtomicBool::new(false),
+            counter_in_step: AtomicBool::new(false),
             user: UnsafeCell::new(UserSlice::empty()),
         }
     }
@@ -156,6 +161,11 @@ static APIC: AtomicU64 = AtomicU64::new(0);
 // Supervisor UC mapping of the LAPIC page, published with `APIC`.
 static APIC_REGISTERS: AtomicU64 = AtomicU64::new(0);
 static TSC_HZ: AtomicU64 = AtomicU64::new(0);
+// One BSP/AP counter comparison at a time, owned by `compare_counters`.
+static COUNTER_ACTIVE: AtomicBool = AtomicBool::new(false);
+static COUNTER_BEHIND: AtomicBool = AtomicBool::new(false);
+static COUNTER_LATEST: AtomicU64 = AtomicU64::new(0);
+static COUNTER_ROUNDS: AtomicU64 = AtomicU64::new(0);
 // Immutable after publish, read by the fixed-vector assembly ISR. A
 // spurious interrupt has no EOI; all other PIC paths remain BSP-only.
 #[unsafe(no_mangle)]
@@ -197,6 +207,12 @@ pub(crate) fn processor_ids() -> [u8; 16] {
 pub(crate) fn processor_number() -> u32 {
     let slot = current_slot();
     (online_mask() & ((1u32 << slot) - 1)).count_ones()
+}
+/// The system clock's epoch is a BSP counter value. Only a processor whose
+/// counter follows the BSP's may apply it.
+pub(crate) fn counter_in_step() -> bool {
+    let slot = current_slot();
+    slot == 0 || CPUS[slot].counter_in_step.load(Relaxed)
 }
 pub(crate) fn user_roots_live() -> bool {
     CPUS[1..]
@@ -487,6 +503,8 @@ impl WakePages {
             "deados: S3 CPUs online={}",
             online_count()
         );
+        // The wake can restart each processor's counter separately.
+        compare_counters();
     }
 }
 
@@ -646,6 +664,7 @@ pub(crate) fn initialize(
     );
     if online_count() > 1 {
         verify_workers();
+        compare_counters();
     }
     wake
 }
@@ -772,6 +791,21 @@ extern "C" fn ap_idle(slot: usize) -> ! {
                 cpu.completed.fetch_add(1, Relaxed);
                 cpu.state.store(DONE, Release);
             }
+            COMPARE => {
+                if cpu
+                    .state
+                    .compare_exchange(COMPARE, BUSY, AcqRel, Acquire)
+                    .is_err()
+                {
+                    continue;
+                }
+                polled = None;
+                while COUNTER_ACTIVE.load(Acquire) {
+                    sample_counter();
+                    COUNTER_ROUNDS.fetch_add(1, Release);
+                }
+                cpu.state.store(DONE, Release);
+            }
             STOPPING => {
                 cpu.state.store(PARKED, Release);
                 halt_forever();
@@ -788,7 +822,10 @@ extern "C" fn ap_idle(slot: usize) -> ! {
                 // Pairs with launch_user: either the publisher sees polling
                 // clear and sends a wake, or this check sees its slice.
                 cpu.polling.store(false, SeqCst);
-                if matches!(cpu.state.load(SeqCst), USER_READY | READY | STOPPING) {
+                if matches!(
+                    cpu.state.load(SeqCst),
+                    USER_READY | READY | COMPARE | STOPPING
+                ) {
                     continue;
                 }
                 // IF is clear during the state check. A pending work IPI is
@@ -1022,6 +1059,82 @@ fn verify_workers() {
             );
         }
     }
+}
+/// Compare this counter with the newest value read on either processor. The
+/// load completes before the read, so a smaller value ran behind.
+fn sample_counter() {
+    let latest = COUNTER_LATEST.load(SeqCst);
+    let now = stamp();
+    if now < latest {
+        COUNTER_BEHIND.store(true, Relaxed);
+    }
+    COUNTER_LATEST.fetch_max(now, SeqCst);
+}
+/// The counter keeps one rate in every power state (Intel SDM vol. 3,
+/// "Invariant TSC"). A hypervisor often hides that bit, although it keeps the
+/// virtual counters itself, so only the comparison below applies there.
+fn counter_is_steady() -> bool {
+    const HYPERVISOR: u32 = 1 << 31;
+    const INVARIANT_TSC: u32 = 1 << 8;
+    __cpuid(1).ecx & HYPERVISOR != 0
+        || __cpuid(0x8000_0000).eax >= 0x8000_0007 && __cpuid(0x8000_0007).edx & INVARIANT_TSC != 0
+}
+/// Find the idle APs whose counters agree with the BSP's. Both sides sample
+/// against one shared maximum. An offset in either direction shows up once it
+/// exceeds the time a value takes to travel between the two processors, and
+/// user threads cannot observe a smaller one either.
+fn compare_counters() {
+    const ROUNDS: u64 = 2048;
+    let steady = counter_is_steady();
+    let mut agreed = 1u32;
+    for slot in 1..MAX_CPUS {
+        if online_mask() & (1 << slot) == 0 {
+            continue;
+        }
+        let cpu = &CPUS[slot];
+        cpu.counter_in_step.store(false, Relaxed);
+        if !steady {
+            continue;
+        }
+        assert_eq!(cpu.state.load(Acquire), IDLE);
+        COUNTER_LATEST.store(0, Relaxed);
+        COUNTER_ROUNDS.store(0, Relaxed);
+        COUNTER_BEHIND.store(false, Relaxed);
+        COUNTER_ACTIVE.store(true, Relaxed);
+        cpu.state.store(COMPARE, Release);
+        // An AP that misses this wake takes no samples and stays out of step.
+        let _ = ipi(cpu.apic_id.load(Relaxed), WORK_VECTOR);
+        let mut rounds = 0;
+        let sampled = wait(100_000, || {
+            sample_counter();
+            rounds += 1;
+            rounds >= ROUNDS && COUNTER_ROUNDS.load(Acquire) >= ROUNDS
+        });
+        COUNTER_ACTIVE.store(false, Release);
+        // Take back an unclaimed request. Otherwise the AP must finish first.
+        if cpu
+            .state
+            .compare_exchange(COMPARE, IDLE, AcqRel, Acquire)
+            .is_err()
+        {
+            if !wait(2_000_000, || cpu.state.load(Acquire) == DONE) {
+                let _ = writeln!(
+                    Serial::emergency(),
+                    "deados: cpu {slot} counter comparison did not return"
+                );
+                super::stop(0x11);
+            }
+            cpu.state.store(IDLE, Release);
+        }
+        if sampled && !COUNTER_BEHIND.load(Relaxed) {
+            cpu.counter_in_step.store(true, Relaxed);
+            agreed |= 1 << slot;
+        }
+    }
+    let _ = writeln!(
+        Serial::emergency(),
+        "deados: SMP clock mask={agreed:#x} steady={steady}"
+    );
 }
 pub(crate) fn quiesce() {
     let mask = online_mask();

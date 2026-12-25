@@ -7792,8 +7792,14 @@ other services join every AP slice first. An AP entering a general syscall saves
 service context and interrupts the BSP, which dispatches it at once, even
 from user mode, without replaying the user instruction. Stack faults are
 resolved by the owner before the exact faulting context retries on an
-eligible CPU; terminal exceptions are disposed of by the owner. A CPU-local
-processor number query needs no shared kernel owner. This deliberately
+eligible CPU; terminal exceptions are disposed of by the owner. Processor
+number, tick count, performance counter and UTC time queries need no shared
+kernel owner, so the calling CPU answers them without ending its slice. Boot
+and S3 wake compare each AP's TSC with the BSP's. An AP whose counter differs,
+or a processor without an invariant TSC outside a hypervisor, sends its clock
+queries to the BSP. So do 32-bit performance counter and UTC time queries,
+whose operation is in user memory. `user/tests/clock_services.rs` is the
+native/guest PE check. This deliberately
 serializes general kernel services on the BSP; it is not a fine-grained SMP
 kernel or asynchronous shootdown implementation. The PIT tick preempts BSP
 CPL3 approximately every 10 ms. An AP slice runs until it enters the kernel,
