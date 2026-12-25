@@ -372,7 +372,32 @@ impl<'a> PhysicalMemory<'a> {
         }
         let mut start = 0;
         let mut length = 0;
-        for (word_index, &word) in self.bits.iter().take(words).enumerate() {
+        let limit = words.min(self.bits.len());
+        for word_index in 0..limit {
+            let word = self.bits[word_index];
+            if word == u64::MAX {
+                length = 0;
+                continue;
+            }
+            if word == 0 {
+                if length == 0 {
+                    start = word_index * 64;
+                }
+                length += 64;
+                if length >= pages {
+                    self.mark(start as u64, (start + pages) as u64, true);
+                    self.free -= pages;
+                    self.allocated += pages;
+                    self.peak_allocated = self.peak_allocated.max(self.allocated);
+                    self.peak_commit = self.peak_commit.max(self.committed_pages());
+                    return Ok(FrameRun {
+                        address: start as u64 * PAGE_BYTES,
+                        pages,
+                        owner: self.owner,
+                    });
+                }
+                continue;
+            }
             let mut bit = 0;
             while bit < 64 {
                 let shifted = word >> bit;
@@ -404,6 +429,25 @@ impl<'a> PhysicalMemory<'a> {
         Err(Error::Exhausted)
     }
 
+    fn all_marked(&self, mut first: usize, end: usize) -> bool {
+        while first < end {
+            let word = first / 64;
+            let stop = end.min((word + 1) * 64);
+            let low = first % 64;
+            let count = stop - first;
+            let mask = if count == 64 {
+                u64::MAX
+            } else {
+                ((1u64 << count) - 1) << low
+            };
+            if self.bits[word] & mask != mask {
+                return false;
+            }
+            first = stop;
+        }
+        true
+    }
+
     /// Every PFN remains exclusively owned by the run until this operation.
     /// A refused release returns the original capability.
     pub fn release_run(&mut self, run: FrameRun) -> Result<(), (Error, FrameRun)> {
@@ -414,8 +458,10 @@ impl<'a> PhysicalMemory<'a> {
         let Some(end) = start.checked_add(run.pages) else {
             return Err((Error::AllocationState, run));
         };
-        if end > self.bits.len() * 64 || run.pages == 0 || run.pages > self.allocated
-            || (start..end).any(|p| self.bits[p / 64] & (1u64 << (p % 64)) == 0)
+        if end > self.bits.len() * 64
+            || run.pages == 0
+            || run.pages > self.allocated
+            || !self.all_marked(start, end)
         {
             return Err((Error::AllocationState, run));
         }
@@ -425,26 +471,45 @@ impl<'a> PhysicalMemory<'a> {
         self.hint = self.hint.min(start / 64);
         Ok(())
     }
+    #[cold]
+    #[inline(never)]
+    fn find_free_word(bits: &[u64], hint: usize) -> Option<usize> {
+        let split = hint.min(bits.len());
+        if let Some(off) = bits[split..].iter().position(|&word| word != u64::MAX) {
+            return Some(split + off);
+        }
+        bits[..split].iter().position(|&word| word != u64::MAX)
+    }
+
     fn allocate_raw(&mut self) -> Result<Frame, Error> {
-        for offset in 0..self.bits.len() {
-            let index = (self.hint + offset) % self.bits.len();
-            let available = !self.bits[index];
-            if available == 0 {
-                continue;
-            }
-            let bit = available.trailing_zeros() as usize;
-            self.bits[index] |= 1u64 << bit;
+        let hint = self.hint;
+        if let Some(word) = self.bits.get_mut(hint)
+            && *word != u64::MAX
+        {
+            let bit = (!*word).trailing_zeros() as usize;
+            *word |= 1u64 << bit;
             self.free -= 1;
             self.allocated += 1;
             self.peak_allocated = self.peak_allocated.max(self.allocated);
             self.peak_commit = self.peak_commit.max(self.committed_pages());
-            self.hint = index;
             return Ok(Frame {
-                address: ((index * 64 + bit) as u64) * PAGE_BYTES,
+                address: ((hint * 64 + bit) as u64) * PAGE_BYTES,
                 owner: self.owner,
             });
         }
-        Err(Error::AllocationState)
+        let index = Self::find_free_word(self.bits, hint).ok_or(Error::AllocationState)?;
+        let available = !self.bits[index];
+        let bit = available.trailing_zeros() as usize;
+        self.bits[index] |= 1u64 << bit;
+        self.free -= 1;
+        self.allocated += 1;
+        self.peak_allocated = self.peak_allocated.max(self.allocated);
+        self.peak_commit = self.peak_commit.max(self.committed_pages());
+        self.hint = index;
+        Ok(Frame {
+            address: ((index * 64 + bit) as u64) * PAGE_BYTES,
+            owner: self.owner,
+        })
     }
     pub fn commit_available(&self) -> usize {
         self.free - self.pending_commit - self.disk_pool.saturating_sub(self.disk_resident)
@@ -505,10 +570,8 @@ impl<'a> PhysicalMemory<'a> {
             return Err(Error::Exhausted);
         }
         let words = self.paging_slots.div_ceil(64);
-        // Search free bits one word at a time. Keep the next allocation
-        // near the last one; large commits no longer rescan every live slot.
-        for delta in 0..words {
-            let index = (self.paging_hint + delta) % words;
+        let hint = self.paging_hint.min(words);
+        for index in (hint..words).chain(0..hint) {
             let valid = (self.paging_slots - index * 64).min(64);
             // Mask the unused tail of the final word (including slot 65535
             // for the maximum image); it can never become a capability.
@@ -715,9 +778,12 @@ impl<'a> PhysicalMemory<'a> {
         if self.shared_available() == 0 {
             return Err((Error::Exhausted, frame));
         }
-        let Some(index) = (0..SHARED_CAPACITY)
-            .map(|i| (self.shared_hint + i) % SHARED_CAPACITY)
-            .find(|&i| self.shared[i].is_none())
+        let hint = self.shared_hint.min(SHARED_CAPACITY);
+        let Some(index) = self.shared[hint..]
+            .iter()
+            .position(Option::is_none)
+            .map(|i| hint + i)
+            .or_else(|| self.shared[..hint].iter().position(Option::is_none))
         else {
             return Err((Error::Exhausted, frame));
         };
@@ -727,7 +793,11 @@ impl<'a> PhysicalMemory<'a> {
             references: NonZeroU32::MIN,
         });
         self.shared_resident += 1;
-        self.shared_hint = (index + 1) % SHARED_CAPACITY;
+        self.shared_hint = if index + 1 == SHARED_CAPACITY {
+            0
+        } else {
+            index + 1
+        };
         Ok(SharedFrame {
             pfn,
             slot: index as u32,

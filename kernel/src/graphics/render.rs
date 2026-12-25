@@ -159,7 +159,17 @@ impl Surface<'_> {
             return Ok(0);
         };
         let (s, d) = (command.source, command.target);
-        if let Some(copy) = DirectCopy::plan(command, layout, self.layout, r) {
+        let effective_op = match command.op {
+            RasterOp::SourceOver { opacity: 255 } if layout.format() == Format::Bgrx => {
+                RasterOp::Copy
+            }
+            other => other,
+        };
+        let effective = Blit {
+            op: effective_op,
+            ..command
+        };
+        if let Some(copy) = DirectCopy::plan(effective, layout, self.layout, r) {
             if copy.bytes == layout.pitch() && copy.bytes == self.layout.pitch() {
                 let bytes = copy.rows * copy.bytes;
                 self.bytes[copy.to..copy.to + bytes]
@@ -193,33 +203,55 @@ impl Surface<'_> {
             let sx0 = s.left as usize + r.left.abs_diff(d.left) as usize;
             let sy0 = s.top as usize + r.top.abs_diff(d.top) as usize;
             let row_bytes = cols * 4;
+            if matches!(effective_op, RasterOp::SourceOver { opacity: 0 })
+                && self.layout.format() == Format::Bgra
+            {
+                return Ok(r.area());
+            }
             for row in 0..(r.bottom - r.top) as usize {
                 let s_off = layout.at(sx0, sy0 + row);
                 let d_off = self.layout.at(r.left as usize, r.top as usize + row);
                 let s_row = &src[s_off..s_off + row_bytes];
                 let d_row = &mut self.bytes[d_off..d_off + row_bytes];
-                match command.op {
+                let (d_px, _) = d_row.as_chunks_mut::<4>();
+                let (s_px, _) = s_row.as_chunks::<4>();
+                match effective_op {
                     RasterOp::Copy => {
-                        for (dst, sp) in d_row.chunks_exact_mut(4).zip(s_row.chunks_exact(4)) {
-                            let v = (u32::from_le_bytes(sp.try_into().unwrap()) | src_or) & dst_mask;
-                            dst.copy_from_slice(&v.to_le_bytes());
+                        for (dst, &sp) in d_px.iter_mut().zip(s_px) {
+                            let v = (u32::from_le_bytes(sp) | src_or) & dst_mask;
+                            *dst = v.to_le_bytes();
+                        }
+                    }
+                    RasterOp::SourceOver { opacity: 255 } => {
+                        // Opacity 255 leaves premultiplied source components unchanged;
+                        // skip the three redundant `* 255 / 255` scales branchlessly.
+                        for (dst, &sp) in d_px.iter_mut().zip(s_px) {
+                            let sv = u32::from_le_bytes(sp);
+                            let dv = u32::from_le_bytes(*dst) | dst_or;
+                            let inv = 255 - (sv >> 24);
+                            let d_rb = scale_pair(dv & 0x00ff_00ff, inv);
+                            let d_ga = scale_pair((dv >> 8) & 0x00ff_00ff, inv);
+                            let v = (sat_add_pair(sv & 0x00ff_00ff, d_rb)
+                                | (sat_add_pair((sv >> 8) & 0x00ff_00ff, d_ga) << 8))
+                                & dst_mask;
+                            *dst = v.to_le_bytes();
                         }
                     }
                     RasterOp::SourceOver { opacity } => {
                         let op = u32::from(opacity);
-                        for (dst, sp) in d_row.chunks_exact_mut(4).zip(s_row.chunks_exact(4)) {
-                            let sv = u32::from_le_bytes(sp.try_into().unwrap()) | src_or;
-                            let dv = u32::from_le_bytes(dst.try_into().unwrap()) | dst_or;
+                        for (dst, &sp) in d_px.iter_mut().zip(s_px) {
+                            let sv = u32::from_le_bytes(sp) | src_or;
+                            let dv = u32::from_le_bytes(*dst) | dst_or;
                             let v = source_over(sv, dv, op) & dst_mask;
-                            dst.copy_from_slice(&v.to_le_bytes());
+                            *dst = v.to_le_bytes();
                         }
                     }
                     other => {
-                        for (dst, sp) in d_row.chunks_exact_mut(4).zip(s_row.chunks_exact(4)) {
-                            let sv = u32::from_le_bytes(sp.try_into().unwrap()) | src_or;
-                            let dv = u32::from_le_bytes(dst.try_into().unwrap()) | dst_or;
+                        for (dst, &sp) in d_px.iter_mut().zip(s_px) {
+                            let sv = u32::from_le_bytes(sp) | src_or;
+                            let dv = u32::from_le_bytes(*dst) | dst_or;
                             let v = combine(other, sv, dv) & dst_mask;
-                            dst.copy_from_slice(&v.to_le_bytes());
+                            *dst = v.to_le_bytes();
                         }
                     }
                 }

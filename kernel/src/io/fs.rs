@@ -56,14 +56,14 @@ fn u64_at(bytes: &[u8], at: usize) -> u64 {
     u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap())
 }
 // The volume cache checks each cold page during file replacement.
-// Precompute the same reflected CRC-32 recurrence for four byte positions.
-const CRC: [[u32; 256]; 4] = {
-    let mut table = [[0; 256]; 4];
+// Precompute the reflected IEEE CRC-32 slicing-by-8 recurrence.
+const CRC: [[u32; 256]; 8] = {
+    let mut table = [[0; 256]; 8];
     let mut i = 0;
     while i < 256 {
         let mut crc = i as u32;
         let mut n = 0;
-        while n < 4 {
+        while n < 8 {
             let mut bit = 0;
             while bit < 8 {
                 crc = (crc >> 1) ^ (0xedb88320 & 0u32.wrapping_sub(crc & 1));
@@ -77,10 +77,15 @@ const CRC: [[u32; 256]; 4] = {
     table
 };
 fn update(mut crc: u32, bytes: &[u8]) -> u32 {
-    let (words, tail) = bytes.as_chunks::<4>();
-    for &word in words {
-        let [a, b, c, d] = (crc ^ u32::from_le_bytes(word)).to_le_bytes();
-        crc = CRC[3][a as usize] ^ CRC[2][b as usize] ^ CRC[1][c as usize] ^ CRC[0][d as usize];
+    let (blocks, tail) = bytes.as_chunks::<8>();
+    for &block in blocks {
+        let hi = (CRC[3][block[4] as usize] ^ CRC[2][block[5] as usize])
+            ^ (CRC[1][block[6] as usize] ^ CRC[0][block[7] as usize]);
+        let [a, b, c, d] =
+            (crc ^ u32::from_le_bytes([block[0], block[1], block[2], block[3]])).to_le_bytes();
+        crc = ((CRC[7][a as usize] ^ CRC[6][b as usize])
+            ^ (CRC[5][c as usize] ^ CRC[4][d as usize]))
+            ^ hi;
     }
     for &byte in tail {
         crc = (crc >> 8) ^ CRC[0][(crc as u8 ^ byte) as usize];

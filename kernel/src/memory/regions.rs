@@ -168,25 +168,42 @@ impl<const N: usize> Regions<N> {
         }
         let (system, system_end) = self.layout.system_reserved();
         let mut ceiling = self.layout.end();
+        let mut upper = self.entries[..self.len].partition_point(|e| e.unwrap().base < ceiling);
         loop {
             let base = ceiling.checked_sub(bytes).ok_or(RegionError::Capacity)? & !65535;
             if base < self.layout.start() {
                 return Err(RegionError::Capacity);
             }
             let end = base + bytes;
-            let collision = self.entries.iter().flatten()
-                .filter(|r| r.base < end && base < r.end())
-                .map(|r| r.base)
-                .chain((system < end && base < system_end).then_some(system))
-                .min();
+            if upper > 0 && self.entries[upper - 1].unwrap().base >= end {
+                upper = self.entries[..upper].partition_point(|e| e.unwrap().base < end);
+            }
+            let reg_low = if upper > 0 && self.entries[upper - 1].unwrap().end() > base {
+                let first = if upper >= 2 && self.entries[upper - 2].unwrap().end() > base {
+                    self.entries[..upper - 1].partition_point(|e| e.unwrap().end() <= base)
+                } else {
+                    upper - 1
+                };
+                upper = first;
+                Some(self.entries[first].unwrap().base)
+            } else {
+                None
+            };
+            let sys_low = (system < end && base < system_end).then_some(system);
+            let collision = match (reg_low, sys_low) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
             match collision {
                 Some(low) => ceiling = low,
-                None => return Ok(Region {
-                    base,
-                    bytes,
-                    kind: RegionKind::Private,
-                    allocation_protection: protection,
-                }),
+                None => {
+                    return Ok(Region {
+                        base,
+                        bytes,
+                        kind: RegionKind::Private,
+                        allocation_protection: protection,
+                    });
+                }
             }
         }
     }
@@ -203,18 +220,13 @@ impl<const N: usize> Regions<N> {
             .max((system < end && base < system_end).then_some(system_end))
     }
     pub fn next_base(&self, after: u64) -> Option<u64> {
-        self.entries
-            .iter()
-            .flatten()
-            .map(|region| region.base)
-            .filter(|base| *base > after)
-            .min()
+        let index = self.entries[..self.len].partition_point(|r| r.unwrap().base <= after);
+        self.entries.get(index).copied().flatten().map(|r| r.base)
     }
     pub fn reserved_bytes(&self) -> u64 {
-        self.entries
+        self.entries[..self.len]
             .iter()
-            .flatten()
-            .map(|region| region.bytes)
+            .map(|region| region.unwrap().bytes)
             .sum()
     }
     pub fn containing(&self, base: u64, bytes: u64) -> Option<Region> {
