@@ -381,7 +381,16 @@ impl Runner<'_> {
             for g in 0..full {
                 let packed = F4::pack_rgb4(r0[g], r1[g], r2[g]);
                 let base = g << 2;
-                if depth_write {
+                let at0 = p.at[base];
+                let contiguous = p.at[base + 1] == at0 + 1
+                    && p.at[base + 2] == at0 + 2
+                    && p.at[base + 3] == at0 + 3;
+                if contiguous {
+                    if depth_write {
+                        depth[at0..at0 + 4].copy_from_slice(&p.coord[2][base..base + 4]);
+                    }
+                    pixels[at0..at0 + 4].copy_from_slice(&packed);
+                } else if depth_write {
                     for k in 0..4 {
                         let at = p.at[base + k];
                         depth[at] = p.coord[2][base + k];

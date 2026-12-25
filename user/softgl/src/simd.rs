@@ -201,6 +201,11 @@ impl F4 {
     }
 
     #[inline(always)]
+    pub fn cmpne_mask(self, other: Self) -> Self {
+        Self(unsafe { _mm_cmpneq_ps(self.0, other.0) })
+    }
+
+    #[inline(always)]
     pub fn mask_and(self, other: Self) -> Self {
         Self(unsafe { _mm_and_ps(self.0, other.0) })
     }

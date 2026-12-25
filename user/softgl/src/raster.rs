@@ -564,6 +564,23 @@ impl Surface {
             .position(|&mode| mode != 0)
             .filter(|&i| only.is_none_or(|slot| slot == i))
             .map_or(0, |i| c.state.color_mask[i] & 0xffffff);
+        if l == 0 && r == self.width {
+            let range = t * self.width..b * self.width;
+            if mask & 0x4000 != 0 && write != 0 {
+                let pixels = &mut self.pixels[range.clone()];
+                if write == 0xffffff {
+                    pixels.fill(color & 0xffffff);
+                } else {
+                    for p in pixels {
+                        *p = (*p & !write) | (color & write);
+                    }
+                }
+            }
+            if mask & 0x100 != 0 && c.state.depth_mask {
+                self.depth[range].fill(z);
+            }
+            return;
+        }
         for row in t..b {
             let range = row * self.width + l..row * self.width + r;
             if mask & 0x4000 != 0 && write != 0 {
@@ -1184,6 +1201,212 @@ impl Surface {
             let cw = c.p[3];
             let z_less = depth_enabled && depth_func == 0x201;
             if let Some((_, t, du, dv)) = &textures[0] {
+                let flat = ctx.flat;
+                let flat_color = [source.rgb[0], source.rgb[1], source.rgb[2], source.alpha];
+                let a_rgba = F4::from([a.rgb[0], a.rgb[1], a.rgb[2], a.alpha]);
+                let b_rgba = F4::from([b.rgb[0], b.rgb[1], b.rgb[2], b.alpha]);
+                let c_rgba = F4::from([c.rgb[0], c.rgb[1], c.rgb[2], c.alpha]);
+                if (z_less || !depth_enabled)
+                    && let Some((im, linear, env_mode)) = t.fast_pot_env()
+                {
+                    let zero4 = F4::splat(0.);
+                    let one4 = F4::splat(1.);
+                    let az4 = F4::splat(az);
+                    let bz4 = F4::splat(bz);
+                    let cz4 = F4::splat(cz);
+                    let aw4 = F4::splat(aw);
+                    let bw4 = F4::splat(bw);
+                    let cw4 = F4::splat(cw);
+                    let inv4 = F4::splat(inv);
+                    let bias4 = F4::splat(bias);
+                    let auv0 = F4::splat(a.uv[0]);
+                    let buv0 = F4::splat(b.uv[0]);
+                    let cuv0 = F4::splat(c.uv[0]);
+                    let auv1 = F4::splat(a.uv[1]);
+                    let buv1 = F4::splat(b.uv[1]);
+                    let cuv1 = F4::splat(c.uv[1]);
+                    let auv3 = F4::splat(a.uv[3]);
+                    let buv3 = F4::splat(b.uv[3]);
+                    let cuv3 = F4::splat(c.uv[3]);
+                    let is_replace = env_mode == 0x1e01
+                        || (flat
+                            && flat_color[0] == 1.
+                            && flat_color[1] == 1.
+                            && flat_color[2] == 1.);
+                    let fr4 = F4::splat(flat_color[0]);
+                    let fg4 = F4::splat(flat_color[1]);
+                    let fb4 = F4::splat(flat_color[2]);
+                    let ar4 = F4::splat(a.rgb[0]);
+                    let ag4 = F4::splat(a.rgb[1]);
+                    let ab4 = F4::splat(a.rgb[2]);
+                    let br4 = F4::splat(b.rgb[0]);
+                    let bg4 = F4::splat(b.rgb[1]);
+                    let bb4 = F4::splat(b.rgb[2]);
+                    let cr4 = F4::splat(c.rgb[0]);
+                    let cg4 = F4::splat(c.rgb[1]);
+                    let cb4 = F4::splat(c.rgb[2]);
+                    let dx1 = [F4::splat(dx[0]), F4::splat(dx[1]), F4::splat(dx[2])];
+                    let (inc0, inc1, inc2) = (include[0], include[1], include[2]);
+                    for y in ys {
+                        let row_base = y * width;
+                        let e0: [f32; 3] = core::array::from_fn(|i| {
+                            let p = edges[i].0.p;
+                            dx[i] * (xs.start as f32 + 0.5 - p[0])
+                                + dy[i] * (y as f32 + 0.5 - p[1])
+                        });
+                        let Some((lo, hi)) = clamp_span(e0) else {
+                            continue;
+                        };
+                        let mut e = e0;
+                        for _ in 0..lo {
+                            e[0] += dx[0];
+                            e[1] += dx[1];
+                            e[2] += dx[2];
+                        }
+                        let mut x = xs.start + lo;
+                        let end_x = xs.start + hi;
+                        if end_x - x >= 4 {
+                            let step_v = |v: f32, d: f32| {
+                                let v1 = v + d;
+                                let v2 = v1 + d;
+                                let v3 = v2 + d;
+                                F4::from([v, v1, v2, v3])
+                            };
+                            let mut eu = step_v(e[0], dx[0]);
+                            let mut ev = step_v(e[1], dx[1]);
+                            let mut ew = step_v(e[2], dx[2]);
+                            while x + 4 <= end_x {
+                                let cov = eu
+                                    .edge_mask(inc0)
+                                    .mask_and(ev.edge_mask(inc1))
+                                    .mask_and(ew.edge_mask(inc2));
+                                let cm = cov.movemask();
+                                if cm != 0 {
+                                    let at = row_base + x;
+                                    let (pass, pm, d4, old_z) = if z_less {
+                                        let d4 = ((eu * az4 + ev * bz4 + ew * cz4) * inv4 + bias4)
+                                            .clamp(zero4, one4);
+                                        let old_z = F4::from([
+                                            self.depth[at],
+                                            self.depth[at + 1],
+                                            self.depth[at + 2],
+                                            self.depth[at + 3],
+                                        ]);
+                                        let pass = cov.mask_and(d4.cmplt_mask(old_z));
+                                        (pass, pass.movemask(), d4, old_z)
+                                    } else {
+                                        (cov, cm, zero4, zero4)
+                                    };
+                                    if pm != 0 {
+                                        let u = eu * aw4;
+                                        let v = ev * bw4;
+                                        let w = ew * cw4;
+                                        let den = u * auv3 + v * buv3 + w * cuv3;
+                                        let pass = pass.mask_and(den.cmpne_mask(zero4));
+                                        let pm = pass.movemask();
+                                        if pm != 0 {
+                                            let uv0 = (u * auv0 + v * buv0 + w * cuv0) / den;
+                                            let uv1 = (u * auv1 + v * buv1 + w * cuv1) / den;
+                                            let [mut r, mut g, mut b_, _] = if linear {
+                                                im.sample_bilinear_pot4(uv0, uv1)
+                                            } else {
+                                                im.sample_nearest_pot4(uv0, uv1)
+                                            };
+                                            if !is_replace {
+                                                if flat {
+                                                    r = fr4 * r;
+                                                    g = fg4 * g;
+                                                    b_ = fb4 * b_;
+                                                } else {
+                                                    let scale = one4 / (u + v + w);
+                                                    r = ((u * ar4 + v * br4 + w * cr4) * scale) * r;
+                                                    g = ((u * ag4 + v * bg4 + w * cg4) * scale) * g;
+                                                    b_ = ((u * ab4 + v * bb4 + w * cb4) * scale)
+                                                        * b_;
+                                                }
+                                            }
+                                            let packed4 = F4::pack_rgb4(r, g, b_);
+                                            if pm == 0xf {
+                                                if depth_write {
+                                                    self.depth[at..at + 4]
+                                                        .copy_from_slice(&d4.array());
+                                                }
+                                                self.pixels[at..at + 4].copy_from_slice(&packed4);
+                                            } else {
+                                                if depth_write {
+                                                    let nz = F4::blend_mask(pass, d4, old_z);
+                                                    self.depth[at..at + 4]
+                                                        .copy_from_slice(&nz.array());
+                                                }
+                                                let old_px = [
+                                                    self.pixels[at],
+                                                    self.pixels[at + 1],
+                                                    self.pixels[at + 2],
+                                                    self.pixels[at + 3],
+                                                ];
+                                                let np = F4::blend_mask_u32(pass, packed4, old_px);
+                                                self.pixels[at..at + 4].copy_from_slice(&np);
+                                            }
+                                        }
+                                    }
+                                }
+                                eu = (((eu + dx1[0]) + dx1[0]) + dx1[0]) + dx1[0];
+                                ev = (((ev + dx1[1]) + dx1[1]) + dx1[1]) + dx1[1];
+                                ew = (((ew + dx1[2]) + dx1[2]) + dx1[2]) + dx1[2];
+                                x += 4;
+                            }
+                            e = [eu.array()[0], ev.array()[0], ew.array()[0]];
+                        }
+                        while x < end_x {
+                            let [u0, v0, w0] = e;
+                            e[0] += dx[0];
+                            e[1] += dx[1];
+                            e[2] += dx[2];
+                            if (u0 > 0. || (u0 == 0. && inc0))
+                                && (v0 > 0. || (v0 == 0. && inc1))
+                                && (w0 > 0. || (w0 == 0. && inc2))
+                            {
+                                let at = row_base + x;
+                                let depth = if z_less {
+                                    let d =
+                                        ((u0 * az + v0 * bz + w0 * cz) * inv + bias).clamp(0., 1.);
+                                    if !(d < self.depth[at]) {
+                                        x += 1;
+                                        continue;
+                                    }
+                                    d
+                                } else {
+                                    0.
+                                };
+                                let (u, v, w) = (u0 * aw, v0 * bw, w0 * cw);
+                                let den = u * a.uv[3] + v * b.uv[3] + w * c.uv[3];
+                                if den != 0. {
+                                    let q0 = u * a.uv[0] + v * b.uv[0] + w * c.uv[0];
+                                    let q1 = u * a.uv[1] + v * b.uv[1] + w * c.uv[1];
+                                    let [uv0, uv1, _, scale] = (F4::from([q0, q1, 0., 1.])
+                                        / F4::from([den, den, den, u + v + w]))
+                                    .array();
+                                    let base_color = if flat {
+                                        flat_color
+                                    } else {
+                                        ((a_rgba * F4::splat(u)
+                                            + b_rgba * F4::splat(v)
+                                            + c_rgba * F4::splat(w))
+                                            * F4::splat(scale))
+                                        .array()
+                                    };
+                                    let color = t.apply([uv0, uv1], 0., base_color, 0.);
+                                    if depth_write {
+                                        self.depth[at] = depth;
+                                    }
+                                    self.pixels[at] = pack([color[0], color[1], color[2]]);
+                                }
+                            }
+                            x += 1;
+                        }
+                    }
+                    return;
+                }
                 let [tw, th] = t.size();
                 let needs_fp = t.needs_footprint();
                 let uses_ref = t.uses_reference();
@@ -1192,11 +1415,6 @@ impl Surface {
                 let d2 = F4::from([du[2], du[2], dv[2], dv[2]]);
                 let twh = F4::from([tw, th, tw, th]);
                 let area4 = F4::splat(abs_area);
-                let flat = ctx.flat;
-                let flat_color = [source.rgb[0], source.rgb[1], source.rgb[2], source.alpha];
-                let a_rgba = F4::from([a.rgb[0], a.rgb[1], a.rgb[2], a.alpha]);
-                let b_rgba = F4::from([b.rgb[0], b.rgb[1], b.rgb[2], b.alpha]);
-                let c_rgba = F4::from([c.rgb[0], c.rgb[1], c.rgb[2], c.alpha]);
                 for y in ys {
                     let row_base = y * width;
                     let e0: [f32; 3] = core::array::from_fn(|i| {

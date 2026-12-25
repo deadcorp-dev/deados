@@ -1430,7 +1430,7 @@ impl Image {
     }
 
     #[inline]
-    fn sample_bilinear_pot4(&self, u: F4, v: F4) -> [F4; 4] {
+    pub(crate) fn sample_bilinear_pot4(&self, u: F4, v: F4) -> [F4; 4] {
         let [w, h] = self.size;
         let half = F4::splat(0.5);
         let x = u * F4::splat(w as f32) - half;
@@ -1466,6 +1466,32 @@ impl Image {
         let p2 = self.sample_bilinear_pot([ua[2], va[2]]);
         let p3 = self.sample_bilinear_pot([ua[3], va[3]]);
         F4::transpose4(p0, p1, p2, p3)
+    }
+
+    #[inline]
+    pub(crate) fn sample_nearest_pot4(&self, u: F4, v: F4) -> [F4; 4] {
+        let [w, h] = self.size;
+        let x = u * F4::splat(w as f32);
+        let y = v * F4::splat(h as f32);
+        let wm = w - 1;
+        let hm = h - 1;
+        let w_shift = w.trailing_zeros();
+        let pixels = self.colors();
+        if let (Some((ix, _)), Some((iy, _))) = (x.floor_checked(), y.floor_checked()) {
+            let p0 = F4::rgba(pixels[((iy[0] as usize & hm) << w_shift) + (ix[0] as usize & wm)]);
+            let p1 = F4::rgba(pixels[((iy[1] as usize & hm) << w_shift) + (ix[1] as usize & wm)]);
+            let p2 = F4::rgba(pixels[((iy[2] as usize & hm) << w_shift) + (ix[2] as usize & wm)]);
+            let p3 = F4::rgba(pixels[((iy[3] as usize & hm) << w_shift) + (ix[3] as usize & wm)]);
+            return F4::transpose4(p0, p1, p2, p3);
+        }
+        let xa = x.array();
+        let ya = y.array();
+        let lane = |k: usize| {
+            let i = floor(xa[k]) as usize & wm;
+            let j = (floor(ya[k]) as usize & hm) << w_shift;
+            F4::rgba(pixels[j + i])
+        };
+        F4::transpose4(lane(0), lane(1), lane(2), lane(3))
     }
 }
 impl<'a> Sampler<'a> {
@@ -1598,6 +1624,28 @@ impl<'a> Sampler<'a> {
     #[inline]
     pub fn uses_reference(&self) -> bool {
         self.state.compare && self.base.depth_bits() != 0
+    }
+
+    /// Returns `(image, linear, env_mode)` when the sampler supports direct
+    /// 4-wide power-of-two `REPEAT` sampling under `MODULATE` or `REPLACE`.
+    #[inline]
+    pub(crate) fn fast_pot_env(&self) -> Option<(&'a Image, bool, u32)> {
+        if self.needs_footprint()
+            || self.base.depth_bits() != 0
+            || self.base.srgb()
+            || self.base.rgtc()
+            || self.obj.target == TEXTURE_1D
+            || self.state.wrap != [REPEAT, REPEAT]
+            || !matches!(self.env.mode, MODULATE | REPLACE)
+            || self.base.format == Format::Alpha
+        {
+            return None;
+        }
+        let im = self.level(0)?;
+        if !im.size[0].is_power_of_two() || !im.size[1].is_power_of_two() {
+            return None;
+        }
+        Some((im, self.state.mag & 1 != 0, self.env.mode))
     }
     #[inline]
     pub fn apply(&self, uv: [f32; 2], rho2: f32, color: Rgba, reference: f32) -> Rgba {
@@ -1761,13 +1809,23 @@ impl<'a> Sampler<'a> {
         };
         let [w, h] = im.size;
         let groups = (count + 3) >> 2;
-        if linear && wrap == [REPEAT, REPEAT] && w.is_power_of_two() && h.is_power_of_two() {
-            for g in 0..groups {
-                let [r, g_, b, a] = im.sample_bilinear_pot4(u[g], v[g]);
-                out[0][g] = r;
-                out[1][g] = g_;
-                out[2][g] = b;
-                out[3][g] = a;
+        if wrap == [REPEAT, REPEAT] && w.is_power_of_two() && h.is_power_of_two() {
+            if linear {
+                for g in 0..groups {
+                    let [r, g_, b, a] = im.sample_bilinear_pot4(u[g], v[g]);
+                    out[0][g] = r;
+                    out[1][g] = g_;
+                    out[2][g] = b;
+                    out[3][g] = a;
+                }
+            } else {
+                for g in 0..groups {
+                    let [r, g_, b, a] = im.sample_nearest_pot4(u[g], v[g]);
+                    out[0][g] = r;
+                    out[1][g] = g_;
+                    out[2][g] = b;
+                    out[3][g] = a;
+                }
             }
             return true;
         }
