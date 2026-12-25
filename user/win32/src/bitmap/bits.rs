@@ -132,11 +132,21 @@ impl Image {
             None => self.data.as_mut_ptr(),
         }
     }
-    fn pixels(&self) -> *const u32 {
+    pub(super) fn pixels(&self) -> *const u32 {
         match &self.mapping {
             Some(view) => view.pixels,
             None => self.data.as_ptr(),
         }
+    }
+    #[inline(always)]
+    pub(super) fn row_words(&self, y: usize) -> usize {
+        debug_assert_eq!(self.depth, 32);
+        debug_assert!(y < self.height);
+        (if self.top_down {
+            y
+        } else {
+            self.height - 1 - y
+        }) * self.width
     }
     fn row(&self, y: usize) -> usize {
         (if self.top_down {

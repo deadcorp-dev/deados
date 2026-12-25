@@ -164,6 +164,19 @@ impl Table {
         let id = self.dc(h)?.selected;
         self.image(id)
     }
+    fn surface_index(&self, h: Handle) -> Result<usize, u32> {
+        let id = self
+            .dc
+            .iter()
+            .flatten()
+            .find(|dc| dc.handle == h)
+            .ok_or(6u32)?
+            .selected;
+        self.images
+            .iter()
+            .position(|slot| slot.as_ref().is_some_and(|b| b.handle == id))
+            .ok_or(6u32)
+    }
     fn in_use(&self, h: Handle) -> bool {
         self.dc
             .iter()

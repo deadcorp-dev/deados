@@ -218,6 +218,30 @@ pub unsafe extern "system" fn StretchDIBits(
     }
 }
 
+fn upload_window_raw(
+    dc: Handle,
+    x: i32,
+    y: i32,
+    width: usize,
+    height: usize,
+    bottom_up: u32,
+    pixels: *const u32,
+) -> i32 {
+    if width > 8192 || height > 8192 {
+        return 0;
+    }
+    let packet = abi::Blit {
+        x,
+        y,
+        width: width as u32,
+        height: height as u32,
+        stride: width as u32 * 4,
+        bottom_up,
+        pixels: pixels as u64,
+    };
+    i32::try_from(native(abi::BLIT, dc as u64, (&raw const packet) as u64, 0)).unwrap_or(0)
+}
+
 fn stretch(
     dest: Handle,
     x: i32,
@@ -255,6 +279,7 @@ fn stretch(
     }
     let (mut w, mut h, mut sw, mut sh) =
         (width as usize, height as usize, sw as usize, sh as usize);
+    let (sxu, syu) = (sx as usize, sy as usize);
     access(|t| {
         let mode = if local(dest) {
             t.dc(dest)?.stretch
@@ -264,26 +289,404 @@ fn stretch(
         if !matches!(mode, 1..=3) {
             return Err(50);
         }
-        let input = if let Source::Dc(dc) = source
+        let src_idx = if let Source::Dc(dc) = source
             && local(dc)
         {
-            let b = t.surface(dc)?;
+            let idx = t.surface_index(dc)?;
+            let b = t.images[idx].as_ref().ok_or(6u32)?;
             // Windows 26100 clips an unscaled SRCCOPY to the source bitmap.
             // Leave the destination outside the intersection untouched.
             if (w, h) == (sw, sh) {
-                w = w.min(b.width.saturating_sub(sx as usize));
-                h = h.min(b.height.saturating_sub(sy as usize));
+                w = w.min(b.width.saturating_sub(sxu));
+                h = h.min(b.height.saturating_sub(syu));
                 if w == 0 || h == 0 {
                     return Err(87);
                 }
                 (sw, sh) = (w, h);
-            } else if sx as usize + sw > b.width || sy as usize + sh > b.height {
+            } else if sxu + sw > b.width || syu + sh > b.height {
                 return Err(87);
             }
-            Some(b)
+            Some(idx)
         } else {
             None
         };
+        let bounds = Rect {
+            left: x,
+            top: y,
+            right: x.checked_add(w as i32).ok_or(87u32)?,
+            bottom: y.checked_add(h as i32).ok_or(87u32)?,
+        };
+        let clip = t
+            .styles
+            .iter()
+            .find(|s| s.dc == dest)
+            .and_then(|s| s.clip.as_deref());
+        let pieces = if let Some(clip) = clip {
+            regions::combine(clip, &[bounds], 1)?
+        } else {
+            Vec::new()
+        };
+        let rects = if clip.is_some() {
+            &pieces[..]
+        } else {
+            core::slice::from_ref(&bounds)
+        };
+
+        // Fast zero-allocation paths for local -> local (distinct or self-blit 1:1 / DDA stretch).
+        if let Some(s_idx) = src_idx
+            && local(dest)
+        {
+            let d_idx = t.surface_index(dest)?;
+            if (w, h) == (sw, sh) {
+                if s_idx != d_idx {
+                    let (src_img, dst_img) = if s_idx < d_idx {
+                        let (lo, hi) = t.images.split_at_mut(d_idx);
+                        (lo[s_idx].as_ref().ok_or(6u32)?, hi[0].as_mut().ok_or(6u32)?)
+                    } else {
+                        let (lo, hi) = t.images.split_at_mut(s_idx);
+                        (hi[0].as_ref().ok_or(6u32)?, lo[d_idx].as_mut().ok_or(6u32)?)
+                    };
+                    if src_img.depth == 32 && dst_img.depth == 32 {
+                        let s_ptr = src_img.pixels();
+                        let d_ptr = dst_img.pixel_ptr();
+                        let (s_w, s_h, s_td) = (src_img.width, src_img.height, src_img.top_down);
+                        let (d_w, d_h, d_td) = (dst_img.width, dst_img.height, dst_img.top_down);
+                        for r in rects {
+                            let y0 = r.top.max(0);
+                            let y1 = r.bottom.min(d_h as i32);
+                            let x0 = r.left.max(0);
+                            let x1 = r.right.min(d_w as i32);
+                            if x0 >= x1 || y0 >= y1 {
+                                continue;
+                            }
+                            let cols = (x1 - x0) as usize;
+                            let rows = (y1 - y0) as usize;
+                            let src_x0 = sxu + (x0 - x) as usize;
+                            let src_y0 = syu + (y0 - y) as usize;
+                            if cols == s_w && cols == d_w && s_td == d_td && src_x0 == 0 && x0 == 0
+                            {
+                                let s_off = if s_td {
+                                    src_y0 * s_w
+                                } else {
+                                    (s_h - src_y0 - rows) * s_w
+                                };
+                                let d_off = if d_td {
+                                    y0 as usize * d_w
+                                } else {
+                                    (d_h - y0 as usize - rows) * d_w
+                                };
+                                unsafe {
+                                    core::ptr::copy_nonoverlapping(
+                                        s_ptr.add(s_off),
+                                        d_ptr.add(d_off),
+                                        rows * cols,
+                                    );
+                                }
+                            } else {
+                                for row in 0..rows {
+                                    let s_off = src_img.row_words(src_y0 + row) + src_x0;
+                                    let d_off = dst_img.row_words(y0 as usize + row) + x0 as usize;
+                                    unsafe {
+                                        core::ptr::copy_nonoverlapping(
+                                            s_ptr.add(s_off),
+                                            d_ptr.add(d_off),
+                                            cols,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        for r in rects {
+                            let y0 = r.top.max(0);
+                            let y1 = r.bottom.min(dst_img.height as i32);
+                            let x0 = r.left.max(0);
+                            let x1 = r.right.min(dst_img.width as i32);
+                            for dy in y0..y1 {
+                                let sy_row = syu + (dy - y) as usize;
+                                for dx in x0..x1 {
+                                    let px = src_img.read(sxu + (dx - x) as usize, sy_row);
+                                    dst_img.write(dx as usize, dy as usize, px);
+                                }
+                            }
+                        }
+                    }
+                    return Ok(1);
+                } else if rects.len() == 1 {
+                    let img = t.images[d_idx].as_mut().ok_or(6u32)?;
+                    if img.depth == 32 {
+                        let r = rects[0];
+                        let y0 = r.top.max(0);
+                        let y1 = r.bottom.min(img.height as i32);
+                        let x0 = r.left.max(0);
+                        let x1 = r.right.min(img.width as i32);
+                        if x0 < x1 && y0 < y1 {
+                            let cols = (x1 - x0) as usize;
+                            let rows = (y1 - y0) as usize;
+                            let src_x0 = sxu + (x0 - x) as usize;
+                            let src_y0 = syu + (y0 - y) as usize;
+                            let ptr = img.pixel_ptr();
+                            // Copy bottom-to-top when scrolling downward in logical coordinates
+                            // so overlapping rows are read before being overwritten.
+                            if y > sy {
+                                for row in (0..rows).rev() {
+                                    let s_off = img.row_words(src_y0 + row) + src_x0;
+                                    let d_off = img.row_words(y0 as usize + row) + x0 as usize;
+                                    unsafe {
+                                        core::ptr::copy(ptr.add(s_off), ptr.add(d_off), cols);
+                                    }
+                                }
+                            } else {
+                                for row in 0..rows {
+                                    let s_off = img.row_words(src_y0 + row) + src_x0;
+                                    let d_off = img.row_words(y0 as usize + row) + x0 as usize;
+                                    unsafe {
+                                        core::ptr::copy(ptr.add(s_off), ptr.add(d_off), cols);
+                                    }
+                                }
+                            }
+                        }
+                        return Ok(1);
+                    }
+                }
+            } else if s_idx != d_idx {
+                let (src_img, dst_img) = if s_idx < d_idx {
+                    let (lo, hi) = t.images.split_at_mut(d_idx);
+                    (lo[s_idx].as_ref().ok_or(6u32)?, hi[0].as_mut().ok_or(6u32)?)
+                } else {
+                    let (lo, hi) = t.images.split_at_mut(s_idx);
+                    (hi[0].as_ref().ok_or(6u32)?, lo[d_idx].as_mut().ok_or(6u32)?)
+                };
+                if src_img.depth == 32 && dst_img.depth == 32 {
+                    let s_ptr = src_img.pixels();
+                    let d_ptr = dst_img.pixel_ptr();
+                    let x_step_q = sw / w;
+                    let x_step_r = sw % w;
+                    let y_step_q = sh / h;
+                    let y_step_r = sh % h;
+                    let nearest = mode == 3 || (sw <= w && sh <= h);
+                    for r in rects {
+                        let y0 = r.top.max(0);
+                        let y1 = r.bottom.min(dst_img.height as i32);
+                        let x0 = r.left.max(0);
+                        let x1 = r.right.min(dst_img.width as i32);
+                        if x0 >= x1 || y0 >= y1 {
+                            continue;
+                        }
+                        let cols = (x1 - x0) as usize;
+                        let x_num0 = (x0 - x) as usize * sw;
+                        let u_init = x_num0 / w;
+                        let x_rem_init = x_num0 % w;
+                        let y_num0 = (y0 - y) as usize * sh;
+                        let mut top = y_num0 / h;
+                        let mut y_rem = y_num0 % h;
+                        let mut prev_span: Option<(usize, usize, usize)> = None;
+                        for dy in y0..y1 {
+                            let mut next_top = top + y_step_q;
+                            let mut next_y_rem = y_rem + y_step_r;
+                            if next_y_rem >= h {
+                                next_y_rem -= h;
+                                next_top += 1;
+                            }
+                            let bottom = if nearest { top + 1 } else { next_top.max(top + 1) };
+                            let d_off = dst_img.row_words(dy as usize) + x0 as usize;
+                            if let Some((p_top, p_bot, p_off)) = prev_span
+                                && p_top == top
+                                && p_bot == bottom
+                            {
+                                unsafe {
+                                    core::ptr::copy_nonoverlapping(
+                                        d_ptr.add(p_off),
+                                        d_ptr.add(d_off),
+                                        cols,
+                                    );
+                                }
+                            } else if nearest {
+                                let sp = unsafe { s_ptr.add(src_img.row_words(syu + top) + sxu) };
+                                let dp = unsafe { d_ptr.add(d_off) };
+                                let mut u = u_init;
+                                let mut x_rem = x_rem_init;
+                                for i in 0..cols {
+                                    unsafe { dp.add(i).write(sp.add(u).read()) };
+                                    u += x_step_q;
+                                    x_rem += x_step_r;
+                                    let carry = usize::from(x_rem >= w);
+                                    u += carry;
+                                    x_rem = x_rem.wrapping_sub(carry.wrapping_neg() & w);
+                                }
+                                prev_span = Some((top, bottom, d_off));
+                            } else {
+                                let dp = unsafe { d_ptr.add(d_off) };
+                                let mut left = u_init;
+                                let mut x_rem = x_rem_init;
+                                for i in 0..cols {
+                                    let mut next_left = left + x_step_q;
+                                    let mut next_x_rem = x_rem + x_step_r;
+                                    if next_x_rem >= w {
+                                        next_x_rem -= w;
+                                        next_left += 1;
+                                    }
+                                    let right = next_left.max(left + 1);
+                                    let mut color = if mode == 1 { u32::MAX } else { 0 };
+                                    for v in top..bottom {
+                                        let sp =
+                                            unsafe { s_ptr.add(src_img.row_words(syu + v) + sxu) };
+                                        if mode == 1 {
+                                            for u in left..right {
+                                                color &= unsafe { sp.add(u).read() };
+                                            }
+                                        } else {
+                                            for u in left..right {
+                                                color |= unsafe { sp.add(u).read() };
+                                            }
+                                        }
+                                    }
+                                    unsafe { dp.add(i).write(color) };
+                                    left = next_left;
+                                    x_rem = next_x_rem;
+                                }
+                                prev_span = Some((top, bottom, d_off));
+                            }
+                            top = next_top;
+                            y_rem = next_y_rem;
+                        }
+                    }
+                    return Ok(1);
+                }
+            }
+        }
+
+        // Fast zero-allocation path for unscaled 32-bit local -> window DC:
+        // a window DC lives in win32k so it cannot alias a user-mode bitmap.
+        if let Some(s_idx) = src_idx
+            && !local(dest)
+            && (w, h) == (sw, sh)
+        {
+            let src_img = t.images[s_idx].as_ref().ok_or(6u32)?;
+            if src_img.depth == 32 {
+                let s_ptr = src_img.pixels();
+                let s_w = src_img.width;
+                let s_h = src_img.height;
+                let bottom_up = u32::from(!src_img.top_down);
+                let mut band_buf = Vec::new();
+                for r in rects {
+                    let cols = (r.right - r.left) as usize;
+                    let total_rows = (r.bottom - r.top) as usize;
+                    if cols == 0 || total_rows == 0 {
+                        continue;
+                    }
+                    let src_x0 = sxu + (r.left - x) as usize;
+                    let src_y0 = syu + (r.top - y) as usize;
+                    let max_rows = (1024 * 1024 / cols).max(1);
+                    if cols == s_w && src_x0 == 0 {
+                        // Directly submit contiguous rows (both top-down and bottom-up)
+                        // with zero heap allocation and zero user-mode pixel copy!
+                        let mut done = 0;
+                        while done < total_rows {
+                            let lines = max_rows.min(total_rows - done);
+                            let start_row = if src_img.top_down {
+                                src_y0 + done
+                            } else {
+                                s_h - (src_y0 + done + lines)
+                            };
+                            let ptr = unsafe { s_ptr.add(start_row * s_w) };
+                            if upload_window_raw(
+                                dest,
+                                r.left,
+                                r.top + done as i32,
+                                cols,
+                                lines,
+                                bottom_up,
+                                ptr,
+                            ) == 0
+                            {
+                                return Err(87);
+                            }
+                            done += lines;
+                        }
+                    } else {
+                        // Pack a single bounded band via row copies instead of allocating the full image.
+                        let band_rows = max_rows.min(total_rows);
+                        if band_buf.len() < cols * band_rows {
+                            band_buf.clear();
+                            band_buf
+                                .try_reserve_exact(cols * band_rows)
+                                .map_err(|_| 8u32)?;
+                            band_buf.resize(cols * band_rows, 0u32);
+                        }
+                        let mut done = 0;
+                        while done < total_rows {
+                            let lines = band_rows.min(total_rows - done);
+                            for row in 0..lines {
+                                let s_off = src_img.row_words(src_y0 + done + row) + src_x0;
+                                unsafe {
+                                    core::ptr::copy_nonoverlapping(
+                                        s_ptr.add(s_off),
+                                        band_buf.as_mut_ptr().add(row * cols),
+                                        cols,
+                                    );
+                                }
+                            }
+                            if upload_window(dest, r.left, r.top + done as i32, cols, lines, &band_buf)
+                                == 0
+                            {
+                                return Err(87);
+                            }
+                            done += lines;
+                        }
+                    }
+                }
+                return Ok(1);
+            }
+        }
+
+        // Fast zero-allocation path for unscaled 32-bit Dib -> local DC when non-overlapping.
+        if let Source::Dib {
+            data,
+            stride,
+            height: dib_h,
+        } = source
+            && local(dest)
+            && (w, h) == (sw, sh)
+        {
+            let dst_img = t.surface(dest)?;
+            if dst_img.depth == 32 {
+                let d_ptr = dst_img.pixel_ptr();
+                let s_start = data.addr();
+                let s_end = s_start.saturating_add(stride.saturating_mul(sh).saturating_mul(4));
+                let d_start = d_ptr.addr();
+                let d_end =
+                    d_start.saturating_add(dst_img.width.saturating_mul(dst_img.height).saturating_mul(4));
+                if s_end <= d_start || d_end <= s_start {
+                    for r in rects {
+                        let y0 = r.top.max(0);
+                        let y1 = r.bottom.min(dst_img.height as i32);
+                        let x0 = r.left.max(0);
+                        let x1 = r.right.min(dst_img.width as i32);
+                        if x0 >= x1 || y0 >= y1 {
+                            continue;
+                        }
+                        let cols = (x1 - x0) as usize;
+                        let u0 = (x0 - x) as usize;
+                        for dy in y0..y1 {
+                            let v = (dy - y) as usize;
+                            let s_row = if dib_h < 0 { v } else { sh - 1 - v };
+                            let d_off = dst_img.row_words(dy as usize) + x0 as usize;
+                            unsafe {
+                                core::ptr::copy_nonoverlapping(
+                                    data.add(s_row * stride + u0).cast::<u8>(),
+                                    d_ptr.add(d_off).cast::<u8>(),
+                                    cols * 4,
+                                );
+                            }
+                        }
+                    }
+                    return Ok(1);
+                }
+            }
+        }
+
+        let input = src_idx.and_then(|idx| t.images[idx].as_ref());
         let mut pixels = Vec::new();
         pixels.try_reserve_exact(w * h).map_err(|_| 8u32)?;
         // Read an unscaled window source in bounded bands. A worker
@@ -316,24 +719,24 @@ fn stretch(
         }
         let first_row = pixels.len() / w;
         for j in first_row..h {
+            let top = j * sh / h;
+            let bottom = if mode == 3 {
+                top + 1
+            } else {
+                ((j + 1) * sh / h).max(top + 1)
+            };
             for i in 0..w {
                 let left = i * sw / w;
-                let top = j * sh / h;
                 let right = if mode == 3 {
                     left + 1
                 } else {
                     ((i + 1) * sw / w).max(left + 1)
                 };
-                let bottom = if mode == 3 {
-                    top + 1
-                } else {
-                    ((j + 1) * sh / h).max(top + 1)
-                };
                 let mut color = if mode == 1 { u32::MAX } else { 0 };
                 for v in top..bottom {
                     for u in left..right {
-                        let sample = if let Some(b) = input.as_ref() {
-                            b.read(sx as usize + u, sy as usize + v)
+                        let sample = if let Some(b) = input {
+                            b.read(sxu + u, syu + v)
                         } else if let Source::Dib {
                             data,
                             stride,
@@ -364,27 +767,6 @@ fn stretch(
                 pixels.push(color);
             }
         }
-        let bounds = Rect {
-            left: x,
-            top: y,
-            right: x.checked_add(w as i32).ok_or(87u32)?,
-            bottom: y.checked_add(h as i32).ok_or(87u32)?,
-        };
-        let clip = t
-            .styles
-            .iter()
-            .find(|s| s.dc == dest)
-            .and_then(|s| s.clip.as_deref());
-        let pieces = if let Some(clip) = clip {
-            regions::combine(clip, &[bounds], 1)?
-        } else {
-            Vec::new()
-        };
-        let rects = if clip.is_some() {
-            &pieces[..]
-        } else {
-            core::slice::from_ref(&bounds)
-        };
         if local(dest) {
             let b = t.surface(dest)?;
             for r in rects {
