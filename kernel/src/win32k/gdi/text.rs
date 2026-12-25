@@ -224,13 +224,14 @@ impl<'a> Font<'a> {
                 let left = pen + i32::from(glyph.left);
                 let top = y + bitmap.ascent() - i32::from(glyph.top);
                 for row in 0..u32::from(glyph.height) {
+                    let py = top + row as i32;
+                    if py < 0 {
+                        continue;
+                    }
                     for column in 0..u32::from(glyph.width) {
-                        if glyph.ink(column, row) {
-                            let px = left + column as i32;
-                            let py = top + row as i32;
-                            if px >= 0 && py >= 0 {
-                                surface.write(px as u32, py as u32, color);
-                            }
+                        let px = left + column as i32;
+                        if px >= 0 && glyph.ink(column, row) {
+                            surface.write(px as u32, py as u32, color);
                         }
                     }
                 }
@@ -250,6 +251,7 @@ impl<'a> Font<'a> {
         let baseline =
             y + ((i64::from(metrics.win_ascent) * i64::from(height) + units / 2) / units) as i32;
         let classic = self.catalog.classic(selection);
+        let (surface_w, surface_h) = surface.dimensions();
         let mut pen = 0i64;
         for character in char::decode_utf16(text.iter().copied()) {
             let character = character.unwrap_or(char::REPLACEMENT_CHARACTER);
@@ -258,10 +260,13 @@ impl<'a> Font<'a> {
                 let left = x + pen as i32 + i32::from(bitmap.left);
                 let top = baseline - i32::from(bitmap.top);
                 for row in 0..u32::from(bitmap.height) {
+                    let py = top + row as i32;
+                    if py < 0 {
+                        continue;
+                    }
                     for column in 0..u32::from(bitmap.width) {
                         let px = left + column as i32;
-                        let py = top + row as i32;
-                        if px >= 0 && py >= 0 && bitmap.ink(column, row) {
+                        if px >= 0 && bitmap.ink(column, row) {
                             surface.write(px as u32, py as u32, color);
                         }
                     }
@@ -272,26 +277,21 @@ impl<'a> Font<'a> {
             if let Ok(glyph) = Glyph::new(&face, index, height, 0) {
                 if let Ok(Some(placement)) = glyph.placement() {
                     let origin = x + pen as i32;
-                    let _ = glyph.render(&placement, self.scratch, |gx, gy, coverage| {
-                        let px = origin + gx;
-                        let py = baseline + gy;
-                        if px < 0 || py < 0 {
-                            return;
-                        }
-                        if let Some(background) = surface.read(px as u32, py as u32) {
-                            let mut result = 0;
-                            for shift in [0, 8, 16] {
-                                let front = (color >> shift) & 255;
-                                let back = (background >> shift) & 255;
-                                let channel = (front * u32::from(coverage)
-                                    + back * (255 - u32::from(coverage))
-                                    + 127)
-                                    / 255;
-                                result |= channel << shift;
+                    let glyph_left = i64::from(origin) + i64::from(placement.left);
+                    let glyph_top = i64::from(baseline) + i64::from(placement.top);
+                    if glyph_left < i64::from(surface_w)
+                        && glyph_top < i64::from(surface_h)
+                        && glyph_left + i64::from(placement.width) > 0
+                        && glyph_top + i64::from(placement.height) > 0
+                    {
+                        let _ = glyph.render(&placement, self.scratch, |gx, gy, coverage| {
+                            let px = origin + gx;
+                            let py = baseline + gy;
+                            if px >= 0 && py >= 0 {
+                                surface.blend(px as u32, py as u32, color, coverage);
                             }
-                            surface.write(px as u32, py as u32, result);
-                        }
-                    });
+                        });
+                    }
                 }
             }
             pen += rounded(i64::from(face.advance(index)) * i64::from(height), units);

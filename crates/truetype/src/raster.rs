@@ -14,6 +14,33 @@ const FULL_COVERAGE: i32 = 256 * 512;
 const FLATNESS: i64 = 128;
 const MAX_PIECES: i64 = 16;
 
+const fn ceil_div_2_64(divisor: u64) -> u64 {
+    (((1_u128 << 64) + divisor as u128 - 1) / divisor as u128) as u64
+}
+
+/// Exact fixed-point reciprocals `ceil(2^64 / n^2)` for `n in 2..=16`.
+/// For any non-negative `x < 2^41`, `((x as u128 * QUAD_RECIP[n] as u128) >> 64)`
+/// equals `x / (n * n)` exactly.
+const QUAD_RECIP: [u64; 17] = [
+    0,
+    0,
+    ceil_div_2_64(4),
+    ceil_div_2_64(9),
+    ceil_div_2_64(16),
+    ceil_div_2_64(25),
+    ceil_div_2_64(36),
+    ceil_div_2_64(49),
+    ceil_div_2_64(64),
+    ceil_div_2_64(81),
+    ceil_div_2_64(100),
+    ceil_div_2_64(121),
+    ceil_div_2_64(144),
+    ceil_div_2_64(169),
+    ceil_div_2_64(196),
+    ceil_div_2_64(225),
+    ceil_div_2_64(256),
+];
+
 /// A point in 24.8 fixed-point pixels, y downward.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) struct Point {
@@ -127,23 +154,30 @@ pub(crate) fn render(
             start: Point::default(),
         };
         walk(&mut accumulator)?;
-        for (row, line) in accumulator.cells.chunks_exact(stride).enumerate() {
+        let mut row_start = 0;
+        for row in 0..rows {
+            let line = &accumulator.cells[row_start..row_start + width];
             let mut sum = 0_i32;
-            for (column, cell) in line[..width].iter().enumerate() {
+            #[allow(clippy::cast_possible_wrap, reason = "bounded by the box")]
+            let y = (top + row) as i32;
+            for (column, &cell) in line.iter().enumerate() {
                 sum += cell;
-                let coverage = sum.unsigned_abs().min(FULL_COVERAGE.unsigned_abs());
-                let byte = (coverage * 255 + FULL_COVERAGE.unsigned_abs() / 2)
-                    / FULL_COVERAGE.unsigned_abs();
-                if byte != 0 {
-                    // Both fit: the box is at most `placement` pixels.
-                    #[allow(
-                        clippy::cast_possible_wrap,
-                        clippy::cast_possible_truncation,
-                        reason = "bounded by the box"
-                    )]
-                    emit(column as i32, (top + row) as i32, byte as u8);
+                if sum != 0 {
+                    let coverage = sum.unsigned_abs().min(FULL_COVERAGE.unsigned_abs());
+                    let byte = (coverage * 255 + FULL_COVERAGE.unsigned_abs() / 2)
+                        / FULL_COVERAGE.unsigned_abs();
+                    if byte != 0 {
+                        // Both fit: the box is at most `placement` pixels.
+                        #[allow(
+                            clippy::cast_possible_wrap,
+                            clippy::cast_possible_truncation,
+                            reason = "bounded by the box"
+                        )]
+                        emit(column as i32, y, byte as u8);
+                    }
                 }
             }
+            row_start += stride;
         }
         top += rows;
     }
@@ -178,96 +212,280 @@ impl Accumulator<'_> {
         if first >= last {
             return;
         }
-        let x_at = |y: i32| {
-            let (dx, dy) = (i64::from(low.x - high.x), i64::from(low.y - high.y));
-            // |x| stays inside the box, so the quotient fits.
-            #[allow(clippy::cast_possible_truncation, reason = "between the endpoints' x")]
-            let offset = (dx * i64::from(y - high.y)).div_euclid(dy) as i32;
-            high.x + offset
-        };
-        let mut row = first >> 8;
-        while row * 256 < last {
-            let row_top = first.max(row * 256);
-            let row_bottom = last.min(row * 256 + 256);
-            if row_top < row_bottom {
-                self.row(
-                    row - self.top,
-                    [x_at(row_top), row_top - row * 256],
-                    [x_at(row_bottom), row_bottom - row * 256],
-                    direction,
-                );
+        let start_row = first >> 8;
+        let end_row = (last - 1) >> 8;
+
+        // Vertical segment: constant x, zero divisions.
+        if high.x == low.x {
+            let x_sub = high.x & 255;
+            let right_w = x_sub * 2;
+            let left_w = 512 - right_w;
+            let col = if high.x < 0 {
+                0
+            } else {
+                ((high.x >> 8) as usize).min(self.stride - 2)
+            };
+            let stride = self.stride;
+            let max_at = self.cells.len().saturating_sub(1);
+            let mut row = start_row;
+            let mut row_top = first;
+            while row <= end_row {
+                let next_y = (row + 1) * 256;
+                let row_bottom = last.min(next_y);
+                let h = direction * (row_bottom - row_top);
+                let r = row - self.top;
+                if r >= 0 && (r as usize) < self.rows as usize {
+                    let at = (r as usize) * stride + col;
+                    if let Some(pair) = self.cells.get_mut(at..at + 2) {
+                        pair[0] += h * left_w;
+                        pair[1] += h * right_w;
+                    } else if at < max_at {
+                        unreachable!();
+                    }
+                }
+                row_top = next_y;
+                row += 1;
             }
+            return;
+        }
+
+        let dx = i64::from(low.x - high.x);
+        let dy = i64::from(low.y - high.y);
+        // `dy > 0` because `high.y < low.y`.
+        let div_rem_euclid = |num: i64| -> (i64, i64) {
+            let mut q = num / dy;
+            let mut r = num % dy;
+            if r < 0 {
+                r += dy;
+                q -= 1;
+            }
+            (q, r)
+        };
+
+        // Single-row fast path: zero divisions when unclipped.
+        if start_row == end_row {
+            #[allow(clippy::cast_possible_truncation, reason = "between the endpoints' x")]
+            let x_top = if first == high.y {
+                high.x
+            } else {
+                high.x + div_rem_euclid(dx * i64::from(first - high.y)).0 as i32
+            };
+            #[allow(clippy::cast_possible_truncation, reason = "between the endpoints' x")]
+            let x_bot = if last == low.y {
+                low.x
+            } else {
+                high.x + div_rem_euclid(dx * i64::from(last - high.y)).0 as i32
+            };
+            self.row(
+                start_row - self.top,
+                [x_top, first - start_row * 256],
+                [x_bot, last - start_row * 256],
+                direction,
+            );
+            return;
+        }
+
+        // Multi-row path using exact Euclidean integer DDA across row boundaries.
+        #[allow(clippy::cast_possible_truncation, reason = "between the endpoints' x")]
+        let x0 = if first == high.y {
+            high.x
+        } else {
+            high.x + div_rem_euclid(dx * i64::from(first - high.y)).0 as i32
+        };
+        let y1 = (start_row + 1) * 256;
+        let (mut q, mut r) = div_rem_euclid(dx * i64::from(y1 - high.y));
+        #[allow(clippy::cast_possible_truncation, reason = "between the endpoints' x")]
+        let mut x_top = high.x + q as i32;
+        self.row(
+            start_row - self.top,
+            [x0, first - start_row * 256],
+            [x_top, 256],
+            direction,
+        );
+
+        let need_step = end_row > start_row + 1 || last != low.y;
+        let (step_q, step_r) = if need_step {
+            div_rem_euclid(dx << 8)
+        } else {
+            (0, 0)
+        };
+
+        let mut row = start_row + 1;
+        while row < end_row {
+            q += step_q;
+            r += step_r;
+            if r >= dy {
+                r -= dy;
+                q += 1;
+            }
+            #[allow(clippy::cast_possible_truncation, reason = "between the endpoints' x")]
+            let x_bot = high.x + q as i32;
+            self.row(row - self.top, [x_top, 0], [x_bot, 256], direction);
+            x_top = x_bot;
             row += 1;
         }
+
+        #[allow(clippy::cast_possible_truncation, reason = "between the endpoints' x")]
+        let x_last = if last == low.y {
+            low.x
+        } else {
+            // `last == band_bottom == (end_row + 1) * 256`, exactly one full row step.
+            q += step_q;
+            r += step_r;
+            if r >= dy {
+                q += 1;
+            }
+            high.x + q as i32
+        };
+        self.row(
+            end_row - self.top,
+            [x_top, 0],
+            [x_last, last - end_row * 256],
+            direction,
+        );
     }
 
     /// One piece of a line inside a single row, from `from` to `to` (x in box
     /// 24.8 units, y in 0..=256 within the row), walked across its cells.
+    #[inline(always)]
     fn row(&mut self, row: i32, from: [i32; 2], to: [i32; 2], direction: i32) {
         let [start_x, start_y] = from;
         let [end_x, end_y] = to;
-        let first = start_x >> 8;
-        let last = end_x >> 8;
-        if first == last {
-            self.cell(
-                row,
-                first,
-                direction * (end_y - start_y),
-                (start_x - first * 256) + (end_x - first * 256),
-            );
+        let dy_i = end_y - start_y;
+        if dy_i == 0 || row < 0 || row >= self.rows {
             return;
         }
-        let (dx, dy) = (i64::from(end_x - start_x), i64::from(end_y - start_y));
-        // The y where the piece crosses the vertical line at `boundary`.
-        #[allow(
-            clippy::cast_possible_truncation,
-            reason = "between the piece's y values, at most 256"
-        )]
-        let y_at = |boundary: i32| start_y + (dy * i64::from(boundary - start_x) / dx) as i32;
-        let (mut x, mut y, mut column) = (start_x, start_y, first);
-        let step = if last > first { 1 } else { -1 };
-        while column != last {
-            let boundary = if step > 0 {
-                (column + 1) * 256
+        let first = start_x >> 8;
+        let last = end_x >> 8;
+        let row_base = (row as usize) * self.stride;
+        let max_col = self.stride - 2;
+        if first == last {
+            let col = if first <= 0 {
+                0
             } else {
-                column * 256
+                (first as usize).min(max_col)
             };
-            let next_y = y_at(boundary);
-            self.cell(
-                row,
-                column,
-                direction * (next_y - y),
-                (x - column * 256) + (boundary - column * 256),
-            );
-            (x, y, column) = (boundary, next_y, column + step);
+            let at = row_base + col;
+            if let Some(pair) = self.cells.get_mut(at..at + 2) {
+                let h = direction * dy_i;
+                let sum = (start_x & 255) + (end_x & 255);
+                pair[0] += h * (512 - sum);
+                pair[1] += h * sum;
+            }
+            return;
         }
-        self.cell(
-            row,
+        self.row_multi(
+            row_base,
+            max_col,
+            start_x,
+            start_y,
+            end_x,
+            end_y,
+            first,
             last,
-            direction * (end_y - y),
-            (x - last * 256) + (end_x - last * 256),
+            direction,
         );
     }
 
-    /// Add a piece of height `height` (signed by direction) whose x positions
-    /// inside cell `column` sum to `sum` (24.8): the cell gets the area right
-    /// of the piece, every cell further right the full height.
-    fn cell(&mut self, row: i32, column: i32, height: i32, sum: i32) {
+    #[allow(clippy::too_many_arguments, reason = "internal cold multi-column span")]
+    #[inline(never)]
+    fn row_multi(
+        &mut self,
+        row_base: usize,
+        max_col: usize,
+        start_x: i32,
+        start_y: i32,
+        end_x: i32,
+        end_y: i32,
+        first: i32,
+        last: i32,
+        direction: i32,
+    ) {
+        let dy_u = (end_y - start_y) as u32;
+        let abs_dx = end_x.abs_diff(start_x);
+        let right = last > first;
+        let step = if right { 1 } else { -1 };
+        let first_dist = if right {
+            256 - (start_x & 255) as u32
+        } else {
+            (start_x & 255) as u32
+        };
+        let num0 = dy_u * first_dist;
+        let mut q = num0 / abs_dx;
+        let mut r = num0 % abs_dx;
+
+        let mut y = start_y;
+        #[allow(
+            clippy::cast_possible_wrap,
+            reason = "between the piece's y values, at most 256"
+        )]
+        let next_y = start_y + q as i32;
+        let first_sum = (start_x & 255) + if right { 256 } else { 0 };
+        self.add_cell_at(
+            row_base,
+            max_col,
+            first,
+            direction * (next_y - y),
+            first_sum,
+        );
+        y = next_y;
+
+        let mut column = first + step;
+        if column != last {
+            let step_num = dy_u << 8;
+            let step_q = step_num / abs_dx;
+            let step_r = step_num % abs_dx;
+            let threshold = abs_dx - step_r;
+            while column != last {
+                q += step_q;
+                if r >= threshold {
+                    r -= threshold;
+                    q += 1;
+                } else {
+                    r += step_r;
+                }
+                #[allow(
+                    clippy::cast_possible_wrap,
+                    reason = "between the piece's y values, at most 256"
+                )]
+                let next_y = start_y + q as i32;
+                let h = direction * (next_y - y);
+                if h != 0 {
+                    let col = if column <= 0 {
+                        0
+                    } else {
+                        (column as usize).min(max_col)
+                    };
+                    let at = row_base + col;
+                    if let Some(pair) = self.cells.get_mut(at..at + 2) {
+                        let half = h << 8;
+                        pair[0] += half;
+                        pair[1] += half;
+                    }
+                }
+                y = next_y;
+                column += step;
+            }
+        }
+
+        let last_sum = (if right { 0 } else { 256 }) + (end_x & 255);
+        self.add_cell_at(row_base, max_col, last, direction * (end_y - y), last_sum);
+    }
+
+    #[inline(always)]
+    fn add_cell_at(&mut self, row_base: usize, max_col: usize, column: i32, height: i32, sum: i32) {
         if height == 0 {
             return;
         }
-        let (Ok(row), Ok(column)) = (usize::try_from(row), usize::try_from(column.max(0))) else {
-            return;
+        let col = if column <= 0 {
+            0
+        } else {
+            (column as usize).min(max_col)
         };
-        let column = column.min(self.stride - 2);
-        let at = row * self.stride + column;
-        if let Some([cell, next]) = self
-            .cells
-            .get_mut(at..at + 2)
-            .and_then(|pair| <&mut [i32; 2]>::try_from(pair).ok())
-        {
-            *cell += height * (512 - sum);
-            *next += height * sum;
+        let at = row_base + col;
+        if let Some(pair) = self.cells.get_mut(at..at + 2) {
+            pair[0] += height * (512 - sum);
+            pair[1] += height * sum;
         }
     }
 }
@@ -285,34 +503,64 @@ impl Sink for Accumulator<'_> {
 
     fn quad_to(&mut self, control: Point, point: Point) {
         let from = self.current;
+        self.current = point;
+        let band_top = self.top * 256;
+        let band_bottom = (self.top + self.rows) * 256;
+        let min_y = from.y.min(control.y).min(point.y);
+        let max_y = from.y.max(control.y).max(point.y);
+        if max_y <= band_top || min_y >= band_bottom || min_y == max_y {
+            return;
+        }
         let deviation = i64::from((from.x - 2 * control.x + point.x).abs())
             + i64::from((from.y - 2 * control.y + point.y).abs());
-        let pieces = (isqrt(deviation / FLATNESS) + 1).min(MAX_PIECES);
-        let squared = pieces * pieces;
-        let at = |step: i64, p0: i32, p1: i32, p2: i32| {
-            let rest = pieces - step;
-            let value = i64::from(p0) * rest * rest
-                + 2 * i64::from(p1) * step * rest
-                + i64::from(p2) * step * step;
-            // A weighted mean of the three coordinates.
-            #[allow(clippy::cast_possible_truncation, reason = "a mean of i32 values")]
-            let mean = ((value + squared / 2).div_euclid(squared)) as i32;
-            mean
+        if deviation < FLATNESS {
+            self.line(from, point);
+            return;
+        }
+        let q = (deviation >> 7) as u64;
+        let pieces = if q >= 225 {
+            MAX_PIECES
+        } else {
+            i64::from((q as u32).isqrt()) + 1
         };
+        let squared = pieces * pieces;
+        let recip = u128::from(QUAD_RECIP[pieces as usize]);
+
+        let p0x = i64::from(from.x);
+        let p1x = i64::from(control.x);
+        let p2x = i64::from(point.x);
+        let ax = p0x - 2 * p1x + p2x;
+        let ddx = 2 * ax;
+        let mut dx = 2 * pieces * (p1x - p0x) + ax;
+        let mut vx = (p0x + (1_i64 << 32)) * squared + squared / 2;
+
+        let p0y = i64::from(from.y);
+        let p1y = i64::from(control.y);
+        let p2y = i64::from(point.y);
+        let ay = p0y - 2 * p1y + p2y;
+        let ddy = 2 * ay;
+        let mut dy = 2 * pieces * (p1y - p0y) + ay;
+        let mut vy = (p0y + (1_i64 << 32)) * squared + squared / 2;
+
         let mut previous = from;
-        for step in 1..=pieces {
-            let next = if step == pieces {
-                point
-            } else {
-                Point {
-                    x: at(step, from.x, control.x, point.x),
-                    y: at(step, from.y, control.y, point.y),
-                }
+        for _ in 1..pieces {
+            vx += dx;
+            dx += ddx;
+            vy += dy;
+            dy += ddy;
+            #[allow(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                reason = "biased positive convex combination of i32 coordinates"
+            )]
+            let next = Point {
+                x: ((u128::from(vx as u64) * recip) >> 64) as i32,
+                y: ((u128::from(vy as u64) * recip) >> 64) as i32,
             };
             self.line(previous, next);
             previous = next;
         }
-        self.current = point;
+        self.line(previous, point);
     }
 
     fn close(&mut self) {
@@ -321,26 +569,4 @@ impl Sink for Accumulator<'_> {
         }
         self.current = self.start;
     }
-}
-
-fn isqrt(value: i64) -> i64 {
-    if value <= 0 {
-        return 0;
-    }
-    let mut root = 0_i64;
-    let mut bit = 1_i64 << 62;
-    while bit > value {
-        bit >>= 2;
-    }
-    let mut rest = value;
-    while bit != 0 {
-        if rest >= root + bit {
-            rest -= root + bit;
-            root = (root >> 1) + bit;
-        } else {
-            root >>= 1;
-        }
-        bit >>= 2;
-    }
-    root
 }

@@ -87,10 +87,17 @@ impl<'f, 'a> Glyph<'f, 'a> {
     }
 
     fn mapping(&self, origin: [i32; 2]) -> Mapping {
+        let denominator = i64::from(self.face.metrics.units_per_em) * 64;
+        let shift = if denominator > 0 && (denominator & (denominator - 1)) == 0 {
+            denominator.trailing_zeros() as u8
+        } else {
+            0
+        };
         Mapping {
             origin,
             numerator: i64::from(self.ppem),
-            denominator: i64::from(self.face.metrics.units_per_em) * 64,
+            denominator,
+            shift,
         }
     }
 
@@ -109,27 +116,47 @@ struct Mapping {
     origin: [i32; 2],
     numerator: i64,
     denominator: i64,
+    shift: u8,
 }
 
 impl Mapping {
-    fn point(&self, x: i64, y: i64) -> Point {
-        let scale = |value: i64| {
-            let scaled = value * self.numerator;
-            let half = self.denominator / 2;
-            i32::try_from(if scaled >= 0 {
-                (scaled + half) / self.denominator
+    #[cold]
+    #[inline(never)]
+    fn scale_div(&self, scaled: i64) -> i64 {
+        let half = self.denominator / 2;
+        if scaled >= 0 {
+            (scaled + half) / self.denominator
+        } else {
+            (scaled - half) / self.denominator
+        }
+    }
+
+    #[inline(always)]
+    fn scale(&self, value: i64) -> i32 {
+        let scaled = value * self.numerator;
+        let quotient = if self.shift != 0 {
+            let s = u32::from(self.shift);
+            let half = 1_i64 << (s - 1);
+            if scaled >= 0 {
+                (scaled + half) >> s
             } else {
-                (scaled - half) / self.denominator
-            })
-            .unwrap_or(if scaled >= 0 {
-                i32::MAX / 2
-            } else {
-                i32::MIN / 2
-            })
+                -(((-scaled) + half) >> s)
+            }
+        } else {
+            self.scale_div(scaled)
         };
+        i32::try_from(quotient).unwrap_or(if scaled >= 0 {
+            i32::MAX / 2
+        } else {
+            i32::MIN / 2
+        })
+    }
+
+    #[inline(always)]
+    fn point(&self, x: i64, y: i64) -> Point {
         Point {
-            x: self.origin[0] + scale(x),
-            y: self.origin[1] - scale(y),
+            x: self.origin[0] + self.scale(x),
+            y: self.origin[1] - self.scale(y),
         }
     }
 }
@@ -155,7 +182,17 @@ impl Affine {
         dy: 0,
     };
 
+    const fn is_identity(&self) -> bool {
+        self.xx == ONE
+            && self.xy == 0
+            && self.yx == 0
+            && self.yy == ONE
+            && self.dx == 0
+            && self.dy == 0
+    }
+
     /// Font units to font units * 2^14.
+    #[inline(always)]
     const fn apply(&self, x: i64, y: i64) -> (i64, i64) {
         (
             self.xx * x + self.yx * y + self.dx,
@@ -237,6 +274,7 @@ fn simple(
     }
     let (mut flag_at, mut x_at, mut y_at) = (flags_start, at, at + x_bytes);
 
+    let identity = affine.is_identity();
     let (mut flag, mut repeat) = (0_u8, 0_u8);
     let (mut x, mut y) = (0_i64, 0_i64);
     let (mut contour, mut contour_end) = (0, end_of(0)?);
@@ -254,7 +292,11 @@ fn simple(
         }
         x += delta(data, &mut x_at, flag & 2 != 0, flag & 16 != 0)?;
         y += delta(data, &mut y_at, flag & 4 != 0, flag & 32 != 0)?;
-        let (scaled_x, scaled_y) = affine.apply(x, y);
+        let (scaled_x, scaled_y) = if identity {
+            (x << 14, y << 14)
+        } else {
+            affine.apply(x, y)
+        };
         builder.push(mapping.point(scaled_x, scaled_y), flag & 1 != 0, sink);
         if point == contour_end {
             builder.close(sink);
@@ -272,6 +314,7 @@ fn simple(
 }
 
 /// One coordinate delta: a byte whose sign `same` gives, or a word, or 0.
+#[inline(always)]
 fn delta(data: &[u8], at: &mut usize, short: bool, same: bool) -> Result<i64, Error> {
     if short {
         let value = i64::from(*data.get(*at).ok_or(Error::Truncated)?);

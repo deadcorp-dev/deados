@@ -99,6 +99,46 @@ impl<'a> Surface<'a> {
             self.bytes[at..at + 4].copy_from_slice(&self.layout.encode(value));
         }
     }
+    pub fn blend_rgb(&mut self, x: u32, y: u32, color: u32, coverage: u8) {
+        if x >= self.layout.width || y >= self.layout.height {
+            return;
+        }
+        let at = self.layout.at(x as usize, y as usize);
+        let result = if coverage == 255 {
+            color & 0x00ff_ffff
+        } else {
+            let background = u32::from_le_bytes([
+                self.bytes[at],
+                self.bytes[at + 1],
+                self.bytes[at + 2],
+                self.bytes[at + 3],
+            ]);
+            blend_rgb_pixel(color, background, coverage)
+        };
+        self.bytes[at..at + 4].copy_from_slice(&result.to_le_bytes());
+    }
+}
+
+/// Exact `(front * coverage + back * (255 - coverage) + 127) / 255` across all
+/// three 8-bit BGR channels simultaneously in 64-bit integer arithmetic.
+#[inline(always)]
+pub fn blend_rgb_pixel(color: u32, background: u32, coverage: u8) -> u32 {
+    if coverage == 255 {
+        return color & 0x00ff_ffff;
+    }
+    let f = u64::from(color);
+    let b = u64::from(background);
+    // Pack B into bits 0..16, G into bits 16..32, R into bits 32..48.
+    let fp = ((f & 0xff_0000) << 16) | ((f & 0x00_ff00) << 8) | (f & 0x00_00ff);
+    let bp = ((b & 0xff_0000) << 16) | ((b & 0x00_ff00) << 8) | (b & 0x00_00ff);
+    let c = u64::from(coverage);
+    let inv = 255 - c;
+    let t = fp * c + bp * inv + 0x0000_007f_007f_007f;
+    // For every 0 <= t <= 65152, (t + (t >> 8) + 1) >> 8 == t / 255 exactly,
+    // and each 16-bit lane stays <= 0xff7f with zero cross-lane carry.
+    let q = ((t + ((t >> 8) & 0x0000_00ff_00ff_00ff) + 0x0000_0001_0001_0001) >> 8)
+        & 0x0000_00ff_00ff_00ff;
+    (((q >> 16) as u32) & 0xff_0000) | (((q >> 8) as u32) & 0x00_ff00) | ((q as u32) & 0x00_00ff)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

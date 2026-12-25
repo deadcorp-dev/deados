@@ -1,4 +1,4 @@
-pub use crate::graphics::surface::{Error, Rect, Surface};
+pub use crate::graphics::surface::{Error, Rect, Surface, blend_rgb_pixel};
 pub trait Pixels {
     fn begin_frame(&mut self) {}
     /// Opt in only when the previous frame persists between calls and the
@@ -9,6 +9,18 @@ pub trait Pixels {
     fn dimensions(&self) -> (u32, u32);
     fn read(&self, x: u32, y: u32) -> Option<u32>;
     fn write(&mut self, x: u32, y: u32, bgrx: u32);
+    fn blend(&mut self, x: u32, y: u32, color: u32, coverage: u8) {
+        if coverage == 255 {
+            let (w, h) = self.dimensions();
+            if x < w && y < h {
+                self.write(x, y, color & 0x00ff_ffff);
+            }
+            return;
+        }
+        if let Some(background) = self.read(x, y) {
+            self.write(x, y, blend_rgb_pixel(color, background, coverage));
+        }
+    }
     fn solid(&mut self, rect: Rect, color: u32) -> usize {
         let Some(r) = rect.clipped(self.dimensions()) else {
             return 0;
@@ -63,6 +75,15 @@ impl<P: Pixels> Pixels for Clipped<'_, P> {
             self.pixels.write(x, y, value);
         }
     }
+    fn blend(&mut self, x: u32, y: u32, color: u32, coverage: u8) {
+        if i64::from(x) >= i64::from(self.rect.left)
+            && i64::from(x) < i64::from(self.rect.right)
+            && i64::from(y) >= i64::from(self.rect.top)
+            && i64::from(y) < i64::from(self.rect.bottom)
+        {
+            self.pixels.blend(x, y, color, coverage);
+        }
+    }
     fn solid(&mut self, rect: Rect, color: u32) -> usize {
         let clipped = Rect {
             left: rect.left.max(self.rect.left),
@@ -100,6 +121,9 @@ impl Pixels for Surface<'_> {
     }
     fn write(&mut self, x: u32, y: u32, value: u32) {
         self.put(x, y, value);
+    }
+    fn blend(&mut self, x: u32, y: u32, color: u32, coverage: u8) {
+        self.blend_rgb(x, y, color, coverage);
     }
     fn solid(&mut self, rect: Rect, color: u32) -> usize {
         self.fill(rect, color)

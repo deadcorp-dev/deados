@@ -97,7 +97,7 @@ impl<'a> BitmapFace<'a> {
                 }
                 previous = Some(high);
                 for glyph in low..=high {
-                    result.by_index(glyph)?;
+                    result.decode_entry(entry, low, glyph)?;
                 }
             }
             // A strike may cover only part of its outline face; glyph zero
@@ -143,65 +143,75 @@ impl<'a> BitmapFace<'a> {
         self.by_index(glyph)
     }
     fn by_index(&self, glyph: u16) -> Result<BitmapGlyph<'a>, Error> {
-        for entry in 0..self.count {
-            let at = entry * 8;
+        let mut lo = 0;
+        let mut hi = self.count;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let at = mid * 8;
             let low = u16_at(self.indexes, at)?;
             let high = u16_at(self.indexes, at + 2)?;
-            if !(low..=high).contains(&glyph) {
-                continue;
-            }
-            let offset = u32_at(self.indexes, at + 4)? as usize;
-            let sub = self.indexes.get(offset..).ok_or(Error::Truncated)?;
-            let image = u16_at(sub, 2)?;
-            let base = u32_at(sub, 4)? as usize;
-            if base < 4 {
-                return Err(Error::Glyph);
-            }
-            let index = usize::from(glyph - low);
-            let (start, end, metrics) = match (u16_at(sub, 0)?, image) {
-                (1, 2) => {
-                    let start = u32_at(sub, 8 + index * 4)? as usize;
-                    let end = u32_at(sub, 12 + index * 4)? as usize;
-                    (start, end, None)
-                }
-                (2, 5) => {
-                    let size = u32_at(sub, 8)? as usize;
-                    let start = size.checked_mul(index).ok_or(Error::Truncated)?;
-                    let end = start.checked_add(size).ok_or(Error::Truncated)?;
-                    (start, end, Some(sub.get(12..20).ok_or(Error::Truncated)?))
-                }
-                _ => return Err(Error::Format),
-            };
-            if end < start {
-                return Err(Error::Glyph);
-            }
-            let start = base.checked_add(start).ok_or(Error::Truncated)?;
-            let end = base.checked_add(end).ok_or(Error::Truncated)?;
-            let payload = self.data.get(start..end).ok_or(Error::Truncated)?;
-            let (metrics, bits) = if let Some(metrics) = metrics {
-                (metrics, payload)
+            if glyph < low {
+                hi = mid;
+            } else if glyph > high {
+                lo = mid + 1;
             } else {
-                (
-                    payload.get(..5).ok_or(Error::Truncated)?,
-                    payload.get(5..).ok_or(Error::Truncated)?,
-                )
-            };
-            let height = metrics[0];
-            let width = metrics[1];
-            let needed = (usize::from(width) * usize::from(height)).div_ceil(8);
-            if bits.len() < needed {
-                return Err(Error::Truncated);
+                return self.decode_entry(mid, low, glyph);
             }
-            return Ok(BitmapGlyph {
-                width,
-                height,
-                left: metrics[2] as i8,
-                top: metrics[3] as i8,
-                advance: metrics[4],
-                bits: &bits[..needed],
-            });
         }
         Err(Error::Glyph)
+    }
+
+    fn decode_entry(&self, entry: usize, low: u16, glyph: u16) -> Result<BitmapGlyph<'a>, Error> {
+        let offset = u32_at(self.indexes, entry * 8 + 4)? as usize;
+        let sub = self.indexes.get(offset..).ok_or(Error::Truncated)?;
+        let image = u16_at(sub, 2)?;
+        let base = u32_at(sub, 4)? as usize;
+        if base < 4 {
+            return Err(Error::Glyph);
+        }
+        let index = usize::from(glyph - low);
+        let (start, end, metrics) = match (u16_at(sub, 0)?, image) {
+            (1, 2) => {
+                let start = u32_at(sub, 8 + index * 4)? as usize;
+                let end = u32_at(sub, 12 + index * 4)? as usize;
+                (start, end, None)
+            }
+            (2, 5) => {
+                let size = u32_at(sub, 8)? as usize;
+                let start = size.checked_mul(index).ok_or(Error::Truncated)?;
+                let end = start.checked_add(size).ok_or(Error::Truncated)?;
+                (start, end, Some(sub.get(12..20).ok_or(Error::Truncated)?))
+            }
+            _ => return Err(Error::Format),
+        };
+        if end < start {
+            return Err(Error::Glyph);
+        }
+        let start = base.checked_add(start).ok_or(Error::Truncated)?;
+        let end = base.checked_add(end).ok_or(Error::Truncated)?;
+        let payload = self.data.get(start..end).ok_or(Error::Truncated)?;
+        let (metrics, bits) = if let Some(metrics) = metrics {
+            (metrics, payload)
+        } else {
+            (
+                payload.get(..5).ok_or(Error::Truncated)?,
+                payload.get(5..).ok_or(Error::Truncated)?,
+            )
+        };
+        let height = metrics[0];
+        let width = metrics[1];
+        let needed = (usize::from(width) * usize::from(height)).div_ceil(8);
+        if bits.len() < needed {
+            return Err(Error::Truncated);
+        }
+        Ok(BitmapGlyph {
+            width,
+            height,
+            left: metrics[2] as i8,
+            top: metrics[3] as i8,
+            advance: metrics[4],
+            bits: &bits[..needed],
+        })
     }
 }
 

@@ -4686,6 +4686,21 @@ impl<'a> Session<'a> {
                     self.0[y as usize * MASK_WIDTH + x as usize] = color as u8;
                 }
             }
+            fn blend(&mut self, x: u32, y: u32, color: u32, coverage: u8) {
+                if (x as usize) >= MASK_WIDTH || (y as usize) >= MASK_HEIGHT {
+                    return;
+                }
+                let index = y as usize * MASK_WIDTH + x as usize;
+                let front = color & 0xff;
+                if coverage == 255 {
+                    self.0[index] = front as u8;
+                    return;
+                }
+                let back = u32::from(self.0[index]);
+                let c = u32::from(coverage);
+                let t = front * c + back * (255 - c) + 127;
+                self.0[index] = ((t + 1 + (t >> 8)) >> 8) as u8;
+            }
         }
         let (x, y) = origin;
         if x.unsigned_abs() > 65536 || y.unsigned_abs() > 65536 || text.len() > 512 {

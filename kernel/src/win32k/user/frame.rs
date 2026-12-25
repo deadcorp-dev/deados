@@ -344,6 +344,15 @@ pub fn paint(
                     self.pixels.write(x, y, color);
                 }
             }
+            fn blend(&mut self, x: u32, y: u32, color: u32, coverage: u8) {
+                if (x as i32) >= self.rect.left
+                    && (x as i32) < self.rect.right
+                    && (y as i32) >= self.rect.top
+                    && (y as i32) < self.rect.bottom
+                {
+                    self.pixels.blend(x, y, color, coverage);
+                }
+            }
         }
         let mut title_left = caption.left + 2;
         if let Some(image) = icon.filter(|_| right - title_left >= 16) {
