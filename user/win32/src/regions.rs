@@ -46,7 +46,12 @@ pub(super) unsafe fn assign(id: Handle, bands: &[Rect]) -> Result<i32, u32> {
 
 pub(super) unsafe fn snapshot(id: Handle) -> Result<Vec<Rect>, u32> {
     let source = unsafe { &*object(id).ok_or(6u32)? };
-    combine(&source.rects, &[], 5)
+    let mut out = Vec::new();
+    if !source.rects.is_empty() {
+        out.try_reserve_exact(source.rects.len()).map_err(|_| 8u32)?;
+        out.extend_from_slice(&source.rects);
+    }
+    Ok(out)
 }
 
 pub(super) unsafe fn delete(id: Handle) -> bool {
@@ -273,6 +278,25 @@ struct Bands {
     previous: usize,
 }
 impl Bands {
+    #[inline]
+    fn coalesce(&mut self, start: usize, bottom: i32) {
+        let count = self.out.len() - start;
+        if count != 0
+            && start - self.previous == count
+            && self.out[self.previous..start]
+                .iter()
+                .zip(&self.out[start..])
+                .all(|(a, b)| a.bottom == b.top && a.left == b.left && a.right == b.right)
+        {
+            for r in &mut self.out[self.previous..start] {
+                r.bottom = bottom
+            }
+            self.out.truncate(start);
+        } else {
+            self.previous = start
+        }
+    }
+
     // Each event changes the crossing count in the two input regions.
     fn emit(
         &mut self,
@@ -281,7 +305,9 @@ impl Bands {
         events: &mut [(i32, i32, i32)],
         inside: impl Fn(i32, i32) -> bool,
     ) -> Result<(), u32> {
-        events.sort_unstable_by_key(|e| e.0);
+        if events.len() > 2 || (events.len() == 2 && events[0].0 > events[1].0) {
+            events.sort_unstable_by_key(|e| e.0);
+        }
         let start = self.out.len();
         let (mut a, mut b, mut left) = (0, 0, 0);
         let mut i = 0;
@@ -299,7 +325,9 @@ impl Bands {
                     if self.out.len() >= LIMIT {
                         return Err(8);
                     }
-                    self.out.try_reserve(1).map_err(|_| 8u32)?;
+                    if self.out.len() == self.out.capacity() {
+                        self.out.try_reserve(1).map_err(|_| 8u32)?;
+                    }
                     self.out.push(Rect {
                         left,
                         top,
@@ -310,28 +338,158 @@ impl Bands {
                 _ => {}
             }
         }
-        let count = self.out.len() - start;
-        if count != 0
-            && start - self.previous == count
-            && self.out[self.previous..start]
-                .iter()
-                .zip(&self.out[start..])
-                .all(|(a, b)| a.bottom == b.top && a.left == b.left && a.right == b.right)
-        {
-            for r in &mut self.out[self.previous..start] {
-                r.bottom = bottom
-            }
-            self.out.truncate(start);
-        } else {
-            self.previous = start
-        }
+        self.coalesce(start, bottom);
         Ok(())
     }
 }
+
+fn is_normalized(rects: &[Rect]) -> bool {
+    let mut prev: Option<Rect> = None;
+    for &r in rects {
+        if r.left >= r.right || r.top >= r.bottom {
+            return false;
+        }
+        if let Some(p) = prev {
+            if r.top < p.top
+                || (r.top == p.top && (r.bottom != p.bottom || r.left <= p.right))
+                || (r.top > p.top && r.top < p.bottom)
+            {
+                return false;
+            }
+        }
+        prev = Some(r);
+    }
+    true
+}
+
 pub(super) fn combine(a: &[Rect], b: &[Rect], mode: i32) -> Result<Vec<Rect>, u32> {
+    if mode == 1 {
+        if a.is_empty() || b.is_empty() {
+            return Ok(Vec::new());
+        }
+        if a.len() == 1 && b.len() == 1 {
+            let r = Rect {
+                left: a[0].left.max(b[0].left),
+                top: a[0].top.max(b[0].top),
+                right: a[0].right.min(b[0].right),
+                bottom: a[0].bottom.min(b[0].bottom),
+            };
+            let mut out = Vec::new();
+            if r.left < r.right && r.top < r.bottom {
+                out.try_reserve_exact(1).map_err(|_| 8u32)?;
+                out.push(r);
+            }
+            return Ok(out);
+        }
+        let single_clip = if b.len() == 1 && is_normalized(a) {
+            Some((a, b[0]))
+        } else if a.len() == 1 && is_normalized(b) {
+            Some((b, a[0]))
+        } else {
+            None
+        };
+        if let Some((bands_in, clip)) = single_clip {
+            if clip.left >= clip.right || clip.top >= clip.bottom {
+                return Ok(Vec::new());
+            }
+            let mut bands = Bands::default();
+            bands
+                .out
+                .try_reserve_exact(bands_in.len().min(LIMIT))
+                .map_err(|_| 8u32)?;
+            let mut i = 0;
+            while i < bands_in.len() {
+                let band_top = bands_in[i].top;
+                let band_bottom = bands_in[i].bottom;
+                let mut end = i + 1;
+                while end < bands_in.len() && bands_in[end].top == band_top {
+                    end += 1;
+                }
+                if band_bottom > clip.top && band_top < clip.bottom {
+                    let top = band_top.max(clip.top);
+                    let bottom = band_bottom.min(clip.bottom);
+                    let start = bands.out.len();
+                    for r in &bands_in[i..end] {
+                        let left = r.left.max(clip.left);
+                        let right = r.right.min(clip.right);
+                        if left < right {
+                            if bands.out.len() >= LIMIT {
+                                return Err(8);
+                            }
+                            if bands.out.len() == bands.out.capacity() {
+                                bands.out.try_reserve(1).map_err(|_| 8u32)?;
+                            }
+                            bands.out.push(Rect {
+                                left,
+                                top,
+                                right,
+                                bottom,
+                            });
+                        }
+                    }
+                    bands.coalesce(start, bottom);
+                }
+                i = end;
+            }
+            return Ok(bands.out);
+        }
+    } else if mode == 5 && a.len() <= LIMIT && is_normalized(a) {
+        let mut out = Vec::new();
+        if !a.is_empty() {
+            out.try_reserve_exact(a.len()).map_err(|_| 8u32)?;
+            out.extend_from_slice(a);
+        }
+        return Ok(out);
+    }
+
+    let capacity = 2 * (a.len() + b.len());
+    const STACK: usize = 64;
+    if capacity <= STACK {
+        let mut ys = [0i32; STACK];
+        let mut y_len = 0;
+        for r in a.iter().chain(b) {
+            ys[y_len] = r.top;
+            ys[y_len + 1] = r.bottom;
+            y_len += 2;
+        }
+        ys[..y_len].sort_unstable();
+        let mut uniq = 0;
+        for i in 0..y_len {
+            if uniq == 0 || ys[i] != ys[uniq - 1] {
+                ys[uniq] = ys[i];
+                uniq += 1;
+            }
+        }
+        let mut ev = [(0i32, 0i32, 0i32); STACK];
+        let mut bands = Bands::default();
+        let est = (a.len() + b.len()).min(LIMIT);
+        if est != 0 {
+            bands.out.try_reserve_exact(est).map_err(|_| 8u32)?;
+        }
+        for pair in ys[..uniq].windows(2) {
+            let mut e_len = 0;
+            for (rects, da, db) in [(a, 1, 0), (b, 0, 1)] {
+                for r in rects {
+                    if r.top <= pair[0] && pair[0] < r.bottom {
+                        ev[e_len] = (r.left, da, db);
+                        ev[e_len + 1] = (r.right, -da, -db);
+                        e_len += 2;
+                    }
+                }
+            }
+            bands.emit(pair[0], pair[1], &mut ev[..e_len], |a, b| match mode {
+                1 => a != 0 && b != 0,
+                2 => a != 0 || b != 0,
+                3 => (a != 0) ^ (b != 0),
+                4 => a != 0 && b == 0,
+                _ => a != 0,
+            })?;
+        }
+        return Ok(bands.out);
+    }
+
     let mut y = Vec::new();
     let mut events = Vec::new();
-    let capacity = 2 * (a.len() + b.len());
     y.try_reserve_exact(capacity).map_err(|_| 8u32)?;
     events.try_reserve_exact(capacity).map_err(|_| 8u32)?;
     for r in a.iter().chain(b) {
@@ -801,6 +959,8 @@ pub(super) fn rounded(r: Rect, w: i32, h: i32) -> Result<Vec<Rect>, u32> {
         return Err(8);
     }
     let mut bands = Bands::default();
+    let est = ((height as usize) + 2).min(LIMIT);
+    bands.out.try_reserve_exact(est).map_err(|_| 8u32)?;
     let mut y = top;
     while y < bottom {
         let dy = (height - 1 - 2 * i64::from((y - top).min(bottom - 1 - y))).max(0);
@@ -811,12 +971,24 @@ pub(super) fn rounded(r: Rect, w: i32, h: i32) -> Result<Vec<Rect>, u32> {
         } else {
             y + 1
         };
-        bands.emit(
-            y,
-            end,
-            &mut [(left + inset, 1, 0), (right - inset, -1, 0)],
-            |a, _| a > 0,
-        )?;
+        let l = left + inset;
+        let ri = right - inset;
+        if l < ri {
+            let start = bands.out.len();
+            if start >= LIMIT {
+                return Err(8);
+            }
+            if start == bands.out.capacity() {
+                bands.out.try_reserve(1).map_err(|_| 8u32)?;
+            }
+            bands.out.push(Rect {
+                left: l,
+                top: y,
+                right: ri,
+                bottom: end,
+            });
+            bands.coalesce(start, end);
+        }
         y = end
     }
     Ok(bands.out)

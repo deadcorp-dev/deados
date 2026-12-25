@@ -244,16 +244,28 @@ pub unsafe extern "system" fn GdiAlphaBlend(
             right,
             bottom,
         };
-        let clip = t.style(dst)?.clip.as_deref();
-        let pieces = if let Some(c) = clip {
-            regions::combine(c, &[bounds], 1)?
-        } else {
-            Vec::new()
-        };
-        let rects = if clip.is_some() {
-            &pieces[..]
-        } else {
-            core::slice::from_ref(&bounds)
+        let single;
+        let pieces;
+        let rects: &[Rect] = match t.style(dst)?.clip.as_deref() {
+            None => core::slice::from_ref(&bounds),
+            Some([]) => &[],
+            Some(&[c]) => {
+                single = Rect {
+                    left: bounds.left.max(c.left),
+                    top: bounds.top.max(c.top),
+                    right: bounds.right.min(c.right),
+                    bottom: bounds.bottom.min(c.bottom),
+                };
+                if single.left < single.right && single.top < single.bottom {
+                    core::slice::from_ref(&single)
+                } else {
+                    &[]
+                }
+            }
+            Some(c) => {
+                pieces = regions::combine(c, &[bounds], 1)?;
+                &pieces[..]
+            }
         };
         if constant == 0 {
             return Ok(1);

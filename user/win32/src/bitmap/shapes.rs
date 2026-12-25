@@ -504,16 +504,40 @@ pub unsafe extern "system" fn GetClipBox(dc: Handle, out: *mut Rect) -> i32 {
     }
     access(|t| {
         let extent = surface_bounds(t, dc)?;
-        let visible = match t.style(dc)?.clip.as_deref() {
-            Some(clip) => regions::combine(clip, &[extent], 1)?,
-            None => regions::rectangle(extent)?,
+        let (bounds, kind) = match t.style(dc)?.clip.as_deref() {
+            None => {
+                if extent.left < extent.right && extent.top < extent.bottom {
+                    (extent, 2)
+                } else {
+                    (Rect::default(), 1)
+                }
+            }
+            Some([]) => (Rect::default(), 1),
+            Some(&[c]) => {
+                let r = Rect {
+                    left: extent.left.max(c.left),
+                    top: extent.top.max(c.top),
+                    right: extent.right.min(c.right),
+                    bottom: extent.bottom.min(c.bottom),
+                };
+                if r.left < r.right && r.top < r.bottom {
+                    (r, 2)
+                } else {
+                    (Rect::default(), 1)
+                }
+            }
+            Some(clip) => {
+                let visible = regions::combine(clip, &[extent], 1)?;
+                (regions::bounds(&visible), regions::kind(&visible))
+            }
         };
-        let mut bounds = regions::bounds(&visible);
-        if !visible.is_empty() {
-            bounds = t.style(dc)?.mapping.inverse().rect(bounds);
-        }
+        let bounds = if kind != 1 {
+            t.style(dc)?.mapping.inverse().rect(bounds)
+        } else {
+            bounds
+        };
         unsafe { out.write(bounds) };
-        Ok(regions::kind(&visible))
+        Ok(kind)
     })
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
