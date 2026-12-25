@@ -1,6 +1,7 @@
 //! Shared hashing and data protection primitives.
 #![no_std]
-#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+// Bare-metal builds use the portable cipher on every architecture.
+#[cfg(any(target_arch = "x86_64", target_arch = "x86", target_os = "none"))]
 pub mod aes;
 pub mod digest;
 pub mod drbg;
@@ -9,7 +10,7 @@ pub mod drbg;
     not(target_os = "none")
 ))]
 pub mod tls;
-#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+#[cfg(any(target_arch = "x86_64", target_arch = "x86", target_os = "none"))]
 pub mod wpa2;
 
 use digest::{Digest, SHA256};

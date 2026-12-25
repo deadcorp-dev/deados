@@ -10,7 +10,8 @@ SECTIONS {
         __bss_start = .;
         *(.bss .bss.*) *(COMMON)
         . = ALIGN(16);
-        . += 512K;
+        /* The physical allocator is built by value, as on AMD64. */
+        . += 10M;
         __stack_top = .;
         __bss_end = .;
     }
