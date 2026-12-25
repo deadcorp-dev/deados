@@ -39,7 +39,7 @@ pub unsafe extern "system" fn HeapQueryInformation(
 /// caller. The visitor can stop at an entry or validate the complete heap.
 unsafe fn visit(
     heap: &Heap,
-    mut emit: impl FnMut(usize, u8, usize, Option<Block>) -> bool,
+    mut emit: impl FnMut(usize, u8, usize, usize, Option<Block>) -> bool,
 ) -> Option<()> {
     if heap.cookie != COOKIE {
         return corrupted();
@@ -50,16 +50,25 @@ unsafe fn visit(
             return Some(());
         }
         let region = unsafe { segment(current) }?;
-        if emit(current, index, region.bytes, None) {
+        if emit(current, index, region.bytes, region.first_block, None) {
             return Some(());
         }
+        let first_addr = current + region.first_block;
         let end = current + region.bytes;
-        let mut cursor = current + SEGMENT;
+        let mut cursor = first_addr;
+        let mut prev_size = 0;
         while cursor < end {
-            let b = unsafe { block(cursor, end) }?;
-            if emit(cursor + HEADER, index, b.bytes - HEADER, Some(b)) {
+            if !unsafe { bitmap_test(current, region.first_block, cursor) } {
+                return corrupted();
+            }
+            let b = unsafe { block(cursor, first_addr, end) }?;
+            if b.prev_bytes() != prev_size {
+                return corrupted();
+            }
+            if emit(cursor + HEADER, index, b.bytes - HEADER, region.first_block, Some(b)) {
                 return Some(());
             }
+            prev_size = b.bytes;
             cursor += b.bytes;
         }
         current = region.next;
@@ -69,31 +78,31 @@ unsafe fn visit(
 
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn HeapValidate(heap: Handle, flags: u32, block: *const c_void) -> i32 {
-    if !valid(heap) || flags & !1 != 0 {
+    if flags & !1 != 0 {
         return 0;
     }
     let Some(guard) = Guard::lock(heap) else {
         return 0;
     };
     if block.is_null() {
-        return i32::from(unsafe { visit(guard.0, |_, _, _, _| false) }.is_some());
+        return i32::from(unsafe { visit(guard.0, |_, _, _, _, _| false) }.is_some());
     }
-    i32::from(unsafe { locate_block(guard.0, block as usize) }.is_some_and(|(_, _, b)| b.busy != 0))
+    i32::from(unsafe { locate_block(guard.0, block as usize) }.is_some_and(|f| f.block.busy()))
 }
 
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn HeapCompact(heap: Handle, flags: u32) -> usize {
-    if !valid(heap) || flags & !1 != 0 {
+    if flags & !1 != 0 {
         return fail(87) as usize;
     }
     let Some(guard) = Guard::lock(heap) else {
-        return 0;
+        return fail(87) as usize;
     };
     // Every release already coalesces adjacent free blocks.
     let mut largest = 0;
     let result = unsafe {
-        visit(guard.0, |_, _, size, b| {
-            if b.is_some_and(|v| v.busy == 0) {
+        visit(guard.0, |_, _, size, _, b| {
+            if b.is_some_and(|v| !v.busy()) {
                 largest = largest.max(size);
             }
             false
@@ -110,19 +119,19 @@ pub unsafe extern "system" fn HeapWalk(
     heap: Handle,
     entry: *mut deados_bindings::ProcessHeapEntry,
 ) -> i32 {
-    if !valid(heap) || entry.is_null() {
+    if entry.is_null() {
         return fail(87);
     }
     let Some(guard) = Guard::lock(heap) else {
-        return 0;
+        return fail(87);
     };
     let previous = unsafe { (*entry).data } as usize;
     let mut next = previous == 0;
     let mut found = None;
     let result = unsafe {
-        visit(guard.0, |address, index, capacity, b| {
+        visit(guard.0, |address, index, capacity, first_off, b| {
             if next {
-                found = Some((address, index, capacity, b));
+                found = Some((address, index, capacity, first_off, b));
                 return true;
             }
             next = address == previous;
@@ -132,14 +141,14 @@ pub unsafe extern "system" fn HeapWalk(
     if result.is_none() {
         return fail(13);
     }
-    let Some((address, index, capacity, b)) = found else {
+    let Some((address, index, capacity, first_off, b)) = found else {
         return fail(if next { 259 } else { 87 });
     };
     let mut value: ProcessHeapEntry = unsafe { core::mem::zeroed() };
     value.data = address as *mut c_void;
     value.region_index = index;
     if let Some(b) = b {
-        let used = if b.busy != 0 {
+        let used = if b.busy() {
             value.flags = 4;
             b.requested
         } else {
@@ -161,7 +170,7 @@ pub unsafe extern "system" fn HeapWalk(
             region: HeapRegion {
                 committed: n,
                 uncommitted: 0,
-                first: (address + SEGMENT + HEADER) as *mut c_void,
+                first: (address + first_off + HEADER) as *mut c_void,
                 last: (address + capacity) as *mut c_void,
             },
         };

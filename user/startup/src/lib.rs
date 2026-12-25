@@ -7,7 +7,7 @@
 // cache/reallocation path. Stack probing and process termination are DeadOS code.
 #![no_std]
 use core::{alloc::{GlobalAlloc, Layout}, ptr::null_mut};
-use deados_bindings::{GetProcessHeap, HeapAlloc, HeapFree, ExitProcess};
+use deados_bindings::{ExitProcess, GetProcessHeap, HeapAlloc, HeapFree, HeapReAlloc};
 
 struct ProcessHeap;
 #[repr(C)]
@@ -32,6 +32,36 @@ unsafe impl GlobalAlloc for ProcessHeap {
             let aligned = base.add(offset);
             aligned.cast::<Header>().sub(1).write(Header(base));
             aligned
+        }
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        unsafe {
+            if layout.align() <= 16 {
+                return HeapAlloc(GetProcessHeap(), 8, layout.size()).cast();
+            }
+            let ptr = self.alloc(layout);
+            if !ptr.is_null() {
+                core::ptr::write_bytes(ptr, 0, layout.size());
+            }
+            ptr
+        }
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        unsafe {
+            if layout.align() <= 16 {
+                return HeapReAlloc(GetProcessHeap(), 0, ptr.cast(), new_size).cast();
+            }
+            let Ok(new_layout) = Layout::from_size_align(new_size, layout.align()) else {
+                return null_mut();
+            };
+            let new_ptr = self.alloc(new_layout);
+            if !new_ptr.is_null() {
+                core::ptr::copy_nonoverlapping(ptr, new_ptr, layout.size().min(new_size));
+                self.dealloc(ptr, layout);
+            }
+            new_ptr
         }
     }
 

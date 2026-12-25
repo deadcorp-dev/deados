@@ -1,5 +1,5 @@
 //! Win32 fixed allocations and movable memory objects in the process heap.
-use super::{Block, Guard, allocate, locate_block, release, resize};
+use super::{Guard, Located, allocate, locate_block, release, resize};
 use crate::{Handle, SetLastError};
 use core::{ffi::c_void, ptr};
 
@@ -79,12 +79,12 @@ unsafe fn data_owner(value: Handle) -> *mut Movable {
     ptr::null_mut()
 }
 
-unsafe fn live_block(memory: Handle) -> Result<(usize, usize, Block), u32> {
+unsafe fn live_block(memory: Handle) -> Result<Located, u32> {
     if !unsafe { find_link(memory) }.is_null() {
         return Err(INVALID_HANDLE);
     }
     unsafe { locate_block(&super::HEAP, memory) }
-        .filter(|found| found.2.busy != 0)
+        .filter(|found| found.block.busy())
         .ok_or(INVALID_HANDLE)
 }
 
@@ -237,7 +237,7 @@ fn size(value: Handle) -> Result<usize, u32> {
             }
             data.addr()
         };
-        live_block(data).map(|found| found.2.requested)
+        live_block(data).map(|found| found.block.requested)
     }
 }
 
