@@ -616,6 +616,17 @@ pub unsafe extern "system" fn AddFontResourceExW(
     }
 }
 
+#[inline(always)]
+fn blend_text_swar(ink_pack: u64, base: u32, alpha: u32) -> u32 {
+    let b = u64::from(base);
+    let bp = ((b & 0xff_0000) << 16) | ((b & 0x00_ff00) << 8) | (b & 0x00_00ff);
+    let a = u64::from(alpha);
+    let t = ink_pack * a + bp * (255 - a) + 0x0000_007f_007f_007f;
+    let q = ((t + ((t >> 8) & 0x0000_00ff_00ff_00ff) + 0x0000_0001_0001_0001) >> 8)
+        & 0x0000_00ff_00ff_00ff;
+    (((q >> 16) as u32) & 0xff_0000) | (((q >> 8) as u32) & 0x00_ff00) | ((q as u32) & 0x00_00ff)
+}
+
 // Render the selected session font into coverage tiles. Only the process
 // accesses the bitmap, including caller-writable DIB section storage.
 fn memory_text(dc: Handle, packet: abi::Text, clip: Option<&[Rect]>) -> bool {
@@ -623,8 +634,8 @@ fn memory_text(dc: Handle, packet: abi::Text, clip: Option<&[Rect]>) -> bool {
     access(|t| {
         let d = *t.dc(dc)?;
         let style = t.style(dc)?;
-        let ink = bits::rgb(style.text);
-        let background = bits::rgb(style.background);
+        let ink = bits::rgb(style.text) & 0x00ff_ffff;
+        let background = bits::rgb(style.background) & 0x00ff_ffff;
         let image = t.surface(dc)?;
         let mut size = Size::default();
         if native(abi::FONT_EXTENT, d.font as u64, (&raw const packet) as u64, (&raw mut size) as u64) != 1 {
@@ -634,39 +645,115 @@ fn memory_text(dc: Handle, packet: abi::Text, clip: Option<&[Rect]>) -> bool {
         let top = packet.y.max(0);
         let right = packet.x.saturating_add(size.width).min(image.width as i32);
         let bottom = packet.y.saturating_add(size.height).min(image.height as i32);
+        if left >= right || top >= bottom {
+            return Ok(true);
+        }
+        let opaque = d.background_mode == 2;
+        let f = u64::from(ink);
+        let ink_pack = ((f & 0xff_0000) << 16) | ((f & 0x00_ff00) << 8) | (f & 0x00_00ff);
+        let mut tile: abi::FontMask = [0; MASK_WIDTH * MASK_HEIGHT];
         for y in (top..bottom).step_by(MASK_HEIGHT) {
+            let th = MASK_HEIGHT.min((bottom - y) as usize);
+            let tile_bottom = y + th as i32;
             for x in (left..right).step_by(MASK_WIDTH) {
-                let mut tile: abi::FontMask = [0; MASK_WIDTH * MASK_HEIGHT];
+                let tw = MASK_WIDTH.min((right - x) as usize);
+                let tile_right = x + tw as i32;
+                let tile_rect = Rect {
+                    left: x,
+                    top: y,
+                    right: tile_right,
+                    bottom: tile_bottom,
+                };
+                if let Some(bands) = clip
+                    && !bands.iter().any(|r| {
+                        r.left < tile_right && r.right > x && r.top < tile_bottom && r.bottom > y
+                    })
+                {
+                    continue;
+                }
                 let run = abi::Text { x: packet.x - x, y: packet.y - y, ..packet };
                 if native(abi::FONT_MASK, d.font as u64, (&raw const run) as u64, tile.as_mut_ptr() as u64) != 1 {
                     return Err(50);
                 }
-                for row in 0..MASK_HEIGHT.min((bottom - y) as usize) {
-                    for col in 0..MASK_WIDTH.min((right - x) as usize) {
-                        let px = x + col as i32;
-                        let py = y + row as i32;
-                        if clip.is_some_and(|bands| !bands.iter().any(|r| {
-                            px >= r.left && px < r.right && py >= r.top && py < r.bottom
-                        })) {
+                let bands = clip.unwrap_or(core::slice::from_ref(&tile_rect));
+                if image.depth == 32 {
+                    let dst_ptr = image.pixel_ptr();
+                    for band in bands {
+                        let x0 = band.left.max(x);
+                        let x1 = band.right.min(tile_right);
+                        let y0 = band.top.max(y);
+                        let y1 = band.bottom.min(tile_bottom);
+                        if x0 >= x1 || y0 >= y1 {
                             continue;
                         }
-                        let alpha = u32::from(tile[row * MASK_WIDTH + col]);
-                        let px = px as usize;
-                        let py = py as usize;
-                        let base = if d.background_mode == 2 {
-                            background
-                        } else if alpha == 0 {
-                            continue;
-                        } else {
-                            image.read(px, py)
-                        };
-                        let mut pixel = 0;
-                        for shift in [0, 8, 16] {
-                            let a = (ink >> shift) & 255;
-                            let b = (base >> shift) & 255;
-                            pixel |= ((a * alpha + b * (255 - alpha) + 127) / 255) << shift;
+                        let c0 = (x0 - x) as usize;
+                        let c1 = (x1 - x) as usize;
+                        for py in y0..y1 {
+                            let row = (py - y) as usize;
+                            let mask_row = &tile[row * MASK_WIDTH + c0..row * MASK_WIDTH + c1];
+                            let dst_row = unsafe {
+                                core::slice::from_raw_parts_mut(
+                                    dst_ptr.add(image.row_words(py as usize) + x0 as usize),
+                                    c1 - c0,
+                                )
+                            };
+                            if opaque {
+                                for (dst, &alpha) in dst_row.iter_mut().zip(mask_row) {
+                                    *dst = if alpha == 0 {
+                                        background
+                                    } else if alpha == 255 {
+                                        ink
+                                    } else {
+                                        blend_text_swar(ink_pack, background, u32::from(alpha))
+                                    };
+                                }
+                            } else {
+                                for (dst, &alpha) in dst_row.iter_mut().zip(mask_row) {
+                                    if alpha == 0 {
+                                        continue;
+                                    }
+                                    *dst = if alpha == 255 {
+                                        ink
+                                    } else {
+                                        blend_text_swar(ink_pack, *dst, u32::from(alpha))
+                                    };
+                                }
+                            }
                         }
-                        image.write(px, py, pixel);
+                    }
+                } else {
+                    for band in bands {
+                        let x0 = band.left.max(x);
+                        let x1 = band.right.min(tile_right);
+                        let y0 = band.top.max(y);
+                        let y1 = band.bottom.min(tile_bottom);
+                        if x0 >= x1 || y0 >= y1 {
+                            continue;
+                        }
+                        for py in y0..y1 {
+                            let row = (py - y) as usize;
+                            for px in x0..x1 {
+                                let col = (px - x) as usize;
+                                let alpha = tile[row * MASK_WIDTH + col];
+                                let pixel = if opaque {
+                                    if alpha == 0 {
+                                        background
+                                    } else if alpha == 255 {
+                                        ink
+                                    } else {
+                                        blend_text_swar(ink_pack, background, u32::from(alpha))
+                                    }
+                                } else if alpha == 0 {
+                                    continue;
+                                } else if alpha == 255 {
+                                    ink
+                                } else {
+                                    let base = image.read(px as usize, py as usize);
+                                    blend_text_swar(ink_pack, base, u32::from(alpha))
+                                };
+                                image.write(px as usize, py as usize, pixel);
+                            }
+                        }
                     }
                 }
             }

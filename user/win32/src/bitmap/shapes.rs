@@ -634,10 +634,7 @@ impl Target<'_> {
         if w > 8192 || h > 8192 || w as usize * h as usize > MAX_PIXELS {
             return Err(87);
         }
-        let mut row = Vec::new();
-        if self.image.is_none() && !matches!(ink, Ink::WindowBrush(..)) {
-            row.try_reserve_exact(w as usize).map_err(|_| 8u32)?;
-        }
+        let mut band = Vec::new();
         for r in self.clip.unwrap_or(core::slice::from_ref(&rect)) {
             let mut left = r.left.max(rect.left);
             let mut right = r.right.min(rect.right);
@@ -672,19 +669,160 @@ impl Target<'_> {
                 }
                 continue;
             }
-            for y in top..bottom {
-                if let Some(b) = self.image.as_deref_mut() {
+            let cols = (right - left) as usize;
+            let rows = (bottom - top) as usize;
+            if let Some(b) = self.image.as_deref_mut() {
+                if b.depth == 32 {
+                    match ink {
+                        Ink::Color(c) | Ink::WindowBrush(_, c) => {
+                            let ptr = b.pixel_ptr();
+                            if cols == b.width {
+                                let start_row = if b.top_down {
+                                    top as usize
+                                } else {
+                                    b.height - bottom as usize
+                                };
+                                unsafe {
+                                    core::slice::from_raw_parts_mut(
+                                        ptr.add(start_row * b.width),
+                                        cols * rows,
+                                    )
+                                    .fill(*c);
+                                }
+                            } else {
+                                let x0 = left as usize;
+                                for y in top..bottom {
+                                    let off = b.row_words(y as usize) + x0;
+                                    unsafe {
+                                        core::slice::from_raw_parts_mut(ptr.add(off), cols)
+                                            .fill(*c);
+                                    }
+                                }
+                            }
+                        }
+                        Ink::Pattern(pw, pat, org) => {
+                            let pw = *pw;
+                            let ph = pat.len() / pw;
+                            let ptr = b.pixel_ptr();
+                            let x0 = left as usize;
+                            let u0 = left.wrapping_sub(org.x).rem_euclid(pw as i32) as usize;
+                            for y in top..bottom {
+                                let v = y.wrapping_sub(org.y).rem_euclid(ph as i32) as usize;
+                                let pat_row = &pat[v * pw..(v + 1) * pw];
+                                let dst = unsafe {
+                                    core::slice::from_raw_parts_mut(
+                                        ptr.add(b.row_words(y as usize) + x0),
+                                        cols,
+                                    )
+                                };
+                                let mut done = 0;
+                                let mut u = u0;
+                                while done < cols {
+                                    let chunk = (pw - u).min(cols - done);
+                                    dst[done..done + chunk]
+                                        .copy_from_slice(&pat_row[u..u + chunk]);
+                                    done += chunk;
+                                    u = 0;
+                                }
+                            }
+                        }
+                        Ink::None => {}
+                    }
+                    continue;
+                }
+                for y in top..bottom {
                     for x in left..right {
                         b.write(x as usize, y as usize, ink.sample(x, y));
                     }
-                } else {
-                    row.clear();
-                    row.extend((left..right).map(|x| ink.sample(x, y)));
-                    // Window DC upload uses the kernel's client bounds.
-                    if upload_window(self.dc, left, y, row.len(), 1, &row) == 0 {
-                        return Err(87);
+                }
+                continue;
+            }
+
+            // Window DC with non-WindowBrush ink (stock/DC brush or pattern):
+            // batch multi-row bands instead of one BLIT syscall per scanline.
+            match ink {
+                Ink::Color(c) => {
+                    const STACK_PIXELS: usize = 4096;
+                    if cols * rows <= STACK_PIXELS {
+                        let mut stack = [*c; STACK_PIXELS];
+                        if upload_window(self.dc, left, top, cols, rows, &stack[..cols * rows])
+                            == 0
+                        {
+                            return Err(87);
+                        }
+                        let _ = &mut stack;
+                    } else {
+                        let band_rows = (65536 / cols).clamp(1, rows);
+                        let need = cols * band_rows;
+                        if band.len() < need {
+                            band.clear();
+                            band.try_reserve_exact(need).map_err(|_| 8u32)?;
+                            band.resize(need, *c);
+                        } else {
+                            band[..need].fill(*c);
+                        }
+                        let mut done = 0;
+                        while done < rows {
+                            let lines = band_rows.min(rows - done);
+                            if upload_window(
+                                self.dc,
+                                left,
+                                top + done as i32,
+                                cols,
+                                lines,
+                                &band[..cols * lines],
+                            ) == 0
+                            {
+                                return Err(87);
+                            }
+                            done += lines;
+                        }
                     }
                 }
+                Ink::Pattern(pw, pat, org) => {
+                    let pw = *pw;
+                    let ph = pat.len() / pw;
+                    let u0 = left.wrapping_sub(org.x).rem_euclid(pw as i32) as usize;
+                    let band_rows = (65536 / cols).clamp(1, rows);
+                    let need = cols * band_rows;
+                    if band.len() < need {
+                        band.clear();
+                        band.try_reserve_exact(need).map_err(|_| 8u32)?;
+                        band.resize(need, 0);
+                    }
+                    let mut done = 0;
+                    while done < rows {
+                        let lines = band_rows.min(rows - done);
+                        for row_i in 0..lines {
+                            let y = top + (done + row_i) as i32;
+                            let v = y.wrapping_sub(org.y).rem_euclid(ph as i32) as usize;
+                            let pat_row = &pat[v * pw..(v + 1) * pw];
+                            let dst = &mut band[row_i * cols..(row_i + 1) * cols];
+                            let mut filled = 0;
+                            let mut u = u0;
+                            while filled < cols {
+                                let chunk = (pw - u).min(cols - filled);
+                                dst[filled..filled + chunk]
+                                    .copy_from_slice(&pat_row[u..u + chunk]);
+                                filled += chunk;
+                                u = 0;
+                            }
+                        }
+                        if upload_window(
+                            self.dc,
+                            left,
+                            top + done as i32,
+                            cols,
+                            lines,
+                            &band[..cols * lines],
+                        ) == 0
+                        {
+                            return Err(87);
+                        }
+                        done += lines;
+                    }
+                }
+                Ink::WindowBrush(..) | Ink::None => {}
             }
         }
         Ok(())
@@ -1773,57 +1911,98 @@ pub unsafe extern "system" fn ExtFloodFill(
                 return Err(87);
             }
             let mut seen = Vec::new();
-            let mut pending = Vec::new();
+            let mut pending: Vec<(u16, u16)> = Vec::new();
             seen.try_reserve_exact(w * h).map_err(|_| 8u32)?;
             seen.resize(w * h, false);
-            let mut push = |pos: usize, queue: &mut Vec<usize>| -> Result<(), u32> {
+            let target_rgb = rgb(color);
+            let depth32 = image.depth == 32;
+            let src_ptr = image.pixels();
+            let top_down = image.top_down;
+            let mut push = |ax: usize, ay: usize, queue: &mut Vec<(u16, u16)>| -> Result<(), u32> {
+                let pos = ay * w + ax;
                 if seen[pos] {
                     return Ok(());
                 }
                 seen[pos] = true;
-                let (a, b) = (pos % w, pos / w);
                 if dest
                     .clip
-                    .is_none_or(|clip| inside(clip, a as i32, b as i32))
-                    && ((image.read(a, b) & 0xffffff == rgb(color)) == (mode == 1))
+                    .is_none_or(|clip| inside(clip, ax as i32, ay as i32))
                 {
-                    queue.try_reserve(1).map_err(|_| 8u32)?;
-                    queue.push(pos)
+                    let px = if depth32 {
+                        let row_off = (if top_down { ay } else { h - 1 - ay }) * w;
+                        unsafe { src_ptr.add(row_off + ax).read() }
+                    } else {
+                        image.read(ax, ay)
+                    };
+                    if (px & 0xffffff == target_rgb) == (mode == 1) {
+                        queue.try_reserve(1).map_err(|_| 8u32)?;
+                        queue.push((ax as u16, ay as u16));
+                    }
                 }
                 Ok(())
             };
-            push(y as usize * w + x as usize, &mut pending)?;
+            push(x as usize, y as usize, &mut pending)?;
             if pending.is_empty() {
                 return Err(87);
             }
             let mut i = 0;
             while i < pending.len() {
-                let p = pending[i];
+                let (px, py) = pending[i];
+                let (ax, ay) = (px as usize, py as usize);
                 i += 1;
-                if p % w > 0 {
-                    push(p - 1, &mut pending)?
+                if ax > 0 {
+                    push(ax - 1, ay, &mut pending)?;
                 }
-                if p % w + 1 < w {
-                    push(p + 1, &mut pending)?
+                if ax + 1 < w {
+                    push(ax + 1, ay, &mut pending)?;
                 }
-                if p >= w {
-                    push(p - w, &mut pending)?
+                if ay > 0 {
+                    push(ax, ay - 1, &mut pending)?;
                 }
-                if p + w < w * h {
-                    push(p + w, &mut pending)?
+                if ay + 1 < h {
+                    push(ax, ay + 1, &mut pending)?;
                 }
             }
-            for p in pending {
-                let (left, top) = ((p % w) as i32, (p / w) as i32);
-                dest.paint(
-                    Rect {
-                        left,
-                        top,
-                        right: left + 1,
-                        bottom: top + 1,
-                    },
-                    &fill,
-                )?;
+            let offset = dest.mapping.offset();
+            if offset.x == 0 && offset.y == 0 {
+                if !matches!(fill, Ink::None) {
+                    let image = dest.image.as_deref_mut().ok_or(6u32)?;
+                    if image.depth == 32 {
+                        let ptr = image.pixel_ptr();
+                        match fill {
+                            Ink::Color(c) | Ink::WindowBrush(_, c) => {
+                                for (px, py) in pending {
+                                    let off = image.row_words(py as usize) + px as usize;
+                                    unsafe { ptr.add(off).write(c) };
+                                }
+                            }
+                            Ink::Pattern(..) => {
+                                for (px, py) in pending {
+                                    let off = image.row_words(py as usize) + px as usize;
+                                    unsafe { ptr.add(off).write(fill.sample(px as i32, py as i32)) };
+                                }
+                            }
+                            Ink::None => {}
+                        }
+                    } else {
+                        for (px, py) in pending {
+                            image.write(px as usize, py as usize, fill.sample(px as i32, py as i32));
+                        }
+                    }
+                }
+            } else {
+                for (px, py) in pending {
+                    let (left, top) = (px as i32, py as i32);
+                    dest.paint(
+                        Rect {
+                            left,
+                            top,
+                            right: left + 1,
+                            bottom: top + 1,
+                        },
+                        &fill,
+                    )?;
+                }
             }
             Ok(())
         })

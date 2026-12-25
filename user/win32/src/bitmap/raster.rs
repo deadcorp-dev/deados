@@ -69,6 +69,49 @@ pub(crate) unsafe fn upload(
     }
     access(|t| {
         let b = t.surface(dc)?;
+        if b.depth == 32
+            && x >= -(w as i32)
+            && y >= -(rows as i32)
+            && x < b.width as i32
+            && y < b.height as i32
+        {
+            let sx0 = (-x).max(0) as usize;
+            let sx1 = (b.width as i32 - x).min(w as i32) as usize;
+            let sy0 = (-y).max(0) as usize;
+            let sy1 = (b.height as i32 - y).min(rows as i32) as usize;
+            if sx0 < sx1 && sy0 < sy1 {
+                let cols = sx1 - sx0;
+                let copy_rows = sy1 - sy0;
+                let dx0 = x.max(0) as usize;
+                let dy0 = y.max(0) as usize;
+                let src_top_down = h.height < 0;
+                let dst_ptr = b.pixel_ptr();
+                if cols == w && cols == b.width && src_top_down == b.top_down {
+                    let src_start = if src_top_down { sy0 } else { rows - sy1 };
+                    let dst_start = if b.top_down { dy0 } else { b.height - (dy0 + copy_rows) };
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(
+                            bits.add(src_start * w * 4),
+                            dst_ptr.add(dst_start * b.width).cast::<u8>(),
+                            cols * copy_rows * 4,
+                        );
+                    }
+                } else {
+                    for j in sy0..sy1 {
+                        let dy = (y + j as i32) as usize;
+                        let line = if src_top_down { j } else { rows - 1 - j };
+                        unsafe {
+                            core::ptr::copy_nonoverlapping(
+                                bits.add((line * w + sx0) * 4),
+                                dst_ptr.add(b.row_words(dy) + dx0).cast::<u8>(),
+                                cols * 4,
+                            );
+                        }
+                    }
+                }
+            }
+            return Ok(rows as i32);
+        }
         for j in 0..rows {
             let dy = y.wrapping_add(j as i32) as usize;
             if dy >= b.height {
