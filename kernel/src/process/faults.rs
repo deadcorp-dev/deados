@@ -1,5 +1,5 @@
 //! Default disposition of synchronous faults in the executing user process.
-use super::{WORLD, World};
+use super::{Held, World};
 use crate::{
     arch::{self, physical, physical::Physical},
     drivers::serial::Serial,
@@ -13,7 +13,8 @@ use deados_kernel::memory::{Access, RootRetirement};
 /// The thread resumes at its exception dispatcher, or its process ends.
 pub(super) unsafe fn dispose(fault: arch::faults::UserFault, mut context: arch::user::Context) -> ! {
     let (root, context, teb) = {
-        let world = unsafe { &mut *(&raw mut WORLD).cast::<World>() };
+        let mut held = Held::owner();
+        let world = held.world();
         world.stop_users();
         world.account_cpu(1);
         let slot = world
@@ -33,7 +34,7 @@ pub(super) unsafe fn dispose(fault: arch::faults::UserFault, mut context: arch::
             world.scheduler.current_context_mut().unwrap().registers = context;
             world.scheduler.yield_current().expect("dispatched fault");
         }
-        world.next()
+        World::next(&mut held)
     };
     // Normalize CPU/GS/MSR state through the existing common entry boundary.
     // This also handles the different GS state of ordinary and failed-PF entry.

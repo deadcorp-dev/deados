@@ -3,10 +3,10 @@
 //! Bring-up follows the architecture of LiberNT's HAL AMD64 low stub and
 //! apicsmp.c (8987d721ced02111ca356d3199dc5979a975d9db), checked against
 //! Intel MP 1.4 B.4 and ACPI MADT. No foreign runtime is linked. User address
-//! mappings, device owners and the executive World remain BSP-owned. APs
-//! execute either scoped kernel RAM work or admitted CPL3 slices, and answer
-//! services that need neither the World nor user memory. Before any
-//! user-memory access or table mutation, the BSP joins all user slices.
+//! mappings and device owners remain BSP-owned. APs execute either scoped
+//! kernel RAM work or admitted CPL3 slices. They answer services that need no
+//! shared state, and hold the executive World for dispatcher services. Only
+//! the World's holder publishes, stops, joins or switches slices.
 use super::{
     faults, physical,
     power::Firmware,
@@ -102,6 +102,7 @@ struct Cpu {
     user_slices: AtomicU64,
     user_page_faults: AtomicU64,
     user_syscalls: AtomicU64,
+    local_services: AtomicU64,
     user_started: AtomicU64,
     // Published with USER_READY; valid while the slice is live.
     user_root: AtomicU64,
@@ -110,6 +111,9 @@ struct Cpu {
     polling: AtomicBool,
     // Set by the BSP while the AP is idle, before it launches a slice.
     counter_in_step: AtomicBool,
+    // The World's holder wants the live slice back. The AP must not wait for
+    // the World any longer.
+    stop: AtomicBool,
     user: UnsafeCell<UserSlice>,
 }
 impl Cpu {
@@ -126,18 +130,21 @@ impl Cpu {
             user_slices: AtomicU64::new(0),
             user_page_faults: AtomicU64::new(0),
             user_syscalls: AtomicU64::new(0),
+            local_services: AtomicU64::new(0),
             user_started: AtomicU64::new(0),
             user_root: AtomicU64::new(0),
             user_launched: AtomicU64::new(0),
             polling: AtomicBool::new(false),
             counter_in_step: AtomicBool::new(false),
+            stop: AtomicBool::new(false),
             user: UnsafeCell::new(UserSlice::empty()),
         }
     }
 }
-// The non-atomic slice is a single-owner mailbox. BSP writes only in IDLE,
-// AP consumes USER_READY with acquire and owns it until USER_DONE release.
-// The BSP reads only after DONE acquire; no Rust reference spans publication.
+// The non-atomic slice is a single-owner mailbox. The World's holder writes
+// only in IDLE. The AP consumes USER_READY with acquire and owns the slice
+// until it releases USER_DONE, or IDLE while it holds the World itself. The
+// holder reads only after DONE acquire; no Rust reference spans publication.
 unsafe impl Sync for Cpu {}
 static CPUS: [Cpu; MAX_CPUS] = [const { Cpu::new() }; MAX_CPUS];
 #[repr(C, align(16))]
@@ -285,7 +292,8 @@ fn write_apic(registers: u64, offset: u64, value: u32) {
         ((registers + offset) as *mut u32).write_volatile(value);
     }
 }
-fn interval(us: u64) -> u64 {
+/// Counter ticks in `us` microseconds.
+pub(crate) fn interval(us: u64) -> u64 {
     ((u128::from(TSC_HZ.load(Relaxed)) * u128::from(us)) / 1_000_000).min(u128::from(u64::MAX))
         as u64
 }
@@ -692,7 +700,7 @@ unsafe extern "C" fn ap_main(slot: u32) -> ! {
         halt_forever();
     }
     // Each AP has its own stack, descriptor tables, TSS and syscall lane.
-    // The World stays on CPU 0; user slices retire to the boot root on return.
+    // User slices retire to the boot root on return.
     unsafe {
         faults::install_ap(slot, stack_top(slot));
         physical::activate(physical::boot_root());
@@ -840,12 +848,12 @@ extern "C" fn ap_idle(slot: usize) -> ! {
 }
 
 /// Publish one sealed user root and a copy of the selected thread context.
-/// No AP borrows the World, scheduler, physical allocator or device owners.
+/// The caller holds the World.
 pub(crate) fn launch_user(slot: usize, root: u64, teb: u64, context: Context) {
-    assert_eq!(current_slot(), 0);
     assert!(slot > 0 && online_mask() & (1 << slot) != 0);
     let cpu = &CPUS[slot];
     assert_eq!(cpu.state.load(Acquire), IDLE);
+    cpu.stop.store(false, Relaxed);
     cpu.user_root.store(root, Relaxed);
     cpu.user_launched.store(ticks(), Relaxed);
     unsafe {
@@ -868,6 +876,8 @@ pub(crate) fn launch_user(slot: usize, root: u64, teb: u64, context: Context) {
 /// Stop before any user buffer, page table, or device owner is touched.
 pub(crate) fn request_stop(slot: usize) {
     let cpu = &CPUS[slot];
+    // The interrupt waits while the AP is in the kernel. This flag does not.
+    cpu.stop.store(true, Relaxed);
     // If the AP hasn't claimed the slice, the original context already is
     // the correct result. Never acknowledge a running slice from the BSP.
     if cpu
@@ -946,13 +956,64 @@ pub(crate) fn finish_user(cause: UserReturn, context: Option<Context>) -> ! {
     if !matches!(cause, UserReturn::Preempted) {
         let _ = post_ipi(CPUS[0].apic_id.load(Relaxed), WORK_VECTOR);
     }
-    // Abandon the short-lived syscall/trap frames. No destructor or borrow
-    // survives the publication. Re-enter the permanent AP idle stack.
+    idle_after_service(slot)
+}
+
+/// Abandon the short-lived syscall/trap frames. No destructor or borrow
+/// survives the slice. Re-enter the permanent AP idle stack.
+pub(crate) fn idle_after_service(slot: usize) -> ! {
+    assert_eq!(current_slot(), slot);
     unsafe {
         asm!("mov rsp, {stack}", "call {idle}", "ud2",
             stack = in(reg) stack_top(slot), idle = sym ap_idle,
             in("rdi") slot, options(noreturn));
     }
+}
+
+pub(crate) fn stop_requested(slot: usize) -> bool {
+    CPUS[slot].stop.load(Relaxed)
+}
+/// Interrupt the BSP's halt or user mode, so that it examines the World.
+pub(crate) fn wake_owner() {
+    let _ = post_ipi(CPUS[0].apic_id.load(Relaxed), WORK_VECTOR);
+}
+/// This AP entered a service that it performs itself. Return its user time.
+pub(crate) fn pause_user(slot: usize) -> u64 {
+    let cpu = &CPUS[slot];
+    assert_eq!(cpu.state.load(Acquire), USER_RUNNING);
+    let elapsed = ticks().wrapping_sub(cpu.user_started.load(Relaxed));
+    cpu.user_ticks.fetch_add(elapsed, Relaxed);
+    cpu.local_services.fetch_add(1, Relaxed);
+    elapsed
+}
+pub(crate) fn add_kernel_time(slot: usize, elapsed: u64) {
+    CPUS[slot].busy_ticks.fetch_add(elapsed, Relaxed);
+}
+pub(crate) fn resume_user(slot: usize) {
+    CPUS[slot].user_started.store(ticks(), Relaxed);
+}
+/// Give this AP's live slice to another thread. The caller holds the World,
+/// so no other processor is inspecting or stopping the slice.
+pub(crate) fn switch_user(slot: usize, root: u64, teb: u64) {
+    let cpu = &CPUS[slot];
+    let now = ticks();
+    if cpu.user_root.swap(root, Relaxed) != root {
+        // SAFETY: the World's holder selected a sealed, live user root.
+        unsafe { physical::activate(root) };
+    }
+    user::select_user_base(teb);
+    cpu.user_slices.fetch_add(1, Relaxed);
+    cpu.user_launched.store(now, Relaxed);
+    cpu.user_started.store(now, Relaxed);
+}
+/// End this AP's live slice without a result. The caller holds the World and
+/// has already saved or retired the thread.
+pub(crate) fn retire_user(slot: usize) {
+    let cpu = &CPUS[slot];
+    // SAFETY: the permanent boot root maps this kernel code and stack.
+    unsafe { physical::activate(physical::boot_root()) };
+    cpu.user_slices.fetch_add(1, Relaxed);
+    assert_eq!(cpu.state.swap(IDLE, AcqRel), USER_RUNNING);
 }
 
 #[unsafe(no_mangle)]
@@ -1150,12 +1211,13 @@ pub(crate) fn quiesce() {
             ONLINE.fetch_and(!(1 << i), Release);
             let _ = writeln!(
                 Serial::emergency(),
-                "deados: cpu {i} parked work_completed={} user_slices={} user_ticks={} page_faults={} syscalls={}",
+                "deados: cpu {i} parked work_completed={} user_slices={} user_ticks={} page_faults={} syscalls={} local={}",
                 cpu.completed.load(Acquire),
                 cpu.user_slices.load(Acquire),
                 cpu.user_ticks.load(Acquire),
                 cpu.user_page_faults.load(Acquire),
-                cpu.user_syscalls.load(Acquire)
+                cpu.user_syscalls.load(Acquire),
+                cpu.local_services.load(Acquire)
             );
         }
     }

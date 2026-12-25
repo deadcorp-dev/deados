@@ -125,6 +125,8 @@ mod jobs;
 mod completion;
 mod channels;
 mod consoles;
+#[path = "multiprocessor.rs"]
+mod multiprocessor;
 #[path = "stack_growth.rs"]
 mod stack_growth;
 #[path = "synchronization.rs"]
@@ -341,6 +343,8 @@ pub(crate) struct World {
     recording: bool,
     last_network_service: Option<u64>,
     last_cache_service: Option<u64>,
+    // Performance count at the end of the newest device pass.
+    last_pump: u64,
     memory: PhysicalMemory<'static>,
     shared_data: Option<SharedFrame>,
     image_pool: image_pool::ImagePool,
@@ -438,7 +442,9 @@ pub(crate) struct World {
     deep: Option<(arch::power::s3::Resume, deados_kernel::power::aml::Namespace<'static>)>,
     sleep: Option<SleepState>,
 }
+// Reached only through `Held`, which proves the World lock.
 static mut WORLD: MaybeUninit<World> = MaybeUninit::uninit();
+pub(crate) use multiprocessor::{Held, serve_on_ap};
 
 // Keep large fixed stores and their construction temporaries out of the
 // long-lived desktop startup frame. Each expansion has its own boot storage.
@@ -640,6 +646,7 @@ pub(crate) unsafe fn run(
         recording: false,
         last_network_service: None,
         last_cache_service: None,
+        last_pump: 0,
         graphics: graphics::Engine::new(Default::default()),
         // The current private service admits one page per texture window.
         gpu: graphics::Resources::new(64 * 4096, 32 * 4096),
@@ -784,12 +791,12 @@ pub(crate) unsafe fn run(
         deep,
         sleep,
     };
-    let pointer = (&raw mut WORLD).cast::<World>();
     unsafe {
-        pointer.write(world);
+        (&raw mut WORLD).cast::<World>().write(world);
     }
     let (root, context, teb) = {
-        let world = unsafe { &mut *pointer };
+        let mut held = Held::owner();
+        let world = held.world();
         if world.development && world.generator.is_none() && core::arch::x86_64::__cpuid(1).ecx & (1 << 30) == 0 {
             world.generator = world.lab_generator();
             let _ = writeln!(
@@ -824,7 +831,7 @@ pub(crate) unsafe fn run(
         {
             crate::init::start_scanout(&mut world.display, &mut world.cursor);
         }
-        world.next()
+        World::next(&mut held)
     };
     unsafe {
         crate::syscall::install(dispatch);
@@ -2810,14 +2817,21 @@ impl World {
         self.module_transactions[slot] = None;
         self.used[slot] = false;
     }
-    fn release_thread(&mut self, thread: ThreadObject) {
-        if let Some(process) = self
-            .processes
-            .release(thread.process)
-            .expect("thread retains process")
-        {
-            self.final_process(process);
+    /// Drop a process reference. Only the last one needs room on the stack
+    /// for the process, whose handle table alone exceeds an AP's stack.
+    fn release_process(&mut self, reference: Reference) {
+        if let Err(last) = self.processes.release_shared(reference) {
+            self.retire_process(last);
         }
+    }
+    #[cold]
+    #[inline(never)]
+    fn retire_process(&mut self, last: Reference) {
+        let process = self.processes.release(last).expect("live process");
+        self.final_process(process.expect("last process reference"));
+    }
+    fn release_thread(&mut self, thread: ThreadObject) {
+        self.release_process(thread.process);
     }
     pub(crate) fn close(&mut self, slot: usize, handle: Handle, forced: bool) -> Result<(), u32> {
         let reference = self.process_refs[slot].as_ref().unwrap();
@@ -3329,6 +3343,7 @@ impl World {
             self.suspend();
         }
         self.pump_storage_and_waits();
+        self.last_pump = self.clock.performance_count();
         #[cfg(feature = "virgl-profile")]
         if let Some(gpu) = self.display.gpu.as_mut() {
             gpu.cadence().pump(false, crate::drivers::clock::stamp);
@@ -3482,22 +3497,17 @@ impl World {
                         u64::from(message.message != 0x12)
                     }
                 }
-                Some(Pending::Wait(request)) => {
-                    let deadline = request.deadline;
-                    match self.try_wait(tid, None) {
-                        Ok(Some(status)) | Err(status) => u64::from(status),
-                        Ok(None) if deadline.is_some_and(|end| self.clock.milliseconds() >= end) => 0x102,
-                        Ok(None) => continue,
-                    }
+                Some(Pending::Wait(_)) => {
+                    let Some(status) = self.poll_wait(tid) else {
+                        continue;
+                    };
+                    status
                 }
                 Some(Pending::Address { deadline, .. })
                     if deadline.is_some_and(|end| self.clock.milliseconds() >= end) => 0x102,
                 _ => continue,
             };
-            if let Some(Pending::Wait(request)) = self.scheduler.context_mut(tid).unwrap().pending.take() {
-                self.release_wait(request);
-            }
-            self.complete_wait(tid, status);
+            self.end_wait(tid, status);
         }
     }
     /// All process/device/memory owners are serialized on CPU 0. Before
@@ -3657,29 +3667,9 @@ impl World {
             if mask & (1 << cpu) == 0 || self.scheduler.current_on(cpu).unwrap().is_some() {
                 continue;
             }
-            let Some(dispatch) = self
-                .scheduler
-                .dispatch_preferred(
-                    cpu,
-                    |task| {
-                        task.deferred.is_none()
-                            && task.affinity & (1u64 << (mask & ((1 << cpu) - 1)).count_ones()) != 0
-                    },
-                    |task| !task.primary,
-                )
-                .expect("AP dispatch")
-            else {
-                continue;
-            };
-            let task = dispatch.context;
-            let root = self.runtimes[task.slot]
-                .as_ref()
-                .unwrap()
-                .space
-                .as_ref()
-                .unwrap()
-                .root();
-            arch::smp::launch_user(cpu, root, task.teb, task.registers);
+            if let Some((root, teb, registers)) = self.dispatch_on_ap(cpu) {
+                arch::smp::launch_user(cpu, root, teb, registers);
+            }
         }
     }
 
@@ -3737,52 +3727,60 @@ impl World {
         0
     }
 
-    pub(crate) fn next(&mut self) -> (u64, *const Context, u64) {
+    /// Select the BSP's next user context, halting until there is one.
+    pub(crate) fn next(held: &mut Held) -> (u64, *const Context, u64) {
         loop {
-            // Recovery may retire a process. Only run it at a dispatch
-            // boundary, never in the syscall fast path resuming a task.
-            self.service_compositor();
-            self.pump();
-            self.drain_deferred();
-            self.drain_job_exits();
-            self.pump();
-            // Alternate primary-thread preference with unrestricted eligible FIFO selection.
-            // An AP-eligible thread must also get a BSP turn if frequent
-            // kernel entries keep cancelling its AP slices before execution.
-            let prefer = self.prefer_primary;
-            self.prefer_primary = !prefer;
-            let selected = self
-                .scheduler
-                .dispatch_preferred(
-                    0,
-                    |task| task.deferred.is_none() && task.affinity & 1 != 0,
-                    |task| {
-                        arch::smp::online_count() > 1
-                            && prefer
-                            && task.primary
-                    },
-                )
-                .expect("BSP dispatch")
-                .map(|d| {
-                    (
-                        d.context.slot,
-                        &raw const d.context.registers,
-                        d.context.teb,
-                    )
-                });
-            if let Some((slot, context, teb)) = selected {
-                let root = self.task(slot).space.as_ref().unwrap().root();
-                self.account_cpu(2);
-                self.launch_users();
-                return (root, context, teb);
+            if let Some(selected) = held.world().select_next() {
+                return selected;
             }
-            self.launch_users();
-            self.account_cpu(0);
-            arch::idle();
-            self.reap_users();
-            self.preempt_users();
-            self.account_cpu(1);
+            held.idle();
+            let world = held.world();
+            world.reap_users();
+            world.preempt_users();
+            world.account_cpu(1);
         }
+    }
+    fn select_next(&mut self) -> Option<(u64, *const Context, u64)> {
+        // Recovery may retire a process. Only run it at a dispatch
+        // boundary, never in the syscall fast path resuming a task.
+        self.service_compositor();
+        self.pump();
+        self.drain_deferred();
+        self.drain_job_exits();
+        self.pump();
+        // Alternate primary-thread preference with unrestricted eligible FIFO selection.
+        // An AP-eligible thread must also get a BSP turn if frequent
+        // kernel entries keep cancelling its AP slices before execution.
+        let prefer = self.prefer_primary;
+        self.prefer_primary = !prefer;
+        let selected = self
+            .scheduler
+            .dispatch_preferred(
+                0,
+                |task| task.deferred.is_none() && task.affinity & 1 != 0,
+                |task| {
+                    arch::smp::online_count() > 1
+                        && prefer
+                        && task.primary
+                },
+            )
+            .expect("BSP dispatch")
+            .map(|d| {
+                (
+                    d.context.slot,
+                    &raw const d.context.registers,
+                    d.context.teb,
+                )
+            });
+        if let Some((slot, context, teb)) = selected {
+            let root = self.task(slot).space.as_ref().unwrap().root();
+            self.account_cpu(2);
+            self.launch_users();
+            return Some((root, context, teb));
+        }
+        self.launch_users();
+        self.account_cpu(0);
+        None
     }
     // The BSP changes accounting modes only at stopped entry/exit and
     // the scheduler's actual idle interval. Kernel time includes idle in the
@@ -4004,7 +4002,8 @@ impl World {
 /// IRQ0 arrives only from user mode or the architecture's idle loop. At
 /// this boundary the BSP has stopped the user thread and holds no Rust loans.
 unsafe fn timer_dispatch(frame: Context) -> *const Context {
-    let world = unsafe { &mut *(&raw mut WORLD).cast::<World>() };
+    let mut held = Held::owner();
+    let world = held.world();
     world.reap_users();
     world.preempt_users();
     world.account_cpu(1);
@@ -4015,7 +4014,7 @@ unsafe fn timer_dispatch(frame: Context) -> *const Context {
     if world.scheduler.current().is_some() {
         world.scheduler.yield_current().expect("timer quantum");
     }
-    let (root, context, teb) = world.next();
+    let (root, context, teb) = World::next(&mut held);
     arch::user::select_user_base(teb);
     unsafe { physical::activate(root) };
     context
@@ -4025,21 +4024,23 @@ unsafe fn timer_dispatch(frame: Context) -> *const Context {
 /// Service it now rather than at the next BSP tick or system call. A late
 /// wake for a request that is already done resumes the BSP thread.
 unsafe fn work_dispatch(frame: Context) -> *const Context {
-    let world = unsafe { &mut *(&raw mut WORLD).cast::<World>() };
+    let mut held = Held::owner();
+    let reschedule = held.take_reschedule();
+    let world = held.world();
     world.account_cpu(1);
     world.reap_users();
     let slot = world.scheduler.current_context_mut().unwrap().slot;
     let root = world.task(slot).space.as_ref().unwrap().root();
     physical::leave_user_root(root);
     world.scheduler.current_context_mut().unwrap().registers = frame;
-    if world.can_resume_bsp() {
+    if !reschedule && world.can_resume_bsp() {
         world.launch_users();
         world.account_cpu(2);
         unsafe { physical::activate(root) };
         return &raw const world.scheduler.current_context_mut().unwrap().registers;
     }
     world.scheduler.yield_current().expect("BSP work handoff");
-    let (root, context, teb) = world.next();
+    let (root, context, teb) = World::next(&mut held);
     arch::user::select_user_base(teb);
     unsafe { physical::activate(root) };
     context
@@ -4048,6 +4049,6 @@ unsafe fn work_dispatch(frame: Context) -> *const Context {
 unsafe fn dispatch(frame: Context) -> *const Context {
     // Syscalls and CPL3 page-fault recovery borrow only on their stopped CPU
     // entry lanes. Neither lane can interrupt a live mutable runtime borrower.
-    let world = unsafe { &mut *(&raw mut WORLD).cast::<World>() };
-    unsafe { crate::syscall::session::dispatch(world, frame) }
+    let mut held = Held::owner();
+    unsafe { crate::syscall::session::dispatch(&mut held, frame) }
 }

@@ -42,7 +42,8 @@ fn local_service(frame: &Context) -> Option<u64> {
 #[unsafe(no_mangle)]
 unsafe extern "C" fn syscall_dispatch(context: *const Context) -> *const Context {
     // SAFETY: user.S initializes an aligned complete frame on this CPU's
-    // permanent kernel stack. Only the BSP enters the executive handler.
+    // permanent kernel stack. An AP performs a few services in place; only
+    // the BSP enters the executive handler.
     let mut frame = unsafe { context.read() };
     if frame.is_compat() {
         // The upper halves of general registers are undefined after
@@ -71,7 +72,12 @@ unsafe extern "C" fn syscall_dispatch(context: *const Context) -> *const Context
         }
         return context;
     }
-    if crate::arch::smp::current_slot() != 0 {
+    let slot = crate::arch::smp::current_slot();
+    if slot != 0 {
+        // SAFETY: as above, and this AP's entry keeps IF clear.
+        if unsafe { crate::process::desktop::serve_on_ap(slot, context.cast_mut(), &frame) } {
+            return context;
+        }
         crate::arch::smp::finish_user(crate::arch::smp::UserReturn::Syscall, Some(frame));
     }
     let handler = unsafe { (&raw const HANDLER).read() }.expect("native dispatch owner");
