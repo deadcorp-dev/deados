@@ -201,6 +201,36 @@ impl<T, const N: usize> ObjectStore<T, N> {
     pub fn bodies(&self) -> impl Iterator<Item = &T> {
         self.slots.iter().filter_map(|s| s.value.as_ref())
     }
+    /// Retain an object that another object of this store refers to, such as
+    /// a process named by a handle of a process. Neither object is moved.
+    pub fn retain_through<E: From<Error>>(
+        &mut self,
+        holder: &Reference,
+        select: impl FnOnce(&T) -> Result<&Reference, E>,
+    ) -> Result<Reference, E> {
+        let &Reference {
+            domain,
+            slot,
+            generation,
+        } = select(self.inspect(holder)?)?;
+        // This copy only names the object. `retain` checks and counts it.
+        Ok(self.retain(&Reference {
+            domain,
+            slot,
+            generation,
+        })?)
+    }
+    /// Drop a reference that is not the last. Any other comes back, and
+    /// `release` then moves the whole object out through the caller's stack.
+    pub fn release_shared(&mut self, reference: Reference) -> Result<(), Reference> {
+        match self.slot(&reference) {
+            Ok(slot) if slot.references > 1 => {
+                self.slots[reference.slot].references -= 1;
+                Ok(())
+            }
+            _ => Err(reference),
+        }
+    }
     pub fn bodies_mut(&mut self) -> impl Iterator<Item = &mut T> {
         self.slots.iter_mut().filter_map(|s| s.value.as_mut())
     }
@@ -260,5 +290,34 @@ mod lifetime_tests {
         assert_eq!(store.inspect(&retained), Ok(&37));
         assert_eq!(store.release(retained).unwrap(), Some(37));
         assert!(store.retain_where(|v| *v == 37).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_held_object_is_retained_in_place_and_leaves_with_its_last_reference() {
+        let mut store = ObjectStore::<Option<Reference>, 2>::new().unwrap();
+        let mut other = ObjectStore::<Option<Reference>, 1>::new().unwrap();
+        let child = store.create(None).unwrap();
+        let held = store.retain(&child).unwrap();
+        let holder = store.create(Some(held)).unwrap();
+        fn select(value: &Option<Reference>) -> Result<&Reference, Error> {
+            value.as_ref().ok_or(Error::InvalidHandle)
+        }
+        let named = store.retain_through(&holder, select).unwrap();
+        assert_eq!(named, child);
+        assert_eq!(store.references(&child), Ok(3));
+        assert_eq!(
+            store.retain_through(&child, select),
+            Err(Error::InvalidHandle)
+        );
+        assert_eq!(store.references(&child), Ok(3));
+
+        let named = other.release_shared(named).unwrap_err();
+        assert_eq!(store.release_shared(named), Ok(()));
+        assert_eq!(store.release_shared(child), Ok(()));
+        let held = store.release(holder).unwrap().unwrap().unwrap();
+        assert_eq!(store.references(&held), Ok(1));
+        let last = store.release_shared(held).unwrap_err();
+        assert_eq!(store.inspect(&last), Ok(&None));
+        assert_eq!(store.release(last), Ok(Some(None)));
     }
 }

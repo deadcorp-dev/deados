@@ -2,7 +2,7 @@
 use crate::{
     arch::{physical, user::Context},
     drivers::serial::Serial,
-    process::desktop::World,
+    process::desktop::{Held, World},
 };
 use core::fmt::Write;
 use deados_abi as abi;
@@ -175,21 +175,30 @@ pub(crate) fn runs_beside_users(frame: &Context) -> bool {
             | abi::GUI_SERVICE
     )
 }
-pub(crate) unsafe fn dispatch(world: &mut World, frame: Context) -> *const Context {
-    if runs_beside_users(&frame) {
-        world.reap_users();
-    } else {
-        world.stop_users();
-    }
-    world.account_cpu(1);
+pub(crate) unsafe fn dispatch(held: &mut Held, frame: Context) -> *const Context {
+    let world = held.world();
     let slot = world.scheduler.current_context_mut().unwrap().slot;
-    // Kernel services run on the boot root while they edit or alias user
-    // memory; user roots share only the supervisor upper-half slots.
-    physical::leave_user_root(world.task(slot).space.as_ref().unwrap().root());
-    if world.scheduler.current().is_none() {
-        return resume_next(world);
+    let root = world.task(slot).space.as_ref().unwrap().root();
+    match world.serve_on_bsp(&frame) {
+        Some(true) => return &raw const world.scheduler.current_context_mut().unwrap().registers,
+        Some(false) => physical::leave_user_root(root),
+        None => {
+            if runs_beside_users(&frame) {
+                world.reap_users();
+            } else {
+                world.stop_users();
+            }
+            world.account_cpu(1);
+            // Kernel services run on the boot root while they edit or alias
+            // user memory; user roots share only the supervisor upper-half
+            // slots.
+            physical::leave_user_root(root);
+            if world.scheduler.current().is_none() {
+                return resume_next(held);
+            }
+            service(world, frame);
+        }
     }
-    service(world, frame);
     if world.can_resume_bsp() {
         world.pump();
         let current = world.scheduler.current_context_mut().unwrap();
@@ -205,7 +214,7 @@ pub(crate) unsafe fn dispatch(world: &mut World, frame: Context) -> *const Conte
     if world.scheduler.current().is_some() {
         world.scheduler.yield_current().expect("BSP handoff");
     }
-    resume_next(world)
+    resume_next(held)
 }
 
 /// Execute a captured syscall under the stopped World owner. A 32-bit
@@ -223,6 +232,89 @@ pub(crate) fn service(world: &mut World, frame: Context) {
         && let Ok(task) = world.scheduler.context_mut(tid)
     {
         task.registers.rdx = task.registers.rax >> 32;
+    }
+}
+
+/// Dispatcher objects, address waits and yields for the current thread. An AP
+/// calls this only after `World::admit_in_place` limits it to calls that touch
+/// only the World and resident user memory.
+pub(crate) fn dispatcher_service(world: &mut World, slot: usize, frame: &Context) {
+    match frame.rax {
+        abi::SYNC_SERVICE if frame.r10 == abi::SYNC_YIELD => {
+            let ready = world.scheduler.has_ready_where(|_| true);
+            world.scheduler.current_context_mut().unwrap().registers.rax = u64::from(ready);
+            if ready {
+                world.scheduler.yield_current().unwrap();
+            }
+        }
+        abi::SYNC_SERVICE => {
+            let status = world.sync_call(slot, frame.r10, frame.rdx, frame.r8, frame.r9);
+            world.scheduler.current_context_mut().unwrap().registers.rax = u64::from(status);
+        }
+        abi::WAIT_MANY_SERVICE => {
+            let count = usize::try_from(frame.r10).unwrap_or(0);
+            let mut handles = [0u64; abi::MAX_WAIT_OBJECTS];
+            let messages = frame.r8 & abi::WAIT_MESSAGES != 0;
+            let allowed = abi::WAIT_ALL | abi::WAIT_ALERTABLE | if messages {
+                abi::WAIT_MESSAGES | abi::WAIT_INPUT_AVAILABLE | abi::WAIT_QUEUE_MASK
+            } else {
+                0
+            };
+            let valid = (1..=abi::MAX_WAIT_OBJECTS).contains(&count.saturating_add(usize::from(messages)))
+                && frame.r8 & !allowed == 0
+                && frame.r9 <= u32::MAX as u64;
+            let status = if !valid {
+                Some(0xc000000d)
+            } else {
+                let end = frame.rdx.checked_add((count * 8) as u64);
+                if end.is_none() {
+                    Some(0xc0000005)
+                } else {
+                    let captured = handles[..count].iter_mut().enumerate().all(|(i, out)| {
+                        world
+                            .read(slot, frame.rdx + (i * 8) as u64)
+                            .map(|v| *out = v)
+                            .is_ok()
+                    });
+                    if !captured {
+                        Some(0xc0000005)
+                    } else if handles[..count].iter().any(|&handle| handle >= u64::MAX - 1) {
+                        // Unlike a single-object wait, NT 10.0.26100 rejects
+                        // the current-process and current-thread pseudo
+                        // handles here with STATUS_INVALID_HANDLE.
+                        Some(0xc0000008)
+                    } else {
+                        let deadline = (frame.r9 != u32::MAX as u64)
+                            .then(|| world.clock.milliseconds().saturating_add(frame.r9));
+                        world.wait_handles(slot, &handles[..count], frame.r8, deadline)
+                    }
+                }
+            };
+            if let Some(status) = status {
+                world.scheduler.current_context_mut().unwrap().registers.rax = u64::from(status);
+            }
+        }
+        abi::ADDRESS_WAIT_SERVICE => {
+            if let Some(status) =
+                world.wait_address(slot, frame.r10, frame.rdx, frame.r8, frame.r9 as u32)
+            {
+                world.scheduler.current_context_mut().unwrap().registers.rax = u64::from(status);
+            }
+        }
+        abi::ADDRESS_WAKE_SERVICE => {
+            world.wake_address(slot, frame.r10, frame.rdx != 0);
+            world.scheduler.current_context_mut().unwrap().registers.rax = 0;
+        }
+        0x46 => {
+            world.scheduler.current_context_mut().unwrap().registers.rax = 0;
+            world.scheduler.yield_current().unwrap();
+        }
+        0x04 => {
+            if let Some(status) = crate::syscall::process::wait(world, slot, frame) {
+                world.scheduler.current_context_mut().unwrap().registers.rax = u64::from(status);
+            }
+        }
+        _ => unreachable!("not a dispatcher service"),
     }
 }
 
@@ -692,60 +784,12 @@ fn service_call(world: &mut World, mut frame: Context) {
             core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
             world.scheduler.current_context_mut().unwrap().registers.rax = 0;
         }
-        abi::SYNC_SERVICE if frame.r10 == abi::SYNC_YIELD => {
-            let ready = world.scheduler.has_ready_where(|_| true);
-            world.scheduler.current_context_mut().unwrap().registers.rax = u64::from(ready);
-            if ready {
-                world.scheduler.yield_current().unwrap();
-            }
-        }
-        abi::SYNC_SERVICE => {
-            let status = world.sync_call(slot, frame.r10, frame.rdx, frame.r8, frame.r9);
-            world.scheduler.current_context_mut().unwrap().registers.rax = u64::from(status);
-        }
-        abi::WAIT_MANY_SERVICE => {
-            let count = usize::try_from(frame.r10).unwrap_or(0);
-            let mut handles = [0u64; abi::MAX_WAIT_OBJECTS];
-            let messages = frame.r8 & abi::WAIT_MESSAGES != 0;
-            let allowed = abi::WAIT_ALL | abi::WAIT_ALERTABLE | if messages {
-                abi::WAIT_MESSAGES | abi::WAIT_INPUT_AVAILABLE | abi::WAIT_QUEUE_MASK
-            } else {
-                0
-            };
-            let valid = (1..=abi::MAX_WAIT_OBJECTS).contains(&count.saturating_add(usize::from(messages)))
-                && frame.r8 & !allowed == 0
-                && frame.r9 <= u32::MAX as u64;
-            let status = if !valid {
-                Some(0xc000000d)
-            } else {
-                let end = frame.rdx.checked_add((count * 8) as u64);
-                if end.is_none() {
-                    Some(0xc0000005)
-                } else {
-                    let captured = handles[..count].iter_mut().enumerate().all(|(i, out)| {
-                        world
-                            .read(slot, frame.rdx + (i * 8) as u64)
-                            .map(|v| *out = v)
-                            .is_ok()
-                    });
-                    if !captured {
-                        Some(0xc0000005)
-                    } else if handles[..count].iter().any(|&handle| handle >= u64::MAX - 1) {
-                        // Unlike a single-object wait, NT 10.0.26100 rejects
-                        // the current-process and current-thread pseudo
-                        // handles here with STATUS_INVALID_HANDLE.
-                        Some(0xc0000008)
-                    } else {
-                        let deadline = (frame.r9 != u32::MAX as u64)
-                            .then(|| world.clock.milliseconds().saturating_add(frame.r9));
-                        world.wait_handles(slot, &handles[..count], frame.r8, deadline)
-                    }
-                }
-            };
-            if let Some(status) = status {
-                world.scheduler.current_context_mut().unwrap().registers.rax = u64::from(status);
-            }
-        }
+        abi::SYNC_SERVICE
+        | abi::WAIT_MANY_SERVICE
+        | abi::ADDRESS_WAIT_SERVICE
+        | abi::ADDRESS_WAKE_SERVICE
+        | 0x04
+        | 0x46 => dispatcher_service(world, slot, &frame),
         abi::APC_SERVICE => {
             let result = match frame.r10 {
                 0 => world.queue_user_apc(slot, frame.rdx, frame.r8, frame.r9).map(|()| 0),
@@ -785,17 +829,6 @@ fn service_call(world: &mut World, mut frame: Context) {
             };
             world.scheduler.current_context_mut().unwrap().registers.rax =
                 u64::from(result.err().unwrap_or(0));
-        }
-        abi::ADDRESS_WAIT_SERVICE => {
-            if let Some(status) =
-                world.wait_address(slot, frame.r10, frame.rdx, frame.r8, frame.r9 as u32)
-            {
-                world.scheduler.current_context_mut().unwrap().registers.rax = u64::from(status);
-            }
-        }
-        abi::ADDRESS_WAKE_SERVICE => {
-            world.wake_address(slot, frame.r10, frame.rdx != 0);
-            world.scheduler.current_context_mut().unwrap().registers.rax = 0;
         }
         abi::CHANNEL_SERVICE => {
             let status = if frame.r10 == abi::CHANNEL_CREATE_UNNAMED {
@@ -998,10 +1031,6 @@ fn service_call(world: &mut World, mut frame: Context) {
                 world.scheduler.current_context_mut().unwrap().registers.rax = u64::MAX;
             }
         },
-        0x46 => {
-            world.scheduler.current_context_mut().unwrap().registers.rax = 0;
-            world.scheduler.yield_current().unwrap();
-        }
         0x2c => {
             let status = world
                 .terminate_process(slot, frame.r10, frame.rdx as u32 as i32)
@@ -1043,17 +1072,12 @@ fn service_call(world: &mut World, mut frame: Context) {
             let status = crate::syscall::memory::call(world, slot, &frame);
             world.scheduler.current_context_mut().unwrap().registers.rax = u64::from(status);
         }
-        0x04 => {
-            if let Some(status) = crate::syscall::process::wait(world, slot, &frame) {
-                world.scheduler.current_context_mut().unwrap().registers.rax = u64::from(status);
-            }
-        }
         _ => world.scheduler.current_context_mut().unwrap().registers.rax = 0xc0000002,
     }
 }
 
-fn resume_next(world: &mut World) -> *const Context {
-    let (root, context, teb) = world.next();
+fn resume_next(held: &mut Held) -> *const Context {
+    let (root, context, teb) = World::next(held);
     crate::arch::user::select_user_base(teb);
     unsafe {
         physical::activate(root);

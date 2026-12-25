@@ -1,5 +1,5 @@
 //! Demand-zero and stack policy for the stopped, faulting desktop thread.
-use super::{WORLD, World};
+use super::{Held, World};
 use crate::{
     arch::{
         self,
@@ -14,7 +14,8 @@ pub(super) unsafe fn recover_page_fault(fault: arch::faults::PageFault) -> bool 
     // BSP CPL3 entry proves no kernel Rust borrower is live; IF stays clear.
     // Recovery changes only this thread and its mappings; each edit parks
     // the AP slices that share the root. Disposition stops every AP.
-    let world = unsafe { &mut *(&raw mut WORLD).cast::<World>() };
+    let mut held = Held::owner();
+    let world = held.world();
     world.reap_users();
     world.account_cpu(1);
     let slot = world.scheduler.current_context_mut().unwrap().slot;

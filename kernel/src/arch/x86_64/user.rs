@@ -162,10 +162,12 @@ unsafe extern "C" fn user_work_dispatch(context: *const Context) -> *const Conte
     unsafe { dispatch(context.read()) }
 }
 
+/// Select the TEB for the executing processor's next return to user mode.
 pub(crate) fn select_user_base(base: u64) {
-    // The desktop dispatch owner runs only on the stopped BSP.
+    // Only the executing processor changes its own entry record, with IF
+    // clear, after `enter_on` initialized it.
     unsafe {
-        let cpu = (&raw mut CPUS).cast::<Cpu>();
+        let cpu = (&raw mut CPUS).cast::<Cpu>().add(super::smp::current_slot());
         (&raw mut (*cpu).user_base).write(base);
         (&raw mut (*cpu).teb_descriptor).write(teb_descriptor(base));
     }
@@ -183,7 +185,7 @@ pub(crate) unsafe fn enter(root: u64, context: *const Context, user_base: u64) -
 }
 
 /// The caller owns this CPU's entry stack and has admitted its user root.
-/// APs only use the mailbox return lane, never the executive's World.
+/// An AP returns through its mailbox, or holds the World for a short service.
 pub(super) unsafe fn enter_on(
     slot: usize,
     root: u64,

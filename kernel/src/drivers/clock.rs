@@ -1,11 +1,50 @@
 //! UTC CMOS boot time and PIT-calibrated monotonic TSC for the PC profile.
 use crate::arch::{in8, out8};
 use core::arch::asm;
+use core::sync::atomic::{AtomicU64, Ordering::*};
 pub(crate) struct Clock {
+    epoch: Epoch,
+    speaker_until: Option<u64>,
+}
+/// Everything a time query needs besides the running processor's TSC.
+#[derive(Clone, Copy)]
+pub(crate) struct Epoch {
     start: u64,
     hz: u64,
     utc_at_start: u64,
-    speaker_until: Option<u64>,
+}
+// The system clock's epoch, for queries answered without the World. Only the
+// World's owner writes it, while no AP runs a user slice. Launching a slice
+// releases the mailbox that the AP acquires, so the AP sees the whole epoch.
+static START: AtomicU64 = AtomicU64::new(0);
+static UTC_AT_START: AtomicU64 = AtomicU64::new(0);
+static HZ: AtomicU64 = AtomicU64::new(0);
+
+impl Epoch {
+    /// The published system clock, or None before `Clock::publish`.
+    pub(crate) fn system() -> Option<Self> {
+        let hz = HZ.load(Relaxed);
+        (hz != 0).then(|| Self {
+            start: START.load(Relaxed),
+            hz,
+            utc_at_start: UTC_AT_START.load(Relaxed),
+        })
+    }
+    pub(crate) fn performance_count(&self) -> u64 {
+        ticks().wrapping_sub(self.start)
+    }
+    pub(crate) fn frequency(&self) -> u64 {
+        self.hz
+    }
+    pub(crate) fn milliseconds(&self) -> u64 {
+        (u128::from(self.performance_count()) * 1000 / u128::from(self.hz)) as u64
+    }
+    pub(crate) fn file_time(&self) -> Option<i64> {
+        let elapsed = u128::from(self.performance_count()) * u128::from(deados_time::SECOND)
+            / u128::from(self.hz);
+        let value = u128::from(self.utc_at_start).checked_add(elapsed)?;
+        i64::try_from(value).ok()
+    }
 }
 // Intel SDM Vol 2, RDTSC. Drain preceding scanout stores and keep later
 // work on the far side of the timestamp. Also act as a compiler barrier.
@@ -64,11 +103,19 @@ impl Clock {
         let hz = Self::calibrate_tsc()?;
         let utc_at_start = deados_time::encode(&Self::rtc_time()).ok_or("invalid UTC CMOS time")?;
         Ok(Self {
-            start: ticks(),
-            hz,
-            utc_at_start,
+            epoch: Epoch {
+                start: ticks(),
+                hz,
+                utc_at_start,
+            },
             speaker_until: None,
         })
+    }
+    /// Make this the clock that `Epoch::system` reads.
+    pub(crate) fn publish(&self) {
+        START.store(self.epoch.start, Relaxed);
+        UTC_AT_START.store(self.epoch.utc_at_start, Relaxed);
+        HZ.store(self.epoch.hz, Relaxed);
     }
     /// Channel 2 is free after boot calibration. Channel 0 keeps ticking.
     pub(crate) fn tone(&mut self, frequency: u32, duration: u32) {
@@ -101,28 +148,30 @@ impl Clock {
 
     /// Firmware can reset the TSC on wake. Continue the old performance
     /// counter epoch and advance wall time from CMOS if it moved forward.
+    /// Every AP must be idle, because this replaces the published epoch.
     pub(crate) fn resume(&mut self, before: u64) {
-        let rtc = deados_time::encode(&Self::rtc_time()).unwrap_or(self.utc_at_start);
-        let elapsed = u128::from(rtc.saturating_sub(self.utc_at_start)) * u128::from(self.hz)
+        let Epoch {
+            hz, utc_at_start, ..
+        } = self.epoch;
+        let rtc = deados_time::encode(&Self::rtc_time()).unwrap_or(utc_at_start);
+        let elapsed = u128::from(rtc.saturating_sub(utc_at_start)) * u128::from(hz)
             / u128::from(deados_time::SECOND);
         let since = u64::try_from(elapsed).unwrap_or(before).max(before);
-        self.start = ticks().wrapping_sub(since);
+        self.epoch.start = ticks().wrapping_sub(since);
+        self.publish();
     }
 
     pub(crate) fn performance_count(&self) -> u64 {
-        ticks().wrapping_sub(self.start)
+        self.epoch.performance_count()
     }
     pub(crate) fn frequency(&self) -> u64 {
-        self.hz
+        self.epoch.frequency()
     }
     pub(crate) fn milliseconds(&self) -> u64 {
-        (u128::from(self.performance_count()) * 1000 / u128::from(self.hz)) as u64
+        self.epoch.milliseconds()
     }
     pub(crate) fn file_time(&self) -> Option<i64> {
-        let elapsed = u128::from(self.performance_count()) * u128::from(deados_time::SECOND)
-            / u128::from(self.hz);
-        let value = u128::from(self.utc_at_start).checked_add(elapsed)?;
-        i64::try_from(value).ok()
+        self.epoch.file_time()
     }
     pub(crate) fn local_time(&self) -> deados_abi::SystemTime {
         // UTC is the configured local zone for the selected machine profile.

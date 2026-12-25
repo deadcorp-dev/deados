@@ -66,8 +66,10 @@ pub struct Scheduler<C, const N: usize, const CPUS: usize = 1> {
     ready: [bool; N],
     // Dispatch ownership is independent of the saved register context.
     // Callers serialize access to this state and must stop a running CPU
-    // before retiring its context. The legacy entry points target CPU 0.
+    // before retiring its context. Entry points without a CPU argument
+    // target the active CPU, which is CPU 0 unless the caller selects another.
     current: [Option<ThreadId>; CPUS],
+    active: usize,
     order: u64,
 }
 impl<C, const N: usize, const CPUS: usize> Default for Scheduler<C, N, CPUS> {
@@ -83,6 +85,7 @@ impl<C, const N: usize, const CPUS: usize> Scheduler<C, N, CPUS> {
             hints: [0; N],
             ready: [false; N],
             current: [None; CPUS],
+            active: 0,
             order: 0,
         }
     }
@@ -142,8 +145,14 @@ impl<C, const N: usize, const CPUS: usize> Scheduler<C, N, CPUS> {
         thread.priority = priority;
         Ok(())
     }
+    /// Select the CPU that holds this state. Its thread becomes `current`.
+    pub fn act_on(&mut self, cpu: usize) -> Result<(), Error> {
+        self.current_on(cpu)?;
+        self.active = cpu;
+        Ok(())
+    }
     pub fn current(&self) -> Option<ThreadId> {
-        self.current[0]
+        self.current[self.active]
     }
     pub fn current_on(&self, cpu: usize) -> Result<Option<ThreadId>, Error> {
         self.current.get(cpu).copied().ok_or(Error::Processor)
@@ -152,7 +161,7 @@ impl<C, const N: usize, const CPUS: usize> Scheduler<C, N, CPUS> {
         self.current.iter().position(|current| *current == Some(id))
     }
     pub fn current_context_mut(&mut self) -> Result<&mut C, Error> {
-        self.current_context_mut_on(0)
+        self.current_context_mut_on(self.active)
     }
     pub fn current_context_mut_on(&mut self, cpu: usize) -> Result<&mut C, Error> {
         let index = self.index(self.current_on(cpu)?.ok_or(Error::State)?)?;
@@ -168,7 +177,7 @@ impl<C, const N: usize, const CPUS: usize> Scheduler<C, N, CPUS> {
             .context)
     }
     pub fn context_mut(&mut self, id: ThreadId) -> Result<&mut C, Error> {
-        if self.running_on(id).is_some_and(|cpu| cpu != 0) {
+        if self.running_on(id).is_some_and(|cpu| cpu != self.active) {
             return Err(Error::Running);
         }
         let index = self.index(id)?;
@@ -238,11 +247,14 @@ impl<C, const N: usize, const CPUS: usize> Scheduler<C, N, CPUS> {
         self.order = next_order;
         Ok(id)
     }
+    pub fn ready_count(&self) -> usize {
+        self.ready.iter().filter(|&&ready| ready).count()
+    }
     pub fn has_ready_where(&self, eligible: impl Fn(&C) -> bool) -> bool {
         self.runnable().any(|(_, t)| eligible(&t.context))
     }
     pub fn dispatch(&mut self) -> Result<Option<Dispatch<'_, C>>, Error> {
-        self.dispatch_on(0)
+        self.dispatch_on(self.active)
     }
     pub fn dispatch_on(&mut self, cpu: usize) -> Result<Option<Dispatch<'_, C>>, Error> {
         self.dispatch_where(cpu, |_| true)
@@ -271,7 +283,7 @@ impl<C, const N: usize, const CPUS: usize> Scheduler<C, N, CPUS> {
         // variable-priority thread one turn at level 15. Scale the bound
         // with ready work, so neither unused slots nor blocked workers
         // extend the delay. The reported base priority stays unchanged.
-        let age_limit = 4 * self.ready.iter().filter(|&&ready| ready).count() as u64;
+        let age_limit = 4 * self.ready_count() as u64;
         let rank = |t: &Thread<C>| {
             let aged = t.priority < 16 && self.order - t.order > age_limit;
             let priority = if aged { 15 } else { t.priority };
@@ -296,7 +308,7 @@ impl<C, const N: usize, const CPUS: usize> Scheduler<C, N, CPUS> {
         }))
     }
     pub fn yield_current(&mut self) -> Result<(), Error> {
-        self.yield_on(0)
+        self.yield_on(self.active)
     }
     pub fn yield_on(&mut self, cpu: usize) -> Result<(), Error> {
         let id = self.current_on(cpu)?.ok_or(Error::State)?;
@@ -324,7 +336,7 @@ impl<C, const N: usize, const CPUS: usize> Scheduler<C, N, CPUS> {
             return Err(Error::SuspendLimit);
         }
         if let Some(cpu) = self.running_on(id) {
-            if cpu != 0 {
+            if cpu != self.active {
                 return Err(Error::Running);
             }
             self.yield_on(cpu)?;
@@ -346,7 +358,7 @@ impl<C, const N: usize, const CPUS: usize> Scheduler<C, N, CPUS> {
     }
 
     pub fn wait_current(&mut self, key: u64) -> Result<(), Error> {
-        self.wait_on(0, key)
+        self.wait_on(self.active, key)
     }
     pub fn wait_on(&mut self, cpu: usize, key: u64) -> Result<(), Error> {
         let id = self.current_on(cpu)?.ok_or(Error::State)?;
@@ -378,13 +390,28 @@ impl<C, const N: usize, const CPUS: usize> Scheduler<C, N, CPUS> {
         }
         Ok(count)
     }
+    /// Wake one thread, whatever key it waits under. False if it does not
+    /// wait. Unlike `wake`, this reads no other thread's large context.
+    pub fn wake_thread(&mut self, id: ThreadId) -> Result<bool, Error> {
+        let index = self.index(id)?;
+        let thread = self.threads[index].as_mut().expect("indexed thread");
+        if !matches!(thread.state, ThreadState::Waiting(_)) {
+            return Ok(false);
+        }
+        let next = self.order.checked_add(1).ok_or(Error::Order)?;
+        thread.state = ThreadState::Ready;
+        thread.order = self.order;
+        self.ready[index] = thread.suspend_count == 0;
+        self.order = next;
+        Ok(true)
+    }
     pub fn terminate<const P: usize, const H: usize>(
         &mut self,
         processes: &mut ObjectStore<Process<'_, H>, P>,
         id: ThreadId,
         status: i32,
     ) -> Result<(), Error> {
-        self.terminate_on(processes, 0, id, status)
+        self.terminate_on(processes, self.active, id, status)
     }
     /// `cpu` has stopped executing its recorded context before calling this
     /// transition. Remote-running contexts require an explicit rendezvous;
@@ -575,6 +602,59 @@ mod tests {
             assert!(s.current_on(cpu).unwrap().is_none());
             let retired = s.reap(&mut processes, id).unwrap();
             assert_eq!(retired.final_process.is_some(), cpu == 3);
+        }
+        assert_eq!(processes.statistics().objects, 0);
+    }
+    #[test]
+    fn the_active_cpu_owns_the_current_thread_and_no_other_running_context() {
+        let source = fixtures::executable();
+        let mut storage = [0; 0x2000];
+        let image = UnboundImage::prepare(&source, &mut storage, 0x140000000)
+            .unwrap()
+            .bind(&mut [], |_, _| panic!())
+            .unwrap();
+        let process = Process::<4>::new(image, Token::new(Sid::LOCAL_SYSTEM, 0, 1), None).unwrap();
+        let mut processes = ObjectStore::<_, 2>::new().unwrap();
+        let owner = processes.create(process).unwrap();
+        let mut s = Scheduler::<u64, 4, 2>::new();
+        let a = s.spawn(&mut processes, &owner, 10, 9).unwrap();
+        let b = s.spawn(&mut processes, &owner, 20, 8).unwrap();
+        assert_eq!(s.dispatch_on(0).unwrap().unwrap().thread, a);
+        assert_eq!(s.dispatch_on(1).unwrap().unwrap().thread, b);
+        assert_eq!(s.current(), Some(a));
+        s.act_on(1).unwrap();
+        assert_eq!(s.current(), Some(b));
+        assert_eq!(s.context_mut(b), Ok(&mut 20));
+        // CPU 0 still executes its thread while CPU 1 holds the state.
+        assert_eq!(s.context_mut(a), Err(Error::Running));
+        assert_eq!(s.suspend(a), Err(Error::Running));
+        assert_eq!(s.terminate(&mut processes, a, 1), Err(Error::Running));
+        s.wait_current(5).unwrap();
+        assert_eq!(s.current(), None);
+        assert_eq!(s.current_on(0), Ok(Some(a)));
+        assert_eq!(s.ready_count(), 0);
+        assert_eq!(s.wake_thread(a), Ok(false));
+        assert_eq!(s.wake_thread(b), Ok(true));
+        assert_eq!(s.wake_thread(b), Ok(false));
+        assert_eq!(s.ready_count(), 1);
+        assert_eq!(s.dispatch().unwrap().unwrap().thread, b);
+        // A suspended thread finishes its wait but stays unready.
+        s.wait_current(5).unwrap();
+        s.suspend(b).unwrap();
+        assert_eq!(s.wake_thread(b), Ok(true));
+        assert_eq!(s.ready_count(), 0);
+        s.resume(b).unwrap();
+        assert_eq!(s.ready_count(), 1);
+        assert!(s.ready_consistent());
+        assert_eq!(s.dispatch().unwrap().unwrap().thread, b);
+        s.yield_current().unwrap();
+        assert_eq!(s.act_on(2), Err(Error::Processor));
+        s.act_on(0).unwrap();
+        assert_eq!(s.current(), Some(a));
+        processes.release(owner).unwrap();
+        for id in [a, b] {
+            s.terminate(&mut processes, id, 0).unwrap();
+            s.reap(&mut processes, id).unwrap();
         }
         assert_eq!(processes.statistics().objects, 0);
     }

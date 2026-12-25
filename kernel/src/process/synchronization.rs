@@ -1,5 +1,5 @@
-//! BSP-owned dispatcher objects and counted wait requests. APs are stopped
-//! before any call; readiness and acquisition are a single serialized step.
+//! Dispatcher objects and counted wait requests. The calling processor holds
+//! the World, so readiness and acquisition are a single serialized step.
 use super::*;
 use deados_kernel::executive::dispatcher::{self, Kind, State};
 use deados_kernel::memory::Access;
@@ -84,6 +84,16 @@ impl WaitRequest {
             alertable: flags & abi::WAIT_ALERTABLE != 0,
             deadline,
         }
+    }
+    /// Whether the wait names a dispatcher object, and anything else.
+    pub(super) fn objects(&self) -> (bool, bool) {
+        self.targets[..self.count]
+            .iter()
+            .flatten()
+            .fold((false, false), |(object, other), target| {
+                let sync = matches!(target, WaitTarget::Sync(_));
+                (object | sync, other | !sync)
+            })
     }
 }
 fn handle_error(e: ObjectError) -> u32 {
@@ -403,44 +413,34 @@ impl World {
                 .map(WaitTarget::Thread)
                 .map_err(|_| NO_MEMORY);
         }
-        let handle = u32::try_from(handle).map_err(|_| INVALID_HANDLE)?;
-        // For a process handle, both lookup and retain involve the same
-        // store. Temporarily move the handle book out under the BSP loan.
-        let book = core::mem::take(
-            self.processes
-                .inspect_mut(process_ref)
-                .unwrap()
-                .handles_mut(),
-        );
-        let result = (|| {
-            let reference = book
-                .reference(Handle::from_raw(handle), SYNCHRONIZE)
-                .map_err(handle_error)?;
-            if self.processes.inspect(reference).is_ok() {
-                self.processes
-                    .retain(reference)
-                    .map(WaitTarget::Process)
-                    .map_err(|_| NO_MEMORY)
-            } else if self.thread_objects.inspect(reference).is_ok() {
-                self.thread_objects
-                    .retain(reference)
-                    .map(WaitTarget::Thread)
-                    .map_err(|_| NO_MEMORY)
-            } else if self.sync_objects.inspect(reference).is_ok() {
-                self.sync_objects
-                    .retain(reference)
-                    .map(WaitTarget::Sync)
-                    .map_err(|_| NO_MEMORY)
-            } else {
-                Err(TYPE_MISMATCH)
-            }
-        })();
-        *self
+        let handle = Handle::from_raw(u32::try_from(handle).map_err(|_| INVALID_HANDLE)?);
+        let reference = self
             .processes
-            .inspect_mut(process_ref)
+            .inspect(process_ref)
             .unwrap()
-            .handles_mut() = book;
-        result
+            .handles()
+            .reference(handle, SYNCHRONIZE)
+            .map_err(handle_error)?;
+        if self.thread_objects.inspect(reference).is_ok() {
+            self.thread_objects
+                .retain(reference)
+                .map(WaitTarget::Thread)
+                .map_err(|_| NO_MEMORY)
+        } else if self.sync_objects.inspect(reference).is_ok() {
+            self.sync_objects
+                .retain(reference)
+                .map(WaitTarget::Sync)
+                .map_err(|_| NO_MEMORY)
+        } else if self.processes.inspect(reference).is_ok() {
+            self.processes
+                .retain_through(process_ref, |caller| {
+                    caller.handles().reference(handle, SYNCHRONIZE)
+                })
+                .map(WaitTarget::Process)
+                .map_err(|_| NO_MEMORY)
+        } else {
+            Err(TYPE_MISMATCH)
+        }
     }
 
     pub(crate) fn wait_handles(
@@ -651,11 +651,7 @@ impl World {
     pub(super) fn release_wait(&mut self, request: WaitRequest) {
         for target in request.targets.into_iter().flatten() {
             match target {
-                WaitTarget::Process(reference) => {
-                    if let Some(process) = self.processes.release(reference).unwrap() {
-                        self.final_process(process);
-                    }
-                }
+                WaitTarget::Process(reference) => self.release_process(reference),
                 WaitTarget::Thread(reference) => {
                     if let Some(thread) = self.thread_objects.release(reference).unwrap() {
                         self.release_thread(thread);
@@ -675,6 +671,26 @@ impl World {
             object.state.abandon(tid.raw());
         }
     }
+    /// The status that ends a blocked object wait now, if any.
+    pub(super) fn poll_wait(&mut self, tid: ThreadId) -> Option<u64> {
+        let Some(Pending::Wait(request)) = &self.scheduler.context(tid).unwrap().pending else {
+            unreachable!("polling without a pending wait");
+        };
+        let deadline = request.deadline;
+        match self.try_wait(tid, None) {
+            Ok(Some(status)) | Err(status) => Some(u64::from(status)),
+            Ok(None) if deadline.is_some_and(|end| self.clock.milliseconds() >= end) => Some(0x102),
+            Ok(None) => None,
+        }
+    }
+    pub(super) fn end_wait(&mut self, tid: ThreadId, status: u64) {
+        if let Some(Pending::Wait(request)) =
+            self.scheduler.context_mut(tid).unwrap().pending.take()
+        {
+            self.release_wait(request);
+        }
+        self.complete_wait(tid, status);
+    }
     pub(super) fn complete_wait(&mut self, tid: ThreadId, status: u64) {
         let registers = &mut self.scheduler.context_mut(tid).unwrap().registers;
         registers.rax = status;
@@ -682,7 +698,7 @@ impl World {
             registers.rdx = status >> 32;
         }
         self.scheduler
-            .wake(u64::from(tid.raw()))
+            .wake_thread(tid)
             .expect("waiting thread");
     }
 
