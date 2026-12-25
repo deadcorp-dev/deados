@@ -1,20 +1,28 @@
-//! Supervisor traps: the timer, deliberate faults and fatal errors.
-use super::{halt, image, sbi, timer};
+//! Traps: interrupts, user code, deliberate faults and fatal errors.
+use super::{checks, hart, park, sbi, timer};
 use core::{
-    arch::global_asm,
+    arch::{asm, global_asm},
     fmt::Write,
-    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+    sync::atomic::{AtomicUsize, Ordering},
 };
 
 global_asm!(include_str!("trap.S"));
 
 const INTERRUPT: usize = 1 << 63;
-const TIMER: usize = INTERRUPT | 5;
+pub(super) const SOFTWARE: usize = INTERRUPT | 1;
+pub(super) const TIMER: usize = INTERRUPT | 5;
+pub(super) const SYSTEM_CALL: usize = 8;
+pub(super) const FETCH: usize = 12;
+pub(super) const LOAD: usize = 13;
+pub(super) const STORE: usize = 15;
+/// The trap came from the kernel.
+const SPP: usize = 1 << 8;
 
 /// Interrupted state, as trap.S saves it.
+#[derive(Clone, Copy)]
 #[repr(C)]
-struct Frame {
-    pc: usize,
+pub(super) struct Frame {
+    pub pc: usize,
     /// Registers x1 to x31.
     registers: [usize; 31],
     status: usize,
@@ -23,7 +31,27 @@ struct Frame {
 const _: () = assert!(size_of::<Frame>() == 272 && size_of::<Frame>() % 16 == 0);
 
 impl Frame {
-    fn register(&mut self, number: usize) -> &mut usize {
+    /// A user thread that starts with zero in every register. It cannot use
+    /// floating-point or vector registers, which the kernel does not save.
+    pub fn user(pc: usize) -> Self {
+        /// Interrupts are on in user mode.
+        const SPIE: usize = 1 << 5;
+        /// Kernel origin and interrupts, access to user pages, and the three
+        /// states of optional registers.
+        const CLEAR: usize = SPP | 1 << 1 | 1 << 18 | 3 << 9 | 3 << 13 | 3 << 15;
+        let status: usize;
+        // SAFETY: only reads a register.
+        unsafe { asm!("csrr {}, sstatus", out(reg) status, options(nomem, nostack)) };
+        Self {
+            pc,
+            registers: [0; 31],
+            status: status & !CLEAR | SPIE,
+            padding: 0,
+        }
+    }
+
+    /// One of x1 to x31.
+    pub fn register(&mut self, number: usize) -> &mut usize {
         &mut self.registers[number - 1]
     }
 }
@@ -48,30 +76,72 @@ struct Outcome {
 unsafe extern "C" {
     fn probe(action: Action, argument: usize, stack: *mut usize) -> Outcome;
     static probe_recover: u8;
+    fn trap_entry();
+    fn user_run(frame: &Frame);
+    fn user_leave() -> !;
 }
 
-/// Stack of the running `probe`, or zero.
-static PROBE: AtomicUsize = AtomicUsize::new(0);
-static CAUSE: AtomicUsize = AtomicUsize::new(0);
-static VALUE: AtomicUsize = AtomicUsize::new(0);
-static PC: AtomicUsize = AtomicUsize::new(0);
-static REPORTING: AtomicBool = AtomicBool::new(false);
+/// A hart's running `attempt`, and the fault that ended it.
+pub(super) struct Probe {
+    /// Stack to continue on, or zero.
+    stack: AtomicUsize,
+    cause: AtomicUsize,
+    value: AtomicUsize,
+    pc: AtomicUsize,
+}
+
+impl Probe {
+    pub const fn new() -> Self {
+        Self {
+            stack: AtomicUsize::new(0),
+            cause: AtomicUsize::new(0),
+            value: AtomicUsize::new(0),
+            pc: AtomicUsize::new(0),
+        }
+    }
+}
+
+/// Handle this hart's traps here.
+///
+/// # Safety
+/// `tp` and `sscratch` are set up as trap.S needs them.
+pub(super) unsafe fn install() {
+    // SAFETY: the entry is aligned, and the caller has prepared the rest.
+    unsafe { asm!("csrw stvec, {}", in(reg) trap_entry as *const u8, options(nostack)) };
+}
+
+/// Run user code until a trap handler calls `leave`.
+///
+/// # Safety
+/// The user address space that the frame belongs to is active.
+pub(super) unsafe fn run(frame: &Frame) {
+    // SAFETY: user code cannot reach the kernel's memory.
+    unsafe { user_run(frame) }
+}
+
+/// End `run`. The caller is a trap from user code, and holds nothing that
+/// must be dropped.
+pub(super) fn leave() -> ! {
+    // SAFETY: only `checks` calls this, below a trap from user code.
+    unsafe { user_leave() }
+}
 
 /// Run an action and return its result, or the fault that ended it.
 ///
 /// # Safety
-/// The action is sound if it does not fault, and nothing else runs.
+/// The action is sound if it does not fault.
 pub(super) unsafe fn attempt(action: Action, argument: usize) -> Result<usize, Fault> {
+    let state = &hart::current().probe;
     // SAFETY: the handler resumes only at `probe_recover`, on this stack.
-    let outcome = unsafe { probe(action, argument, PROBE.as_ptr()) };
-    PROBE.store(0, Ordering::Relaxed);
+    let outcome = unsafe { probe(action, argument, state.stack.as_ptr()) };
+    state.stack.store(0, Ordering::Relaxed);
     if outcome.faulted == 0 {
         return Ok(outcome.value);
     }
     Err(Fault {
-        cause: CAUSE.load(Ordering::Relaxed),
-        value: VALUE.load(Ordering::Relaxed),
-        pc: PC.load(Ordering::Relaxed),
+        cause: state.cause.load(Ordering::Relaxed),
+        value: state.value.load(Ordering::Relaxed),
+        pc: state.pc.load(Ordering::Relaxed),
     })
 }
 
@@ -98,36 +168,42 @@ fn name(cause: usize) -> &'static str {
 
 #[unsafe(no_mangle)]
 extern "C" fn riscv64_trap(frame: &mut Frame, cause: usize, value: usize) {
-    if cause == TIMER {
-        return timer::interrupt();
+    match cause {
+        TIMER => timer::interrupt(),
+        SOFTWARE => hart::interrupted(),
+        _ => {}
+    }
+    if frame.status & SPP == 0 {
+        return checks::services::trap(frame, cause, value);
+    }
+    if matches!(cause, TIMER | SOFTWARE) {
+        return;
     }
     let pc = frame.pc;
-    let stack = PROBE.swap(0, Ordering::Relaxed);
+    let hart = hart::current();
+    let probe = &hart.probe;
+    let stack = probe.stack.swap(0, Ordering::Relaxed);
     if stack != 0 && cause & INTERRUPT == 0 {
-        CAUSE.store(cause, Ordering::Relaxed);
-        VALUE.store(value, Ordering::Relaxed);
-        PC.store(pc, Ordering::Relaxed);
+        probe.cause.store(cause, Ordering::Relaxed);
+        probe.value.store(value, Ordering::Relaxed);
+        probe.pc.store(pc, Ordering::Relaxed);
         frame.pc = &raw const probe_recover as usize;
         *frame.register(2) = stack;
         *frame.register(11) = 1;
         return;
     }
-    // Reporting may fail in the same way as the code it reports.
-    if REPORTING.swap(true, Ordering::Relaxed) {
-        halt();
-    }
-    let guard = image::guard();
-    let overflow = (guard.start..guard.end).contains(&(value as u64));
+    hart::stop_others();
     let mut console = sbi::Console;
     let _ = writeln!(
         console,
-        "deados: riscv64 stopped: {}{} cause={:#x} value={value:#x} pc={pc:#x} status={:#x}",
+        "deados: riscv64 stopped: {}{} hart={} cause={:#x} value={value:#x} pc={pc:#x} status={:#x}",
         name(cause),
-        if overflow {
+        if hart.overflowed(value as u64) {
             " from a kernel stack overflow"
         } else {
             ""
         },
+        hart.slot,
         cause,
         frame.status,
     );
@@ -139,5 +215,5 @@ extern "C" fn riscv64_trap(frame: &mut Frame, cause: usize, value: usize) {
         };
         let _ = write!(console, " x{:<2}={value:016x}{end}", index + 1);
     }
-    halt()
+    park()
 }

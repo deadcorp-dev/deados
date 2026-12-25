@@ -1,7 +1,7 @@
 # RISC-V port plan
 
-Status: steps 1 and 3 work in QEMU. No board has been booted. Everything else
-is still a plan.
+Status: steps 1, 3 and 4 work in QEMU. No board has been booted. Everything
+else is still a plan.
 
 The goal is a native RISC-V DeadOS that also runs existing Windows programs:
 
@@ -164,7 +164,7 @@ the largest part. The CPU remains the fallback.
 | 1. Early boot in QEMU (done) | Serial output works, and a page is allocated, written, read and released |
 | 2. Early boot on the BPI-F3 | The same image reaches the same checkpoint |
 | 3. Paging, traps and timer (done in QEMU) | Deliberate faults are reported correctly, and AMD64 tests and a guest run still pass |
-| 4. Kernel services and storage in QEMU | A volume mounts from a VirtIO disk, and services run on several cores at once |
+| 4. Kernel services and storage (done in QEMU) | A volume mounts from a VirtIO disk, and services run on several cores at once |
 | 5. First native program | A converted EXE and DLL run and exit with the expected status |
 | 6. Native desktop in QEMU | Explorer runs with display, input and several cores |
 | 7. Native desktop on the BPI-F3 | It runs from SD with USB input on the U-Boot framebuffer. Record the speed baseline. |
@@ -246,12 +246,49 @@ Repeat these checks after a change:
 
 Left for later steps:
 
-- Sampling page use clears the accessed bit. On processors that then fault,
-  the user fault handler in step 4 must set it again.
-- Traps are handled only from the kernel. Entry from user mode, per-hart stacks
-  and invalidating translations on other harts belong to step 4.
 - Align the kernel's code to 2 MiB once the executive is linked, so that it
   uses large pages.
+
+## Step 4: kernel services and storage
+
+Done in QEMU. The scheduler, dispatcher objects, processes, address spaces, PCI
+enumeration, VirtIO disk driver and FAT volume are the AMD64 kernel's code. The
+RISC-V part is in [hart.rs](../kernel/src/arch/riscv64/hart.rs),
+[storage.rs](../kernel/src/arch/riscv64/storage.rs) and the
+[check itself](../kernel/src/arch/riscv64/checks/services.rs).
+
+QEMU disks use PCI Express rather than VirtIO's memory-mapped transport. USB
+and graphics need PCI Express later, and the disk driver is then the same on
+both processors.
+
+To change an address space, a hart interrupts only the harts that use it and
+waits until they have left it.
+
+Repeat these checks after a change:
+
+- `python scripts/verify_riscv.py` passes.
+- A disk that was written with `verify-storage` passes `fsck.fat -n`.
+- The services check fails if the kernel skips waiting for other harts in
+  `hart::evict`, a register in the trap exit, or the wait for its locks.
+- AMD64 passes its library tests, a guest run, and a boot with a VirtIO disk.
+
+QEMU cannot show some errors, so check these on the board:
+
+- It forgets translations whenever `satp` changes and orders memory more
+  strictly than RISC-V requires. A missing fence may not show.
+- Its devices are cache coherent.
+
+Left for later steps:
+
+- NT system calls. They need the neutral register frame first.
+- Saving user floating-point and vector registers. User code cannot use them
+  yet.
+- Device interrupts through the PLIC. The disk driver polls.
+- DMA address limits and cache maintenance, which the board needs.
+- Changing page tables without stopping their users. The shared code would have
+  to keep removed pages until all harts have forgotten them.
+- One lock protects the scheduler, objects and address spaces, as on AMD64. Disk
+  reads run beside it.
 
 ## References and licensing
 

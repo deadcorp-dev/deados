@@ -7,20 +7,38 @@ use core::{
 const BASE: u32 = 0x10;
 const LEGACY_PUTCHAR: u32 = 1;
 const TIME: u32 = u32::from_be_bytes(*b"TIME");
+const INTERRUPT: u32 = u32::from_be_bytes(*b"\0sPI");
+const HART_STATE: u32 = u32::from_be_bytes(*b"\0HSM");
 const DEBUG_CONSOLE: u32 = u32::from_be_bytes(*b"DBCN");
 /// Extensions the kernel can use, by the name the specification encodes.
 const EXTENSIONS: [&[u8; 4]; 6] = [b"TIME", b"\0sPI", b"RFNC", b"\0HSM", b"SRST", b"DBCN"];
 
 fn call(extension: u32, function: usize, argument: usize) -> Result<usize, isize> {
+    call_with(extension, function, [argument, 0, 0])
+}
+
+fn call_with(extension: u32, function: usize, arguments: [usize; 3]) -> Result<usize, isize> {
     let error: isize;
     let value: usize;
-    // SAFETY: the calls below take numbers rather than addresses. The firmware
-    // preserves every register except a0 and a1.
+    // SAFETY: the calls below do not let the firmware change any memory that
+    // the compiler knows about. It preserves every register except a0 and a1.
     unsafe {
-        asm!("ecall", inlateout("a0") argument => error, inlateout("a1") 0usize => value,
+        asm!("ecall", inlateout("a0") arguments[0] => error,
+            inlateout("a1") arguments[1] => value, in("a2") arguments[2],
             in("a6") function, in("a7") extension as usize, options(nostack));
     }
     if error == 0 { Ok(value) } else { Err(error) }
+}
+
+/// Start a hart at a physical address, with paging off, its number in a0 and
+/// the argument in a1.
+pub(super) fn start_hart(id: usize, entry: usize, argument: usize) -> Result<(), isize> {
+    call_with(HART_STATE, 0, [id, entry, argument]).map(drop)
+}
+
+/// Interrupt the harts whose bits are set, counting from `base`.
+pub(super) fn interrupt(set: usize, base: usize) -> Result<(), isize> {
+    call_with(INTERRUPT, 0, [set, base, 0]).map(drop)
 }
 
 /// The firmware's own console. It works before a device tree has been read.
@@ -37,7 +55,7 @@ impl Console {
 
 impl Write for Console {
     fn write_str(&mut self, text: &str) -> fmt::Result {
-        super::lines(text, Self::byte)
+        super::serial::lines(text, Self::byte)
     }
 }
 

@@ -171,6 +171,7 @@ pub(crate) fn write_user<const N: usize>(
     }
     Ok(())
 }
+#[cfg_attr(target_arch = "riscv64", allow(dead_code))]
 pub(crate) fn user_aliases<const N: usize>(
     space: &AddressSpace<N>,
     a: u64,

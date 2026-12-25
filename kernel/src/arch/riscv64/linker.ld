@@ -25,8 +25,7 @@ SECTIONS {
         /* Left unmapped, so that a stack overflow faults. */
         __stack_guard = .;
         . += 4K;
-        /* The physical allocator is built by value, as on AMD64. trap.S
-         * needs this size to be 16 MiB. */
+        /* The physical allocator is built by value, as on AMD64. */
         __stack_bottom = .;
         . += 16M;
         __stack_top = .;
@@ -36,6 +35,5 @@ SECTIONS {
     __kernel_end = .;
     __image_size = __kernel_end - __kernel_start;
     ASSERT(__image_size <= 0x40000000, "entry.S maps one gigabyte")
-    ASSERT(__stack_top - __stack_bottom == 0x1000000, "trap.S checks for 16 MiB")
     /DISCARD/ : { *(.eh_frame*) *(.comment) *(.note*) }
 }

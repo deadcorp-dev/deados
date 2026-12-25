@@ -3,6 +3,8 @@
 //! a PC. Every driver access remains on the stopped BSP I/O lane.
 #[cfg(target_arch = "x86_64")]
 mod acpi;
+#[cfg(target_arch = "riscv64")]
+mod tree;
 use crate::{
     arch::{in32, out8, out16, out32},
     drivers::hal::MmioMapping,
@@ -118,6 +120,9 @@ impl Function {
         }
     }
 }
+/// Every RISC-V root has the kernel's device mappings.
+#[cfg(target_arch = "riscv64")]
+fn assert_boot_root() {}
 #[cfg(target_arch = "x86_64")]
 fn assert_boot_root() {
     assert_eq!(

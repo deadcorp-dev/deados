@@ -122,7 +122,8 @@ park:
 .balign 4
 enabled:
     sfence.vma
-    lla t0, trap_entry
+    // The kernel handles traps once this hart has a record for them.
+    lla t0, park
     csrw stvec, t0
     lla sp, __stack_top
     mv a0, s0
@@ -131,9 +132,41 @@ enabled:
     call riscv64_main
     j park
 
+// Other harts start here in the same state, with their hart::Hart in a1.
+.global hart_entry
+hart_entry:
+    csrw sie, zero
+    csrci sstatus, 2            // SIE
+    mv tp, a1
+    ld t0, hart_enabled_address
+    csrw stvec, t0
+    lla t0, KERNEL_SATP
+    ld t0, 0(t0)
+    sfence.vma
+    csrw satp, t0
+    // The fetch traps, as above. A hart without Sv39 continues here, and the
+    // others go on without it.
+    lla t0, park
+    csrw stvec, t0
+    j park
+
+.balign 4
+hart_enabled:
+    sfence.vma
+    ld sp, 16(tp)               // hart::Hart's lowest and room
+    ld t0, 24(tp)
+    add sp, sp, t0
+    csrw sscratch, zero
+    lla t0, trap_entry
+    csrw stvec, t0
+    call riscv64_hart
+    j park
+
 .balign 8
 enabled_address:                // Absolute, unlike lla
     .dword enabled
+hart_enabled_address:
+    .dword hart_enabled
 refused:
     .asciz "deados: riscv64 boot refused: "
 paging_on:

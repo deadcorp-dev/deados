@@ -1,15 +1,20 @@
 //! What the boot checkpoint proves before it reports success.
+pub(super) mod services;
+
 use super::{
-    BITMAP, image,
-    paging::{Pages, Space, WINDOW, switch, usable},
+    BITMAP, hart, image, log,
+    paging::{self, Kernel, Pages, WINDOW, usable},
+    storage::{self, Volume},
     timer,
-    trap::{Action, Fault, attempt},
+    trap::{Action, FETCH, Fault, LOAD, STORE, attempt},
 };
 use core::{
     arch::asm,
     ptr::{read_volatile, write_volatile},
+    sync::atomic::{AtomicU64, Ordering},
 };
 use deados_bootinfo::{Region, fdt::platform::Platform};
+use deados_kernel::io::{Basic, foreign::Name};
 use deados_kernel::memory::{
     MANAGED_BYTES, PAGE_BYTES, PhysicalMemory, Protection, Range, UserLayout,
 };
@@ -17,9 +22,6 @@ use deados_paging::{Builder, SYSTEM_DATA};
 
 const ILLEGAL: usize = 2;
 const BREAKPOINT: usize = 3;
-const FETCH: usize = 12;
-const LOAD: usize = 13;
-const STORE: usize = 15;
 
 unsafe extern "C" {
     fn probe_load(address: usize) -> usize;
@@ -27,7 +29,7 @@ unsafe extern "C" {
     fn probe_execute(address: usize) -> usize;
     fn probe_illegal(unused: usize) -> usize;
     fn probe_breakpoint(unused: usize) -> usize;
-    fn probe_overflow(unused: usize) -> usize;
+    fn probe_overflow(bottom: usize) -> usize;
     fn probe_push(unused: usize) -> usize;
 }
 
@@ -151,15 +153,8 @@ pub(super) fn kernel_faults(platform: &Platform<'_>, tree: Range) -> usize {
     if let Some(region) = reserved {
         check(probe_load, WINDOW + region.base.next_multiple_of(8), LOAD);
     }
-    // The handler must not need the stack that overflowed.
-    // SAFETY: restores the stack pointer if the push does not fault.
-    let overflow = unsafe { attempt(probe_overflow, 0) };
-    let expected = Fault {
-        cause: STORE,
-        value: guard.end as usize - 8,
-        pc: probe_push as Action as usize,
-    };
-    expect(overflow, Err(expected));
+    assert_eq!(hart::current().bottom(), guard.end);
+    overflow();
     count += 1;
     // For these, the processor chooses whether to supply a value.
     for (action, cause) in [
@@ -174,6 +169,19 @@ pub(super) fn kernel_faults(platform: &Platform<'_>, tree: Range) -> usize {
         count += 1;
     }
     count
+}
+
+/// Overflow this hart's stack. The handler must not need it.
+pub(super) fn overflow() {
+    let bottom = hart::current().bottom() as usize;
+    // SAFETY: restores the stack pointer if the push does not fault.
+    let result = unsafe { attempt(probe_overflow, bottom) };
+    let expected = Fault {
+        cause: STORE,
+        value: bottom - 8,
+        pc: probe_push as Action as usize,
+    };
+    expect(result, Err(expected));
 }
 
 /// Allow or forbid supervisor access to user pages.
@@ -191,7 +199,7 @@ fn user_access(allowed: bool) {
 
 /// Activate a root made by the shared builder and compare what each kind of
 /// page allows. Called once.
-pub(super) fn user_root(space: &Space) {
+pub(super) fn user_root(kernel: &Kernel) {
     static mut TABLES: Pages<8> = Pages([[0; 512]; 8]);
     static mut MEMORY: Pages<5> = Pages([[0; 512]; 5]);
     const BASE: u64 = 0x1_4000_0000;
@@ -215,7 +223,7 @@ pub(super) fn user_root(space: &Space) {
     // SAFETY: the only references to these tables. Each ends before the
     // processor uses them.
     let words = || unsafe { &mut (*(&raw mut TABLES)).0 };
-    let mut builder = Builder::new(words(), physical, space.links).expect("user root");
+    let mut builder = Builder::new(words(), physical, kernel.links).expect("user root");
     for (index, (address, protection)) in PAGES.into_iter().enumerate() {
         builder
             .map(address, value(index), protection)
@@ -227,7 +235,7 @@ pub(super) fn user_root(space: &Space) {
     builder.map_system_data(value(0)).expect("facts page");
     let mut root = builder.seal();
     // SAFETY: the builder linked the kernel's half.
-    unsafe { switch(root.physical()) };
+    unsafe { paging::enter(root.physical()) };
 
     faults(probe_load, BASE, LOAD);
     user_access(true);
@@ -256,8 +264,7 @@ pub(super) fn user_root(space: &Space) {
     faults(probe_load, LAST + PAGE_BYTES, LOAD);
 
     // No old translation may survive a change or a switch.
-    // SAFETY: the kernel's own root.
-    unsafe { switch(space.root) };
+    paging::leave();
     faults(probe_load, BASE, LOAD);
     root.edit(words(), physical, |tables| {
         tables.protect(BASE + 0x1000, Protection::Read)?;
@@ -266,23 +273,137 @@ pub(super) fn user_root(space: &Space) {
     .and_then(|result| result)
     .expect("edit user root");
     // SAFETY: as above.
-    unsafe { switch(root.physical()) };
+    unsafe { paging::enter(root.physical()) };
     faults(probe_load, BASE, LOAD);
     loads(BASE + 0x1000, BASE + 0x1000);
     faults(probe_store, BASE + 0x1000, STORE);
     user_access(false);
-    // SAFETY: as above.
-    unsafe { switch(space.root) };
+    paging::leave();
 }
 
-/// Take periodic interrupts. Returns the counts that passed and the ticks
-/// that came too late to be taken separately.
-pub(super) fn ticks(interval: u64, count: u64) -> (u64, u64) {
-    let began = timer::now();
-    timer::start(interval);
-    let missed = timer::wait(count);
-    let elapsed = timer::now() - began;
-    timer::stop();
-    assert!(elapsed >= (count + missed) * interval);
-    (elapsed, missed)
+/// Take periodic interrupts on every hart at the same time.
+pub(super) fn ticks(timer: &str, frequency: u64) {
+    const TICKS: u64 = 100;
+    static INTERVAL: AtomicU64 = AtomicU64::new(0);
+    static MISSED: AtomicU64 = AtomicU64::new(0);
+    static ELAPSED: AtomicU64 = AtomicU64::new(0);
+    INTERVAL.store((frequency / 1000).max(1), Ordering::Relaxed);
+    hart::everywhere(|| {
+        let interval = INTERVAL.load(Ordering::Relaxed);
+        let began = timer::now();
+        timer::start(interval);
+        let missed = timer::wait(TICKS);
+        let elapsed = timer::now() - began;
+        timer::stop();
+        assert!(elapsed >= (TICKS + missed) * interval);
+        MISSED.fetch_add(missed, Ordering::Relaxed);
+        ELAPSED.fetch_max(elapsed, Ordering::Relaxed);
+    });
+    let elapsed = u128::from(ELAPSED.load(Ordering::Relaxed));
+    log!(
+        "timer={timer} frequency={frequency} ticks={TICKS} missed={} elapsed_us={}",
+        MISSED.load(Ordering::Relaxed),
+        elapsed * 1_000_000 / u128::from(frequency)
+    );
+}
+
+/// A checksum that the user program of the services check can also compute.
+fn digest(start: u64, bytes: &[u8]) -> u64 {
+    bytes
+        .iter()
+        .fold(start, |sum, &byte| sum.wrapping_mul(31) + u64::from(byte))
+}
+
+/// A file on the volume, and its checksum
+pub(super) struct File {
+    volume: Volume,
+    id: u64,
+    length: usize,
+    digest: u64,
+}
+
+/// Read the largest file that is no longer than a mebibyte and, if the disk
+/// may be written, write another one.
+pub(super) fn volume(mut volume: Volume, write: bool) -> Option<File> {
+    const LIMIT: usize = 1 << 20;
+    if write {
+        volume = written(volume);
+    }
+    let files = volume.entries().filter(|file| {
+        const DIRECTORY: u32 = 16;
+        file.basic.attributes & DIRECTORY == 0 && (1..=LIMIT).contains(&file.length)
+    });
+    let Some(file) = files.max_by_key(|file| file.length) else {
+        log!("file=none");
+        return None;
+    };
+    let mut sum = 0;
+    let mut buffer = [0; 16384];
+    for offset in (0..file.length).step_by(buffer.len()) {
+        let count = volume
+            .read_at(file.id, offset, &mut buffer)
+            .expect("file read");
+        sum = digest(sum, &buffer[..count]);
+    }
+    log!(
+        "file=\"{}\" bytes={} digest={sum:#x}",
+        file.name.as_str(),
+        file.length
+    );
+    Some(File {
+        id: file.id,
+        length: file.length,
+        digest: sum,
+        volume,
+    })
+}
+
+fn named(volume: &Volume, name: &str) -> Option<u64> {
+    let mut files = volume.entries();
+    files.find(|file| file.name.as_str() == name).map(|f| f.id)
+}
+
+/// Create a file, find it again after a new mount, and remove it.
+fn written(mut volume: Volume) -> Volume {
+    const NAME: &str = "riscv64 storage check.bin";
+    /// Several clusters and batches, and part of a sector.
+    const BYTES: usize = 300_001;
+    let mut units = [0; NAME.len()];
+    for (unit, byte) in units.iter_mut().zip(NAME.bytes()) {
+        *unit = u16::from(byte);
+    }
+    let name = Name::new(&units).expect("file name");
+    // An earlier check may have been interrupted.
+    if let Some(id) = named(&volume, NAME) {
+        volume.remove(id).expect("remove an old file");
+    }
+    let before = (volume.count(), volume.space());
+    let mut data = [0; BYTES];
+    for (index, byte) in data.iter_mut().enumerate() {
+        *byte = (index * 7 + index / 251) as u8;
+    }
+    let basic = Basic {
+        // The first day of 2026, in units of 100 ns since 1601
+        times: [134_116_992_000_000_000; 4],
+        attributes: 0x20,
+    };
+    let id = volume.create(name, basic).expect("create a file");
+    volume
+        .replace_data(id, &data, basic)
+        .expect("write the file");
+    volume.flush().expect("flush the disk");
+
+    volume = storage::remount(volume).expect("mount after writing");
+    assert_ne!((volume.count(), volume.space()), before);
+    let id = named(&volume, NAME).expect("the new file");
+    let mut back = [0; BYTES + 1];
+    assert_eq!(volume.load(id, &mut back), Ok(BYTES));
+    assert!(back[..BYTES] == data, "the file changed");
+
+    volume.remove(id).expect("remove the file");
+    volume.flush().expect("flush the disk");
+    volume = storage::remount(volume).expect("mount after removing");
+    assert_eq!((volume.count(), volume.space()), before);
+    log!("volume written={BYTES} remounted=2 removed=true");
+    volume
 }

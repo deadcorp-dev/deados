@@ -9,6 +9,8 @@ unsafe extern "C" {
     static __data_start: u8;
     static __stack_guard: u8;
     static __stack_bottom: u8;
+    static __stack_top: u8;
+    static emergency_top: u8;
     static __kernel_end: u8;
 }
 
@@ -46,6 +48,19 @@ pub(super) fn guard() -> Range {
         start: &raw const __stack_guard as u64,
         end: &raw const __stack_bottom as u64,
     }
+}
+
+/// The first hart's stack.
+pub(super) fn stack() -> Range {
+    Range {
+        start: &raw const __stack_bottom as u64,
+        end: &raw const __stack_top as u64,
+    }
+}
+
+/// Top of the first hart's stack for reporting an overflow.
+pub(super) fn emergency() -> u64 {
+    &raw const emergency_top as u64
 }
 
 /// Virtual ranges of the image. They leave out only the guard page.

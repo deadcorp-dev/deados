@@ -513,6 +513,15 @@ mod tests {
                 Ok(accessed)
             );
         }
+        let (table, slot) = tables.leaf_index(address).unwrap();
+        let sampled = tables.read(table, slot);
+        for cleared in [true, false] {
+            assert_eq!(tables.restore_accessed(address), Ok(cleared));
+        }
+        assert_eq!(tables.read(table, slot), sampled | ACCESSED);
+        tables.protect(address, Protection::NoAccess).unwrap();
+        assert_eq!(tables.restore_accessed(address), Ok(false));
+        assert_eq!(tables.restore_accessed(address + 4096), Err(Error::Absent));
         tables.protect(address, Protection::WriteCopy).unwrap();
         tables.privatize(address, 0x5000, 0x6000).unwrap();
         assert_eq!(

@@ -1,10 +1,12 @@
-//! Memory and console discovery for boards described only by a device tree.
-//! Follows the Devicetree Specification: several RAM banks, reserved memory
-//! and buses with translated addresses. Devices other than the console are
-//! left to their drivers.
+//! Discovery for boards described only by a device tree: memory, the console,
+//! processors and the PCI host bridge. Follows the Devicetree Specification:
+//! several RAM banks, reserved memory and buses with translated addresses.
+//! Other devices are left to their drivers.
 use super::{Blob, Error, Region, Token, compatible, wide, word};
 
 pub const MAX_REGIONS: usize = 64;
+/// More processors than this are ignored.
+pub const MAX_HARTS: usize = 64;
 const MAX_DEPTH: usize = 16;
 
 /// A 16550-compatible console that the firmware has already configured.
@@ -16,13 +18,40 @@ pub struct Serial {
     pub width: u32,
 }
 
+/// Bus addresses that a PCI host bridge passes on, and where the processor
+/// sees them.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Window {
+    pub bus: u64,
+    pub physical: u64,
+    pub length: u64,
+}
+
+/// A generic PCI Express host bridge. Its configuration space is mapped in
+/// memory (ECAM), with one mebibyte for each bus.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PciHost {
+    pub configuration: u64,
+    pub first_bus: u8,
+    pub last_bus: u8,
+    pub ports: Option<Window>,
+    /// Memory with 32-bit bus addresses.
+    pub memory: Option<Window>,
+}
+
 #[derive(Clone, Debug)]
 pub struct Platform<'a> {
     pub model: &'a str,
+    /// The boot loader's options for the kernel.
+    pub command: &'a str,
     /// The console named by `/chosen`, or the first supported one if none is.
     pub serial: Option<Serial>,
     /// Counts per second of the processors' time counter, if `/cpus` gives it.
     pub timebase: Option<u64>,
+    /// The first supported PCI host bridge.
+    pub pci: Option<PciHost>,
+    harts: [u64; MAX_HARTS],
+    hart_count: usize,
     regions: [Region; MAX_REGIONS],
     count: usize,
 }
@@ -235,6 +264,91 @@ impl<'a> Walk<'a> {
             .filter(|base| base % u64::from(width) == 0)
             .map(|base| Serial { base, shift, width }))
     }
+
+    /// The firmware's number for a processor that can run the kernel.
+    fn hart(&self, level: usize) -> Result<Option<u64>, Error> {
+        if level != 2
+            || self.nodes[1].name != b"cpus"
+            || self.get(level, b"device_type") != Some(b"cpu\0")
+            || self.get(level, b"mmu-type") == Some(b"riscv,none\0")
+            || !self.enabled(level)
+        {
+            return Ok(None);
+        }
+        let reg = self.get(level, b"reg").ok_or(Error::Geometry)?;
+        let cells = self.cell(1, b"#address-cells", 2)? as usize;
+        if !matches!(cells, 1 | 2) || reg.len() != cells * 4 {
+            return Err(Error::Geometry);
+        }
+        Ok(Some(number(reg, cells)))
+    }
+
+    fn pci(&self, level: usize) -> Result<Option<PciHost>, Error> {
+        if !self
+            .get(level, b"compatible")
+            .is_some_and(|v| compatible(v, b"pci-host-ecam-generic"))
+            || !(0..=level).all(|n| self.enabled(n))
+            // Drivers do not maintain the caches yet.
+            || (0..=level).any(|n| self.get(n, b"dma-noncoherent").is_some())
+        {
+            return Ok(None);
+        }
+        let parent = self.cells(level - 1)?;
+        let reg = self.get(level, b"reg").ok_or(Error::Geometry)?;
+        let (base, length) = extents(reg, parent)?.next().ok_or(Error::Geometry)?;
+        let (first, last) = match self.get(level, b"bus-range") {
+            None => (0, 255),
+            Some(v) if v.len() == 8 => (number(v, 1), number(&v[4..], 1)),
+            Some(_) => return Err(Error::Geometry),
+        };
+        let buses = length >> 20;
+        if first > last || last > 255 || buses == 0 {
+            return Err(Error::Geometry);
+        }
+        let Some(configuration) = self.translate(level, base, length)? else {
+            return Ok(None);
+        };
+        let mut host = PciHost {
+            configuration,
+            first_bus: first as u8,
+            last_bus: last.min(first + buses - 1) as u8,
+            ports: None,
+            memory: None,
+        };
+        // Each entry has a bus address of three cells, of which the first
+        // names the address space.
+        let ranges = self.get(level, b"ranges").unwrap_or(&[]);
+        let entry = (3 + parent.0 + 2) * 4;
+        if ranges.len() % entry != 0 {
+            return Err(Error::Geometry);
+        }
+        for range in ranges.chunks_exact(entry) {
+            let bus = number(&range[4..], 2);
+            let physical = number(&range[12..], parent.0);
+            let length = number(&range[12 + parent.0 * 4..], 2);
+            if length == 0
+                || bus.checked_add(length).is_none()
+                || physical.checked_add(length).is_none()
+            {
+                return Err(Error::Geometry);
+            }
+            let window = match number(range, 1) >> 24 & 3 {
+                1 => &mut host.ports,
+                2 => &mut host.memory,
+                _ => continue,
+            };
+            if window.is_none() {
+                *window = self
+                    .translate(level, physical, length)?
+                    .map(|physical| Window {
+                        bus,
+                        physical,
+                        length,
+                    });
+            }
+        }
+        Ok(Some(host))
+    }
 }
 
 impl<'a> Blob<'a> {
@@ -273,8 +387,15 @@ impl<'a> Platform<'a> {
         let console = blob.console()?;
         let mut platform = Self {
             model: "unknown",
+            command: blob
+                .text(b"/chosen", b"bootargs")?
+                .and_then(|v| core::str::from_utf8(v).ok())
+                .unwrap_or(""),
             serial: None,
             timebase: None,
+            pci: None,
+            harts: [0; MAX_HARTS],
+            hart_count: 0,
             regions: [Region {
                 base: 0,
                 length: 0,
@@ -337,6 +458,17 @@ impl<'a> Platform<'a> {
             if platform.serial.is_none() && console.is_none_or(|path| walk.is_path(level, path)) {
                 platform.serial = walk.serial(level)?;
             }
+            if platform.pci.is_none() {
+                // Starting must not depend on PCI, so ignore a bridge that
+                // makes no sense.
+                platform.pci = walk.pci(level).unwrap_or(None);
+            }
+            if let Some(hart) = walk.hart(level)?
+                && let Some(slot) = platform.harts.get_mut(platform.hart_count)
+            {
+                *slot = hart;
+                platform.hart_count += 1;
+            }
         }
         if platform.banks().next().is_none() {
             return Err(Error::Profile);
@@ -360,6 +492,11 @@ impl<'a> Platform<'a> {
 
     pub fn banks(&self) -> impl Iterator<Item = Region> + '_ {
         self.regions().filter(|region| region.usable())
+    }
+
+    /// The firmware's numbers for the processors.
+    pub fn harts(&self) -> &[u64] {
+        &self.harts[..self.hart_count]
     }
 }
 
@@ -433,8 +570,16 @@ mod tests {
         root(&mut t);
         memory(&mut t, b"memory@80000000", &[0x8000_0000, 0x1000_0000]);
         chosen(&mut t, b"/soc/serial@10000000\0");
+        t.begin(b"cpus");
+        t.prop(b"#address-cells", &1u32.to_be_bytes());
+        t.begin(b"cpu@0");
+        t.prop(b"device_type", b"cpu\0");
+        t.prop(b"reg", &0u32.to_be_bytes());
+        t.end();
+        t.end();
         bus(&mut t, b"soc");
         uart(&mut t, 0x1000_0000);
+        bridge(&mut t, None);
         t.end();
         bus(&mut t, b"reserved-memory");
         t.begin(b"mmode_resv0@80000000");
@@ -612,6 +757,150 @@ mod tests {
         assert_eq!(rate(b"timer", Some(&short)), Ok(None));
         assert_eq!(rate(b"cpus", Some(&short[..3])), Err(Error::Tree));
         assert_eq!(rate(b"cpus", Some(&[])), Err(Error::Tree));
+    }
+
+    #[test]
+    fn lists_processors_that_can_run_the_kernel() {
+        let harts = |cells: u32, build: &dyn Fn(&mut Tree)| {
+            let mut t = Tree::default();
+            root(&mut t);
+            memory(&mut t, b"memory@0", &[0, 0x1000]);
+            t.begin(b"cpus");
+            t.prop(b"#address-cells", &cells.to_be_bytes());
+            t.prop(b"#size-cells", &0u32.to_be_bytes());
+            build(&mut t);
+            t.end();
+            Platform::parse(&t.finish_with(0x1000, 0x1000)).map(|p| p.harts().to_vec())
+        };
+        let cpu = |t: &mut Tree, reg: &[u8], extra: Option<(&[u8], &[u8])>| {
+            t.begin(b"cpu");
+            t.prop(b"device_type", b"cpu\0");
+            t.prop(b"reg", reg);
+            if let Some((name, value)) = extra {
+                t.prop(name, value);
+            }
+            t.begin(b"interrupt-controller");
+            t.end();
+            t.end();
+        };
+        let short = |n: u32| n.to_be_bytes();
+        assert_eq!(
+            harts(1, &|t| {
+                cpu(t, &short(0), Some((b"mmu-type", b"riscv,none\0")));
+                cpu(t, &short(1), Some((b"mmu-type", b"riscv,sv39\0")));
+                cpu(t, &short(2), Some((b"status", b"disabled\0")));
+                cpu(t, &short(3), None);
+                t.begin(b"cpu-map");
+                t.end();
+            }),
+            Ok([1, 3].to_vec())
+        );
+        let wide = |t: &mut Tree| cpu(t, &0x1_0000_0002u64.to_be_bytes(), None);
+        assert_eq!(harts(2, &wide), Ok([0x1_0000_0002].to_vec()));
+        assert_eq!(harts(1, &wide), Err(Error::Geometry));
+        let many = |t: &mut Tree| (0..70).for_each(|n| cpu(t, &short(n), None));
+        assert_eq!(harts(1, &many).unwrap().len(), MAX_HARTS);
+    }
+
+    /// QEMU virt's bridge, whose addresses fit any parent bus.
+    fn bridge(t: &mut Tree, extra: Option<(&[u8], &[u8])>) {
+        t.begin(b"pci@30000000");
+        t.prop(b"compatible", b"pci-host-ecam-generic\0");
+        t.prop(b"reg", &pairs(&[0x3000_0000, 0x1000_0000]));
+        if let Some((name, value)) = extra {
+            t.prop(name, value);
+        }
+        let ranges: [[u64; 4]; 3] = [
+            [0x100_0000, 0, 0x300_0000, 0x1_0000],
+            [0x200_0000, 0x4000_0000, 0x5000_0000, 0x4000_0000],
+            [0x300_0000, 0x4_0000_0000, 0x4_0000_0000, 0x4_0000_0000],
+        ];
+        let ranges = ranges.map(|range| cells(&range, &[1, 2, 2, 2])).concat();
+        t.prop(b"ranges", &ranges);
+        t.end();
+    }
+
+    #[test]
+    fn reads_the_pci_host_bridge_and_its_windows() {
+        let host = |build: &dyn Fn(&mut Tree)| {
+            let mut t = Tree::default();
+            root(&mut t);
+            memory(&mut t, b"memory@0", &[0, 0x1000]);
+            build(&mut t);
+            Platform::parse(&t.finish_with(0x1000, 0x1000)).map(|p| p.pci)
+        };
+        let window = |bus, physical, length| {
+            Some(Window {
+                bus,
+                physical,
+                length,
+            })
+        };
+        let expected = PciHost {
+            configuration: 0x3000_0000,
+            first_bus: 0,
+            last_bus: 255,
+            ports: window(0, 0x300_0000, 0x1_0000),
+            memory: window(0x4000_0000, 0x5000_0000, 0x4000_0000),
+        };
+        assert_eq!(host(&|_| {}), Ok(None));
+        assert_eq!(host(&|t| bridge(t, None)), Ok(Some(expected)));
+        let buses = |first: u32, last: u32| [first.to_be_bytes(), last.to_be_bytes()].concat();
+        let ranged = |first, last| {
+            host(&|t| bridge(t, Some((b"bus-range", &buses(first, last)))))
+                .map(|host| host.map(|host| (host.first_bus, host.last_bus)))
+        };
+        assert_eq!(ranged(16, 31), Ok(Some((16, 31))));
+        assert_eq!(ranged(32, 255), Ok(Some((32, 255))));
+        assert_eq!(ranged(2, 1), Ok(None));
+        assert_eq!(ranged(0, 256), Ok(None));
+        for (name, value) in [
+            (&b"dma-noncoherent"[..], &b""[..]),
+            (b"status", b"disabled\0"),
+        ] {
+            assert_eq!(host(&|t| bridge(t, Some((name, value)))), Ok(None));
+        }
+        // Seen by the processor elsewhere, and out of its reach.
+        let moved = |length: u64| {
+            host(&move |t| {
+                t.begin(b"soc");
+                t.prop(b"#address-cells", &2u32.to_be_bytes());
+                t.prop(b"#size-cells", &2u32.to_be_bytes());
+                t.prop(b"ranges", &pairs(&[0, 0x10_0000_0000, length]));
+                bridge(t, None);
+                t.end();
+            })
+            .map(|host| host.map(|h| (h.configuration, h.ports, h.memory)))
+        };
+        assert_eq!(
+            moved(0x4000_0000),
+            Ok(Some((
+                0x10_3000_0000,
+                window(0, 0x10_0300_0000, 0x1_0000),
+                None
+            )))
+        );
+        assert_eq!(moved(0x1000_0000), Ok(None));
+    }
+
+    #[test]
+    fn reads_the_command_line() {
+        let command = |value: Option<&[u8]>| {
+            let mut t = Tree::default();
+            root(&mut t);
+            memory(&mut t, b"memory@0", &[0, 0x1000]);
+            t.begin(b"chosen");
+            if let Some(value) = value {
+                t.prop(b"bootargs", value);
+            }
+            t.end();
+            let bytes = t.finish_with(0x1000, 0x1000);
+            Platform::parse(&bytes).map(|p| std::string::String::from(p.command))
+        };
+        assert_eq!(command(None).as_deref(), Ok(""));
+        assert_eq!(command(Some(b"one two\0")).as_deref(), Ok("one two"));
+        assert_eq!(command(Some(b"\xff\0")).as_deref(), Ok(""));
+        assert_eq!(command(Some(b"open")), Err(Error::Tree));
     }
 
     #[test]

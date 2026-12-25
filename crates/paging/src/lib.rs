@@ -1005,6 +1005,21 @@ impl<'a, T, F: Format> TableBuilder<'a, T, F> {
         self.write(table, slot, entry & !F::ACCESSED);
         Ok(accessed)
     }
+    /// Set the accessed bit that sampling cleared, for a processor that
+    /// faults instead of setting it. Return whether the page needed this.
+    /// Processors that run with this root may set the same bit meanwhile.
+    pub fn restore_accessed(&mut self, address: u64) -> Result<bool, Error> {
+        if !self.translate(address)?.protection.readable() {
+            return Ok(false);
+        }
+        let (table, slot) = self.leaf_index(address)?;
+        let entry = self.read(table, slot);
+        if entry & F::ACCESSED != 0 {
+            return Ok(false);
+        }
+        self.write(table, slot, entry | F::ACCESSED);
+        Ok(true)
+    }
     pub fn clear_section(&mut self, address: u64) -> Result<(), Error> {
         if !self.page(address) {
             return Err(Error::Address);

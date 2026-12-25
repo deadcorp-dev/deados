@@ -2,6 +2,7 @@
 pub mod acpi;
 pub mod boot_file;
 pub mod input;
+pub mod pci_assign;
 pub mod pci_bus;
 pub mod wlan;
 pub mod tpm_random;

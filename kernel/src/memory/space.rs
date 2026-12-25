@@ -2522,6 +2522,18 @@ impl<const N: usize> AddressSpace<N> {
             })
             .map_err(SpaceError::Paging)?
     }
+    /// Set the accessed bit of a resident page while other processors may run
+    /// with this root. `Ok(false)` means that it was set, or that the page is
+    /// not resident, so something else caused the fault.
+    pub fn restore_accessed_live(&mut self, address: u64) -> Result<bool, SpaceError> {
+        self.root
+            .edit_dynamic(|tables| match tables.restore_accessed(address & !4095) {
+                Err(deados_paging::Error::Absent) => Ok(false),
+                result => result,
+            })
+            .and_then(|result| result)
+            .map_err(SpaceError::Paging)
+    }
     /// Preflight changes to writable image data, including previously
     /// sealed private pages. Read-only data loans require detachment.
     /// Reject executable leaves and section views. Caller checks the image reservation.
@@ -2987,6 +2999,15 @@ mod tests {
             Ok(false)
         );
         assert_eq!(writer.initialized, 1);
+        // Only a page that is present has an accessed bit to restore.
+        for (page, restored) in [
+            (base, true),
+            (base, false),
+            (base + 4096, false),
+            (base + 8192, false),
+        ] {
+            assert_eq!(space.restore_accessed_live(page + 5), Ok(restored));
+        }
         space
             .edit_dynamic(&mut memory, &mut cpu, |e| e.unmap_range(base, 8192))
             .unwrap();

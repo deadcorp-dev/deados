@@ -1577,16 +1577,16 @@ Interface references: [QEMU virt boot contract](https://www.qemu.org/docs/master
 
 ## Experimental RISC-V boot
 
-The optional RISC-V target brings up the first hart on QEMU `virt` and checks
-physical memory, paging, traps and the timer. It covers steps 1 and 3 of the
-[RISC-V plan](RISCV.md). No board has run it yet.
+The optional RISC-V target starts every hart on QEMU `virt`, mounts a volume
+from a VirtIO disk and runs test threads on all harts. It covers steps 1, 3 and
+4 of the [RISC-V plan](RISCV.md). No board has run it yet.
 
 The firmware must start one hart in S-mode with paging off, the hart number
 in `a0` and the address of a version-17-compatible device tree in `a1`. The
 image can be loaded at any 2 MiB boundary in RAM and always runs at the same
 high address. It starts with the RISC-V boot image header, so U-Boot's `booti`
 should accept the flat form. The header gives the memory the image needs from
-its load address, about 19 MiB. The device tree must lie outside it.
+its load address, about 21 MiB. The device tree must lie outside it.
 
 Memory comes only from the device tree:
 
@@ -1603,12 +1603,19 @@ belongs to the kernel and is the same in every address space:
 | Address | Contents | Access |
 | --- | --- | --- |
 | `0xffffffc000000000` | Usable RAM below 64 GiB, by physical address | Read and write. The device tree is read-only. |
+| `0xffffffff00000000` | Stacks of every hart but the first | Read and write |
 | `0xffffffff40000000` | Device registers | Read and write |
 | `0xffffffff80000000` | Kernel image | Code: read and run. Constants: read. Data and stack: read and write. |
 
 Reserved memory, the kernel's own RAM and a guard page below the stack have no
-address in the first range. The boot log lists the reservations. User addresses
-range from `0x10000` through `0x3ffffeffff`.
+address in the first range. The boot log lists the reservations. The other
+stacks have guard pages too. User addresses range from `0x10000` through
+`0x3ffffeffff`.
+
+The kernel uses up to 16 of the enabled harts in the device tree and starts them
+through the firmware's hart state calls (SBI HSM). Each needs about 1 MiB of RAM
+for its stacks. The others go on without a hart that does not start within a
+second.
 
 The timer uses the hart's own deadline register (Sstc) if the firmware has
 enabled it. Otherwise it uses the firmware's timer call. Its rate comes from
@@ -1620,6 +1627,20 @@ addresses and 32-bit registers are supported. Line settings stay as the
 firmware left them. If there is no usable UART, output goes to the firmware
 (SBI) console. The first two lines and all boot failures always go there.
 
+Disks are found through the first PCI Express host bridge that the device tree
+describes as `pci-host-ecam-generic`, if it is cache coherent. The kernel gives
+the devices on its first bus their addresses, because no firmware has. Devices
+behind further bridges stay off. The one driver so far is the
+AMD64 kernel's for VirtIO disks. It needs the bridge's port window and QEMU's
+default `virtio-blk-pci`, not `disable-legacy=on`. The kernel mounts the
+first FAT partition that it finds on an MBR or GPT disk. A disk without a
+partition table is ignored. Without a disk, the boot continues.
+
+The volume is only read, unless the kernel command line contains
+`verify-storage`. The boot then creates a file of 300 KB, mounts the volume
+again, compares the file, removes it and mounts the volume once more. Use this
+option only with a disk made for testing.
+
 Build from the repository root in PowerShell:
 
 ```powershell
@@ -1630,10 +1651,15 @@ cargo build -p deados-kernel --release --locked --offline --target riscv64imac-u
 Run it with QEMU's bundled OpenSBI firmware:
 
 ```sh
-qemu-system-riscv64 -machine virt -m 256M -smp 1 -nographic \
+qemu-system-riscv64 -machine virt -m 256M -smp 4 -nographic \
   -nodefaults -serial stdio \
   -kernel target/riscv64imac-unknown-none-elf/release/deados-kernel
 ```
+
+Add `-drive if=none,id=disk,file=test.raw,format=raw` and
+`-device virtio-blk-pci,drive=disk` for a disk, and `-append verify-storage` to
+test writing. `python scripts/verify_riscv.py --qemu PATH` makes such a disk and
+boots 14 combinations of harts, memory, processor features and devices.
 
 Boot loaders on boards need the flat image. QEMU accepts it too. The
 toolchain includes the tool that writes it:
@@ -1650,17 +1676,29 @@ unavailable`. Before it, the kernel:
 - causes faults on purpose, including a stack overflow, and compares the
   reported cause and addresses
 - activates a user address space and compares what each page protection allows
-- takes 100 timer interrupts at 1 kHz. `missed` counts ticks that came too
-  late, which is normal in an emulator.
+- overflows the stack of every other hart
+- takes 100 timer interrupts at 1 kHz on every hart. `missed` counts ticks that
+  came too late, which is normal in an emulator.
+- reads the largest file of up to 1 MiB on the volume
+- runs 45 user threads in three processes on all harts, with the scheduler,
+  dispatcher objects, address spaces and memory accounting of the AMD64 kernel.
+  They check mutexes, events, timeouts, preemption, file reads, new and shared
+  pages, and changes of page protection while other harts use the page.
 
-The hart then parks. A refused boot prints its reason. Any other trap prints
-its cause and all registers, then stops. Other harts, device interrupts,
-drivers and user-mode code are not implemented.
+These threads use services made for this check, not NT system calls. `at_once`
+is the largest number of harts that handled traps from user code at the same
+time.
+
+The harts then park. A refused boot prints its reason. Any other trap prints
+its cause and all registers, then stops every hart. NT system calls, programs,
+device interrupts, user floating-point and vector registers, and drivers other
+than the VirtIO disk are not implemented.
 
 Interface references: [RISC-V boot requirements](https://docs.kernel.org/arch/riscv/boot.html),
 [boot image header](https://docs.kernel.org/arch/riscv/boot-image-header.html),
 [Supervisor Binary Interface](https://github.com/riscv-non-isa/riscv-sbi-doc),
 [privileged architecture](https://github.com/riscv/riscv-isa-manual),
+[generic PCI host binding](https://www.kernel.org/doc/Documentation/devicetree/bindings/pci/host-generic-pci.yaml),
 [Devicetree Specification](https://devicetree-specification.readthedocs.io/en/stable/).
 
 ## AMD64 address translation and 32-bit execution

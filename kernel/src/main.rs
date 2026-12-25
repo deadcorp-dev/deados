@@ -5,6 +5,11 @@
 mod arch;
 #[cfg(target_arch = "x86_64")]
 mod drivers;
+// Drivers offer more than this kernel uses so far.
+#[cfg(target_arch = "riscv64")]
+#[allow(dead_code, unused_imports)]
+#[path = "drivers/riscv64.rs"]
+mod drivers;
 #[cfg(target_arch = "x86_64")]
 mod init;
 #[cfg(target_arch = "x86_64")]
