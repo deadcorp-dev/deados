@@ -9,3 +9,6 @@ mod aarch64;
 
 #[cfg(target_arch = "riscv64")]
 mod riscv64;
+
+#[cfg(target_arch = "x86_64")]
+mod pages;

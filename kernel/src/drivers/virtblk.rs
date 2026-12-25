@@ -19,7 +19,6 @@ use deados_kernel::io::{
     virtqueue::{Batch, DESCRIPTORS, MAX_REQUESTS, depth},
 };
 
-use super::storage::DISKS;
 const QUEUE_BYTES: usize = 3 * 4096;
 const DMA_BYTES: usize = 4096;
 const FLUSH: u32 = 1 << 9;
@@ -94,9 +93,6 @@ impl Disk {
     /// The PnP owner grants the entire assigned I/O range, and each slot
     /// donates distinct permanently pinned DMA RAM mapped in the kernel window.
     pub(crate) unsafe fn start(adapter: Adapter, slot: usize, pool: &mut DmaPool, memory: &mut PhysicalMemory<'_>) -> Result<Self, Error> {
-        if slot >= DISKS {
-            return Err(Error::Range);
-        }
         let dma = pool.allocate::<Dma>(memory, 32).map_err(|_| Error::Unsupported)?;
         let address = dma.bus_address();
         let port = adapter.port;
@@ -170,6 +166,7 @@ impl Disk {
     /// Explicit verification on a disposable QEMU transitional VirtIO
     /// block fixture. Its BAR1 is the 4 KiB MSI-X table/PBA allocation.
     /// Exercise read-only sector completion twice, then return to polling.
+    #[cfg(target_arch = "x86_64")]
     pub(crate) fn verify_msix(
         &mut self, fabric: &mut crate::arch::apic_irq::Fabric,
         boot: &deados_bootinfo::BootInfo<'_>, mapper: &mut super::hal::BootMmio,
