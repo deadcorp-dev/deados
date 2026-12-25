@@ -167,6 +167,83 @@ impl F4 {
             core::mem::transmute::<__m128i, [u32; 4]>(packed)
         }
     }
+
+    #[inline(always)]
+    pub fn rgba_u8_to_bgrx4(src: &[[u8; 4]; 4]) -> [u32; 4] {
+        // SAFETY: baseline SSE2 unaligned 16-byte load and register bit operations.
+        unsafe {
+            let v = _mm_loadu_si128(src.as_ptr().cast());
+            let mask_ff = _mm_set1_epi32(0x0000_00ff);
+            let mask_g = _mm_set1_epi32(0x0000_ff00);
+            let r = _mm_slli_epi32(_mm_and_si128(v, mask_ff), 16);
+            let g = _mm_and_si128(v, mask_g);
+            let b = _mm_and_si128(_mm_srli_epi32(v, 16), mask_ff);
+            let out = _mm_or_si128(_mm_or_si128(r, g), b);
+            core::mem::transmute::<__m128i, [u32; 4]>(out)
+        }
+    }
+
+    #[inline(always)]
+    pub fn edge_mask(self, include: bool) -> Self {
+        unsafe {
+            let z = _mm_setzero_ps();
+            Self(if include {
+                _mm_cmpge_ps(self.0, z)
+            } else {
+                _mm_cmpgt_ps(self.0, z)
+            })
+        }
+    }
+
+    #[inline(always)]
+    pub fn cmplt_mask(self, other: Self) -> Self {
+        Self(unsafe { _mm_cmplt_ps(self.0, other.0) })
+    }
+
+    #[inline(always)]
+    pub fn mask_and(self, other: Self) -> Self {
+        Self(unsafe { _mm_and_ps(self.0, other.0) })
+    }
+
+    #[inline(always)]
+    pub fn movemask(self) -> i32 {
+        unsafe { _mm_movemask_ps(self.0) }
+    }
+
+    #[inline(always)]
+    pub fn blend_mask(mask: Self, yes: Self, no: Self) -> Self {
+        Self(unsafe { _mm_or_ps(_mm_and_ps(mask.0, yes.0), _mm_andnot_ps(mask.0, no.0)) })
+    }
+
+    #[inline(always)]
+    pub fn blend_mask_u32(mask: Self, yes: [u32; 4], no: [u32; 4]) -> [u32; 4] {
+        unsafe {
+            let m = _mm_castps_si128(mask.0);
+            let y = core::mem::transmute::<[u32; 4], __m128i>(yes);
+            let n = core::mem::transmute::<[u32; 4], __m128i>(no);
+            let out = _mm_or_si128(_mm_and_si128(m, y), _mm_andnot_si128(m, n));
+            core::mem::transmute::<__m128i, [u32; 4]>(out)
+        }
+    }
+
+    /// Exact 4-lane floor returning `(floored_i32, frac)` when all 4 lanes
+    /// fit cleanly inside `i32` range without saturation.
+    #[inline(always)]
+    pub fn floor_checked(self) -> Option<([i32; 4], Self)> {
+        unsafe {
+            let abs = _mm_andnot_ps(_mm_set1_ps(-0.0), self.0);
+            let limit = _mm_set1_ps(2147483520.0);
+            if _mm_movemask_ps(_mm_cmplt_ps(abs, limit)) != 0xf {
+                return None;
+            }
+            let trunc = _mm_cvttps_epi32(self.0);
+            let trunc_f = _mm_cvtepi32_ps(trunc);
+            let lt = _mm_cmplt_ps(self.0, trunc_f);
+            let floored = _mm_add_epi32(trunc, _mm_castps_si128(lt));
+            let frac = _mm_sub_ps(self.0, _mm_cvtepi32_ps(floored));
+            Some((core::mem::transmute::<__m128i, [i32; 4]>(floored), Self(frac)))
+        }
+    }
 }
 macro_rules! op {
     ($trait:ident,$method:ident,$intrinsic:ident) => {

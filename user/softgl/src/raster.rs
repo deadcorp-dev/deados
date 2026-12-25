@@ -256,7 +256,12 @@ impl Surface {
                     let s_row = &src_px[dy as usize * stride + x0..dy as usize * stride + x1];
                     let d_off = (dh - 1 - dy as usize) * dw + x0;
                     let d_row = &mut dst_px[d_off..d_off + (x1 - x0)];
-                    for (dst, &[r, g, b, _]) in d_row.iter_mut().zip(s_row) {
+                    let (d_chunks, d_rem) = d_row.as_chunks_mut::<4>();
+                    let (s_chunks, s_rem) = s_row.as_chunks::<4>();
+                    for (dst, src4) in d_chunks.iter_mut().zip(s_chunks) {
+                        *dst = crate::simd::F4::rgba_u8_to_bgrx4(src4);
+                    }
+                    for (dst, &[r, g, b, _]) in d_rem.iter_mut().zip(s_rem) {
                         *dst = (u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b);
                     }
                 }
@@ -1270,6 +1275,133 @@ impl Surface {
             }
             if ctx.flat {
                 let packed = pack(source.rgb);
+                if z_less || !depth_enabled {
+                    let packed4 = [packed; 4];
+                    let zero4 = F4::splat(0.);
+                    let one4 = F4::splat(1.);
+                    let az4 = F4::splat(az);
+                    let bz4 = F4::splat(bz);
+                    let cz4 = F4::splat(cz);
+                    let inv4 = F4::splat(inv);
+                    let bias4 = F4::splat(bias);
+                    let dx1 = [F4::splat(dx[0]), F4::splat(dx[1]), F4::splat(dx[2])];
+                    let (inc0, inc1, inc2) = (include[0], include[1], include[2]);
+                    for y in ys {
+                        let row_base = y * width;
+                        let e0: [f32; 3] = core::array::from_fn(|i| {
+                            let p = edges[i].0.p;
+                            dx[i] * (xs.start as f32 + 0.5 - p[0])
+                                + dy[i] * (y as f32 + 0.5 - p[1])
+                        });
+                        let Some((lo, hi)) = clamp_span(e0) else {
+                            continue;
+                        };
+                        let mut e = e0;
+                        for _ in 0..lo {
+                            e[0] += dx[0];
+                            e[1] += dx[1];
+                            e[2] += dx[2];
+                        }
+                        let mut x = xs.start + lo;
+                        let end_x = xs.start + hi;
+                        if end_x - x >= 4 {
+                            let step_v = |v: f32, d: f32| {
+                                let v1 = v + d;
+                                let v2 = v1 + d;
+                                let v3 = v2 + d;
+                                F4::from([v, v1, v2, v3])
+                            };
+                            let mut eu = step_v(e[0], dx[0]);
+                            let mut ev = step_v(e[1], dx[1]);
+                            let mut ew = step_v(e[2], dx[2]);
+                            while x + 4 <= end_x {
+                                let cov = eu
+                                    .edge_mask(inc0)
+                                    .mask_and(ev.edge_mask(inc1))
+                                    .mask_and(ew.edge_mask(inc2));
+                                let cm = cov.movemask();
+                                if cm != 0 {
+                                    let at = row_base + x;
+                                    if z_less {
+                                        let d4 = ((eu * az4 + ev * bz4 + ew * cz4) * inv4 + bias4)
+                                            .clamp(zero4, one4);
+                                        let old_z = F4::from([
+                                            self.depth[at],
+                                            self.depth[at + 1],
+                                            self.depth[at + 2],
+                                            self.depth[at + 3],
+                                        ]);
+                                        let pass = cov.mask_and(d4.cmplt_mask(old_z));
+                                        let pm = pass.movemask();
+                                        if pm == 0xf {
+                                            if depth_write {
+                                                self.depth[at..at + 4]
+                                                    .copy_from_slice(&d4.array());
+                                            }
+                                            self.pixels[at..at + 4].copy_from_slice(&packed4);
+                                        } else if pm != 0 {
+                                            if depth_write {
+                                                let nz = F4::blend_mask(pass, d4, old_z);
+                                                self.depth[at..at + 4]
+                                                    .copy_from_slice(&nz.array());
+                                            }
+                                            let old_px = [
+                                                self.pixels[at],
+                                                self.pixels[at + 1],
+                                                self.pixels[at + 2],
+                                                self.pixels[at + 3],
+                                            ];
+                                            let np = F4::blend_mask_u32(pass, packed4, old_px);
+                                            self.pixels[at..at + 4].copy_from_slice(&np);
+                                        }
+                                    } else if cm == 0xf {
+                                        self.pixels[at..at + 4].copy_from_slice(&packed4);
+                                    } else {
+                                        let old_px = [
+                                            self.pixels[at],
+                                            self.pixels[at + 1],
+                                            self.pixels[at + 2],
+                                            self.pixels[at + 3],
+                                        ];
+                                        let np = F4::blend_mask_u32(cov, packed4, old_px);
+                                        self.pixels[at..at + 4].copy_from_slice(&np);
+                                    }
+                                }
+                                eu = (((eu + dx1[0]) + dx1[0]) + dx1[0]) + dx1[0];
+                                ev = (((ev + dx1[1]) + dx1[1]) + dx1[1]) + dx1[1];
+                                ew = (((ew + dx1[2]) + dx1[2]) + dx1[2]) + dx1[2];
+                                x += 4;
+                            }
+                            e = [eu.array()[0], ev.array()[0], ew.array()[0]];
+                        }
+                        while x < end_x {
+                            let [u0, v0, w0] = e;
+                            e[0] += dx[0];
+                            e[1] += dx[1];
+                            e[2] += dx[2];
+                            if (u0 > 0. || (u0 == 0. && inc0))
+                                && (v0 > 0. || (v0 == 0. && inc1))
+                                && (w0 > 0. || (w0 == 0. && inc2))
+                            {
+                                let at = row_base + x;
+                                if z_less {
+                                    let depth =
+                                        ((u0 * az + v0 * bz + w0 * cz) * inv + bias).clamp(0., 1.);
+                                    if depth < self.depth[at] {
+                                        if depth_write {
+                                            self.depth[at] = depth;
+                                        }
+                                        self.pixels[at] = packed;
+                                    }
+                                } else {
+                                    self.pixels[at] = packed;
+                                }
+                            }
+                            x += 1;
+                        }
+                    }
+                    return;
+                }
                 for y in ys {
                     let row_base = y * width;
                     let e0: [f32; 3] = core::array::from_fn(|i| {
@@ -1298,20 +1430,11 @@ impl Surface {
                         }
                         let at = row_base + x;
                         let depth = ((u0 * az + v0 * bz + w0 * cz) * inv + bias).clamp(0., 1.);
-                        if z_less {
-                            if !(depth < self.depth[at]) {
-                                continue;
-                            }
-                            if depth_write {
-                                self.depth[at] = depth;
-                            }
-                        } else if depth_enabled {
-                            if !compare(depth_func, depth, self.depth[at]) {
-                                continue;
-                            }
-                            if depth_write {
-                                self.depth[at] = depth;
-                            }
+                        if !compare(depth_func, depth, self.depth[at]) {
+                            continue;
+                        }
+                        if depth_write {
+                            self.depth[at] = depth;
                         }
                         self.pixels[at] = packed;
                     }
@@ -1319,6 +1442,154 @@ impl Surface {
                 return;
             }
             // Smooth-shaded untextured opaque path
+            if z_less || !depth_enabled {
+                let zero4 = F4::splat(0.);
+                let one4 = F4::splat(1.);
+                let az4 = F4::splat(az);
+                let bz4 = F4::splat(bz);
+                let cz4 = F4::splat(cz);
+                let aw4 = F4::splat(aw);
+                let bw4 = F4::splat(bw);
+                let cw4 = F4::splat(cw);
+                let inv4 = F4::splat(inv);
+                let bias4 = F4::splat(bias);
+                let ar4 = F4::splat(a.rgb[0]);
+                let ag4 = F4::splat(a.rgb[1]);
+                let ab4 = F4::splat(a.rgb[2]);
+                let br4 = F4::splat(b.rgb[0]);
+                let bg4 = F4::splat(b.rgb[1]);
+                let bb4 = F4::splat(b.rgb[2]);
+                let cr4 = F4::splat(c.rgb[0]);
+                let cg4 = F4::splat(c.rgb[1]);
+                let cb4 = F4::splat(c.rgb[2]);
+                let dx1 = [F4::splat(dx[0]), F4::splat(dx[1]), F4::splat(dx[2])];
+                let (inc0, inc1, inc2) = (include[0], include[1], include[2]);
+                let a_rgb = F4::from([a.rgb[0], a.rgb[1], a.rgb[2], 0.]);
+                let b_rgb = F4::from([b.rgb[0], b.rgb[1], b.rgb[2], 0.]);
+                let c_rgb = F4::from([c.rgb[0], c.rgb[1], c.rgb[2], 0.]);
+                for y in ys {
+                    let row_base = y * width;
+                    let e0: [f32; 3] = core::array::from_fn(|i| {
+                        let p = edges[i].0.p;
+                        dx[i] * (xs.start as f32 + 0.5 - p[0]) + dy[i] * (y as f32 + 0.5 - p[1])
+                    });
+                    let Some((lo, hi)) = clamp_span(e0) else {
+                        continue;
+                    };
+                    let mut e = e0;
+                    for _ in 0..lo {
+                        e[0] += dx[0];
+                        e[1] += dx[1];
+                        e[2] += dx[2];
+                    }
+                    let mut x = xs.start + lo;
+                    let end_x = xs.start + hi;
+                    if end_x - x >= 4 {
+                        let step_v = |v: f32, d: f32| {
+                            let v1 = v + d;
+                            let v2 = v1 + d;
+                            let v3 = v2 + d;
+                            F4::from([v, v1, v2, v3])
+                        };
+                        let mut eu = step_v(e[0], dx[0]);
+                        let mut ev = step_v(e[1], dx[1]);
+                        let mut ew = step_v(e[2], dx[2]);
+                        while x + 4 <= end_x {
+                            let cov = eu
+                                .edge_mask(inc0)
+                                .mask_and(ev.edge_mask(inc1))
+                                .mask_and(ew.edge_mask(inc2));
+                            let cm = cov.movemask();
+                            if cm != 0 {
+                                let at = row_base + x;
+                                let (pass, pm, d4, old_z) = if z_less {
+                                    let d4 = ((eu * az4 + ev * bz4 + ew * cz4) * inv4 + bias4)
+                                        .clamp(zero4, one4);
+                                    let old_z = F4::from([
+                                        self.depth[at],
+                                        self.depth[at + 1],
+                                        self.depth[at + 2],
+                                        self.depth[at + 3],
+                                    ]);
+                                    let pass = cov.mask_and(d4.cmplt_mask(old_z));
+                                    (pass, pass.movemask(), d4, old_z)
+                                } else {
+                                    (cov, cm, zero4, zero4)
+                                };
+                                if pm != 0 {
+                                    let u = eu * aw4;
+                                    let v = ev * bw4;
+                                    let w = ew * cw4;
+                                    let scale = one4 / (u + v + w);
+                                    let r = (u * ar4 + v * br4 + w * cr4) * scale;
+                                    let g = (u * ag4 + v * bg4 + w * cg4) * scale;
+                                    let b_ = (u * ab4 + v * bb4 + w * cb4) * scale;
+                                    let packed4 = F4::pack_rgb4(r, g, b_);
+                                    if pm == 0xf {
+                                        if depth_write {
+                                            self.depth[at..at + 4].copy_from_slice(&d4.array());
+                                        }
+                                        self.pixels[at..at + 4].copy_from_slice(&packed4);
+                                    } else {
+                                        if depth_write {
+                                            let nz = F4::blend_mask(pass, d4, old_z);
+                                            self.depth[at..at + 4].copy_from_slice(&nz.array());
+                                        }
+                                        let old_px = [
+                                            self.pixels[at],
+                                            self.pixels[at + 1],
+                                            self.pixels[at + 2],
+                                            self.pixels[at + 3],
+                                        ];
+                                        let np = F4::blend_mask_u32(pass, packed4, old_px);
+                                        self.pixels[at..at + 4].copy_from_slice(&np);
+                                    }
+                                }
+                            }
+                            eu = (((eu + dx1[0]) + dx1[0]) + dx1[0]) + dx1[0];
+                            ev = (((ev + dx1[1]) + dx1[1]) + dx1[1]) + dx1[1];
+                            ew = (((ew + dx1[2]) + dx1[2]) + dx1[2]) + dx1[2];
+                            x += 4;
+                        }
+                        e = [eu.array()[0], ev.array()[0], ew.array()[0]];
+                    }
+                    while x < end_x {
+                        let [u0, v0, w0] = e;
+                        e[0] += dx[0];
+                        e[1] += dx[1];
+                        e[2] += dx[2];
+                        if (u0 > 0. || (u0 == 0. && inc0))
+                            && (v0 > 0. || (v0 == 0. && inc1))
+                            && (w0 > 0. || (w0 == 0. && inc2))
+                        {
+                            let at = row_base + x;
+                            let depth = if z_less {
+                                let d = ((u0 * az + v0 * bz + w0 * cz) * inv + bias).clamp(0., 1.);
+                                if !(d < self.depth[at]) {
+                                    x += 1;
+                                    continue;
+                                }
+                                d
+                            } else {
+                                0.
+                            };
+                            let (u, v, w) = (u0 * aw, v0 * bw, w0 * cw);
+                            let scale = F4::splat(1. / (u + v + w));
+                            let rgb = ((a_rgb * F4::splat(u)
+                                + b_rgb * F4::splat(v)
+                                + c_rgb * F4::splat(w))
+                                * scale)
+                                .array();
+                            if depth_write {
+                                self.depth[at] = depth;
+                            }
+                            self.pixels[at] = pack([rgb[0], rgb[1], rgb[2]]);
+                        }
+                        x += 1;
+                    }
+                }
+                return;
+            }
             let a_rgb = F4::from([a.rgb[0], a.rgb[1], a.rgb[2], 0.]);
             let b_rgb = F4::from([b.rgb[0], b.rgb[1], b.rgb[2], 0.]);
             let c_rgb = F4::from([c.rgb[0], c.rgb[1], c.rgb[2], 0.]);
@@ -1350,11 +1621,7 @@ impl Surface {
                     }
                     let at = row_base + x;
                     let depth = ((u0 * az + v0 * bz + w0 * cz) * inv + bias).clamp(0., 1.);
-                    if z_less {
-                        if !(depth < self.depth[at]) {
-                            continue;
-                        }
-                    } else if depth_enabled && !compare(depth_func, depth, self.depth[at]) {
+                    if !compare(depth_func, depth, self.depth[at]) {
                         continue;
                     }
                     let (u, v, w) = (u0 * aw, v0 * bw, w0 * cw);

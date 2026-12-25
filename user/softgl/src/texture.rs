@@ -1418,14 +1418,54 @@ impl Image {
         let fy = F4::splat(y - iy as f32);
         let wm = w - 1;
         let hm = h - 1;
+        let w_shift = w.trailing_zeros();
         let l = ix as usize & wm;
         let r = ix.saturating_add(1) as usize & wm;
-        let t = (iy as usize & hm) * w;
-        let b = (iy.saturating_add(1) as usize & hm) * w;
+        let t = (iy as usize & hm) << w_shift;
+        let b = (iy.saturating_add(1) as usize & hm) << w_shift;
         let pixels = self.colors();
         let top = F4::rgba(pixels[t + l]).mix(F4::rgba(pixels[t + r]), fx);
         let bot = F4::rgba(pixels[b + l]).mix(F4::rgba(pixels[b + r]), fx);
         top.mix(bot, fy)
+    }
+
+    #[inline]
+    fn sample_bilinear_pot4(&self, u: F4, v: F4) -> [F4; 4] {
+        let [w, h] = self.size;
+        let half = F4::splat(0.5);
+        let x = u * F4::splat(w as f32) - half;
+        let y = v * F4::splat(h as f32) - half;
+        if let (Some((ix, fx_v)), Some((iy, fy_v))) = (x.floor_checked(), y.floor_checked()) {
+            let wm = w - 1;
+            let hm = h - 1;
+            let w_shift = w.trailing_zeros();
+            let pixels = self.colors();
+            let fxa = fx_v.array();
+            let fya = fy_v.array();
+            let sample_lane = |k: usize| {
+                let l = ix[k] as usize & wm;
+                let r = ix[k].saturating_add(1) as usize & wm;
+                let t = (iy[k] as usize & hm) << w_shift;
+                let b = (iy[k].saturating_add(1) as usize & hm) << w_shift;
+                let fx = F4::splat(fxa[k]);
+                let fy = F4::splat(fya[k]);
+                let top = F4::rgba(pixels[t + l]).mix(F4::rgba(pixels[t + r]), fx);
+                let bot = F4::rgba(pixels[b + l]).mix(F4::rgba(pixels[b + r]), fx);
+                top.mix(bot, fy)
+            };
+            let p0 = sample_lane(0);
+            let p1 = sample_lane(1);
+            let p2 = sample_lane(2);
+            let p3 = sample_lane(3);
+            return F4::transpose4(p0, p1, p2, p3);
+        }
+        let ua = u.array();
+        let va = v.array();
+        let p0 = self.sample_bilinear_pot([ua[0], va[0]]);
+        let p1 = self.sample_bilinear_pot([ua[1], va[1]]);
+        let p2 = self.sample_bilinear_pot([ua[2], va[2]]);
+        let p3 = self.sample_bilinear_pot([ua[3], va[3]]);
+        F4::transpose4(p0, p1, p2, p3)
     }
 }
 impl<'a> Sampler<'a> {
@@ -1723,13 +1763,7 @@ impl<'a> Sampler<'a> {
         let groups = (count + 3) >> 2;
         if linear && wrap == [REPEAT, REPEAT] && w.is_power_of_two() && h.is_power_of_two() {
             for g in 0..groups {
-                let ua = u[g].array();
-                let va = v[g].array();
-                let p0 = im.sample_bilinear_pot([ua[0], va[0]]);
-                let p1 = im.sample_bilinear_pot([ua[1], va[1]]);
-                let p2 = im.sample_bilinear_pot([ua[2], va[2]]);
-                let p3 = im.sample_bilinear_pot([ua[3], va[3]]);
-                let [r, g_, b, a] = F4::transpose4(p0, p1, p2, p3);
+                let [r, g_, b, a] = im.sample_bilinear_pot4(u[g], v[g]);
                 out[0][g] = r;
                 out[1][g] = g_;
                 out[2][g] = b;
