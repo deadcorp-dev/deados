@@ -164,12 +164,25 @@ pub(super) fn handle() -> Handle {
     HEAP.id()
 }
 
+#[cold]
+#[inline(never)]
+fn slot_private(h: Handle) -> Option<&'static Heap> {
+    let base = PRIVATE.as_ptr().addr();
+    let stride = size_of::<Heap>();
+    let offset = h.checked_sub(base)?;
+    if offset < PRIVATE.len() * stride && offset % stride == 0 {
+        Some(&PRIVATE[offset / stride])
+    } else {
+        None
+    }
+}
+
 #[inline(always)]
 fn slot(h: Handle) -> Option<&'static Heap> {
     if h == handle() {
         Some(&HEAP)
     } else {
-        PRIVATE.iter().find(|p| p.id() == h)
+        slot_private(h)
     }
 }
 
