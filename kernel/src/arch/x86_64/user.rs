@@ -133,9 +133,11 @@ impl Context {
             self.rip &= 0xffff_ffff;
         }
     }
-    /// Whether the frame has only the privileges of user mode.
+    /// Whether the frame has only the privileges of user mode: IOPL and VM are
+    /// clear. NT says nothing, because any program can set it with POPF (Intel
+    /// SDM vol. 2). Kernel entry clears it before the kernel uses IRET.
     pub(crate) fn is_unprivileged(&self) -> bool {
-        self.flags & ((3 << 12) | (1 << 14) | (1 << 17)) == 0
+        self.flags & ((3 << 12) | (1 << 17)) == 0
     }
     /// Keep only the flags that a system call returns to user mode.
     #[inline]
