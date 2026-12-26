@@ -91,7 +91,7 @@ pub(crate) unsafe fn verify(boot: &BootInfo<'static>, mut memory: PhysicalMemory
         .spawn(
             &mut processes,
             &reference,
-            Context::new(entry, STACK_BASE + STACK_BYTES - 40),
+            Context::new(entry, STACK_BASE + STACK_BYTES, [0; 2]),
             8,
         )
         .expect("native thread");
@@ -141,37 +141,42 @@ unsafe fn handle(mut frame: Context) -> *const Context {
         "current CPU root owner"
     );
     assert!(
-        space.permits(frame.rip, 1, Access::Execute) && space.permits(frame.rsp, 40, Access::Write),
+        space.permits(frame.pc(), 1, Access::Execute)
+            && space.permits(frame.sp(), 40, Access::Write),
         "resumable owned user frame"
     );
-    assert_eq!(
-        frame.flags & ((3 << 12) | (1 << 14) | (1 << 17)),
-        0,
-        "user privilege flags"
-    );
-    frame.flags = (frame.flags & 0x0000_0000_0024_0cd5) | 0x202;
-    let service = frame.rax;
+    assert!(frame.is_unprivileged(), "user privilege flags");
+    frame.restrict_flags();
+    let service = frame.service();
     *runtime
         .scheduler
         .current_context_mut()
         .expect("executing thread") = frame;
     match service {
         0x46 => {
-            assert_eq!(frame.r10, 0x33, "executed CPL3 selector (KGDT64_R3_CODE | 3)");
+            assert_eq!(
+                frame.arg(0),
+                0x33,
+                "executed CPL3 selector (KGDT64_R3_CODE | 3)"
+            );
             runtime.yielded = true;
             let _ = writeln!(
                 Serial::emergency(),
                 "deados: native yield pid={} cs={:#x} original_pe=true",
                 runtime.pid.raw(),
-                frame.r10
+                frame.arg(0)
             );
-            runtime.scheduler.current_context_mut().unwrap().rax = 0;
+            runtime
+                .scheduler
+                .current_context_mut()
+                .unwrap()
+                .set_result(0);
             runtime.scheduler.yield_current().expect("yield native CPU");
             return runtime.scheduler.dispatch().unwrap().unwrap().context as *const Context;
         }
         0x31 => {
             let mut descriptor = [0; 16];
-            physical::read_user(space, frame.r10, &mut descriptor)
+            physical::read_user(space, frame.arg(0), &mut descriptor)
                 .expect("captured UNICODE_STRING");
             let length = u16::from_le_bytes([descriptor[0], descriptor[1]]) as usize;
             let maximum = u16::from_le_bytes([descriptor[2], descriptor[3]]) as usize;
@@ -196,11 +201,15 @@ unsafe fn handle(mut frame: Context) -> *const Context {
             }
             let _ = writeln!(Serial::emergency());
             runtime.displayed = true;
-            runtime.scheduler.current_context_mut().unwrap().rax = 0;
+            runtime
+                .scheduler
+                .current_context_mut()
+                .unwrap()
+                .set_result(0);
         }
         0x2c => {
-            assert_eq!(frame.r10, u64::MAX, "current process termination handle");
-            let status = frame.rdx as u32 as i32;
+            assert_eq!(frame.arg(0), u64::MAX, "current process termination handle");
+            let status = frame.arg(1) as u32 as i32;
             let current = runtime
                 .scheduler
                 .current()
@@ -233,7 +242,11 @@ unsafe fn handle(mut frame: Context) -> *const Context {
                 0x11
             });
         }
-        _ => runtime.scheduler.current_context_mut().unwrap().rax = 0xc0000002,
+        _ => runtime
+            .scheduler
+            .current_context_mut()
+            .unwrap()
+            .set_result(0xc0000002),
     }
     runtime.scheduler.current_context_mut().unwrap() as *const Context
 }

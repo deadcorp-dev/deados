@@ -1,5 +1,6 @@
 //! Owned stack reservation and the single adjacent page eligible for growth.
 use super::{Error, StackLayout};
+use crate::memory::{Access, PageCause};
 
 /// Plan a worker's private stack from the executable's PE defaults. Keep
 /// one inaccessible page below the initial commit. Arithmetic is checked
@@ -56,14 +57,14 @@ impl Stack {
     }
 
     /// Only a user-mode nonpresent data access to the adjacent page can grow
-    /// this stack. A skipped page, execute/protection fault or foreign RSP is
+    /// this stack. A skipped page, execute/protection fault or foreign SP is
     /// not a probe. Keep the reservation's bottom page inaccessible on growth.
-    pub fn growth_page(&self, address: u64, error: u64, rsp: u64) -> Option<u64> {
+    pub fn growth_page(&self, address: u64, cause: PageCause, sp: u64) -> Option<u64> {
         let page = self.limit.checked_sub(4096)?;
-        (matches!(error, 4 | 6)
+        (matches!(cause, PageCause::Missing(Access::Read | Access::Write))
             && page >= self.base + 4096
             && address & !4095 == page
-            && (self.base + 4096..self.top).contains(&rsp))
+            && (self.base + 4096..self.top).contains(&sp))
         .then_some(page)
     }
     /// Publish only after memory has successfully mapped this page. Failed
@@ -80,6 +81,7 @@ impl Stack {
 #[cfg(test)]
 mod tests {
     use super::*;
+    const READ: PageCause = PageCause::Missing(Access::Read);
     #[test]
     fn small_image_reserve_is_compared_before_granularity_rounding() {
         let defaults = StackLayout { reserve: 4096, commit: 4096 };
@@ -144,22 +146,29 @@ mod tests {
         )
         .unwrap();
         assert_eq!(stack.limit(), 0x10e000);
-        assert_eq!(stack.growth_page(0x10dffc, 4, 0x10fff8), Some(0x10d000));
-        assert_eq!(stack.growth_page(0x10d000, 6, 0x10d100), Some(0x10d000));
-        for error in [0, 2, 5, 7, 12, 20, 36, 0x8006] {
-            assert_eq!(stack.growth_page(0x10d000, error, 0x10fff8), None);
+        assert_eq!(stack.growth_page(0x10dffc, READ, 0x10fff8), Some(0x10d000));
+        assert_eq!(
+            stack.growth_page(0x10d000, PageCause::Missing(Access::Write), 0x10d100),
+            Some(0x10d000)
+        );
+        for cause in [
+            PageCause::Missing(Access::Execute),
+            PageCause::ReadOnly,
+            PageCause::Denied,
+        ] {
+            assert_eq!(stack.growth_page(0x10d000, cause, 0x10fff8), None);
         }
         for address in [0x10cfff, 0x10e000, 0x100000, u64::MAX] {
-            assert_eq!(stack.growth_page(address, 4, 0x10fff8), None);
+            assert_eq!(stack.growth_page(address, READ, 0x10fff8), None);
         }
-        for rsp in [0x100fff, 0x110000, 0, u64::MAX] {
-            assert_eq!(stack.growth_page(0x10d000, 4, rsp), None);
+        for sp in [0x100fff, 0x110000, 0, u64::MAX] {
+            assert_eq!(stack.growth_page(0x10d000, READ, sp), None);
         }
         assert_eq!(stack.committed(0x10c000), Err(Error::State));
         assert_eq!(stack.limit(), 0x10e000);
-        while let Some(page) = stack.growth_page(stack.limit() - 1, 4, 0x10fff8) {
+        while let Some(page) = stack.growth_page(stack.limit() - 1, READ, 0x10fff8) {
             stack.committed(page).unwrap();
-            assert_eq!(stack.growth_page(page, 4, 0x10fff8), None);
+            assert_eq!(stack.growth_page(page, READ, 0x10fff8), None);
         }
         assert_eq!(stack.limit(), 0x101000);
         assert_eq!(stack.committed(0x100000), Err(Error::State));
@@ -186,6 +195,6 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(full.growth_page(0xfffff, 4, 0x10fff8), None);
+        assert_eq!(full.growth_page(0xfffff, READ, 0x10fff8), None);
     }
 }

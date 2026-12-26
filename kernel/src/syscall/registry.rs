@@ -122,14 +122,14 @@ fn unicode(
     ))
 }
 fn open(world: &mut World, slot: usize, frame: &Context) -> Result<(), u32> {
-    world.write(slot, frame.r10, &0u64).map_err(|_| FAULT)?;
-    if frame.rax == 0x12b && frame.r9 as u32 != 0 {
+    world.write(slot, frame.arg(0), &0u64).map_err(|_| FAULT)?;
+    if frame.service() == 0x12b && frame.arg(3) as u32 != 0 {
         return Err(0xc00000bb);
     }
-    if frame.r8 & 7 != 0 {
+    if frame.arg(2) & 7 != 0 {
         return Err(ALIGN);
     }
-    let oa: [u8; 48] = world.read(slot, frame.r8).map_err(|_| FAULT)?;
+    let oa: [u8; 48] = world.read(slot, frame.arg(2)).map_err(|_| FAULT)?;
     let dword = |at| u32::from_le_bytes(oa[at..at + 4].try_into().unwrap());
     let qword = |at| u64::from_le_bytes(oa[at..at + 8].try_into().unwrap());
     if dword(0) != 48 {
@@ -156,11 +156,11 @@ fn open(world: &mut World, slot: usize, frame: &Context) -> Result<(), u32> {
         world,
         slot,
         Opened::Machine(opened),
-        frame.rdx as u32,
+        frame.arg(1) as u32,
         flags & 2 != 0,
     )?;
     world
-        .write(slot, frame.r10, &u64::from(handle.raw()))
+        .write(slot, frame.arg(0), &u64::from(handle.raw()))
         .map_err(|_| FAULT)?;
     let _ = writeln!(
         Serial::emergency(),
@@ -172,20 +172,16 @@ fn open(world: &mut World, slot: usize, frame: &Context) -> Result<(), u32> {
     Ok(())
 }
 fn query_value(world: &mut World, slot: usize, frame: &Context) -> Result<u32, u32> {
-    let class = Class::from_raw(frame.r8 as u32).ok_or(INVALID)?;
-    let key = key(world, slot, frame.r10, 1)?;
-    let length = world
-        .read::<u64>(slot, frame.rsp.checked_add(40).ok_or(FAULT)?)
-        .map_err(|_| FAULT)? as u32 as usize;
-    let returned = world
-        .read::<u64>(slot, frame.rsp.checked_add(48).ok_or(FAULT)?)
-        .map_err(|_| FAULT)?;
+    let class = Class::from_raw(frame.arg(2) as u32).ok_or(INVALID)?;
+    let key = key(world, slot, frame.arg(0), 1)?;
+    let length = world.arg(slot, frame, 4).map_err(|_| FAULT)? as u32 as usize;
+    let returned = world.arg(slot, frame, 5).map_err(|_| FAULT)?;
     // The selected Windows 26100 ABI admits four-byte alignment even for the
     // two Align64 classes; retain the observed contract rather than tightening it.
-    if length != 0 && frame.r9 & 3 != 0 {
+    if length != 0 && frame.arg(3) & 3 != 0 {
         return Err(ALIGN);
     }
-    let descriptor: [u8; 16] = world.read(slot, frame.rdx).map_err(|_| FAULT)?;
+    let descriptor: [u8; 16] = world.read(slot, frame.arg(1)).map_err(|_| FAULT)?;
     let count = u16::from_le_bytes([descriptor[0], descriptor[1]]) as usize;
     let buffer = u64::from_le_bytes(descriptor[8..].try_into().unwrap());
     if count != 0 && buffer & 1 != 0 {
@@ -221,7 +217,7 @@ fn query_value(world: &mut World, slot: usize, frame: &Context) -> Result<u32, u
         .map_err(|_| FAULT)?;
     let written = information.write_length(length);
     world
-        .prepare_user_write(slot, frame.r9, written as u64)
+        .prepare_user_write(slot, frame.arg(3), written as u64)
         .map_err(|_| FAULT)?;
     let mut output = [0; 256];
     let mut at = 0;
@@ -231,7 +227,7 @@ fn query_value(world: &mut World, slot: usize, frame: &Context) -> Result<u32, u
             .map_err(|_| 0xc000014cu32)?;
         physical::write_user(
             world.task(slot).space.as_ref().unwrap(),
-            frame.r9 + at as u64,
+            frame.arg(3) + at as u64,
             &output[..count],
         )
         .map_err(|_| FAULT)?;
@@ -242,33 +238,31 @@ fn query_value(world: &mut World, slot: usize, frame: &Context) -> Result<u32, u
         Serial::emergency(),
         "deados: registry value query pid={} class={} bytes={} status={status:#x}",
         world.pids[slot],
-        frame.r8,
+        frame.arg(2),
         information.needed()
     );
     Ok(status)
 }
 fn query_key(world: &mut World, slot: usize, frame: &Context) -> Result<u32, u32> {
-    let class = frame.rdx as u32;
+    let class = frame.arg(1) as u32;
     if class > 8 {
         return Err(INVALID);
     }
     if !matches!(class, 0 | 3 | 7) {
         return Err(0xc00000bb);
     }
-    let length = frame.r9 as u32 as usize;
+    let length = frame.arg(3) as u32 as usize;
     if length != 0
-        && (frame.r8 & 3 != 0
+        && (frame.arg(2) & 3 != 0
             || !world.task(slot).space.as_ref().unwrap().permits(
-                frame.r8,
+                frame.arg(2),
                 length as u64,
                 Access::Write,
             ))
     {
-        return Err(if frame.r8 & 3 != 0 { ALIGN } else { FAULT });
+        return Err(if frame.arg(2) & 3 != 0 { ALIGN } else { FAULT });
     }
-    let returned = world
-        .read::<u64>(slot, frame.rsp.checked_add(40).ok_or(FAULT)?)
-        .map_err(|_| FAULT)?;
+    let returned = world.arg(slot, frame, 4).map_err(|_| FAULT)?;
     if !world
         .task(slot)
         .space
@@ -278,14 +272,14 @@ fn query_key(world: &mut World, slot: usize, frame: &Context) -> Result<u32, u32
     {
         return Err(FAULT);
     }
-    let key = key(world, slot, frame.r10, if class == 0 { 1 } else { 0 })?;
+    let key = key(world, slot, frame.arg(0), if class == 0 { 1 } else { 0 })?;
     let process = world
         .processes
         .inspect(world.process_refs[slot].as_ref().unwrap())
         .unwrap();
     if process
         .handles()
-        .granted_access(Handle::from_raw(frame.r10 as u32))
+        .granted_access(Handle::from_raw(frame.arg(0) as u32))
         .map_err(object_error)?
         == 0
     {
@@ -330,18 +324,18 @@ fn query_key(world: &mut World, slot: usize, frame: &Context) -> Result<u32, u32
     }
     let count = length.min(needed);
     world
-        .copy_to_user(slot, frame.r8, &output[..count])
+        .copy_to_user(slot, frame.arg(2), &output[..count])
         .map_err(|_| FAULT)?;
     Ok(if length < needed { 0x80000005 } else { 0 })
 }
 pub(crate) fn call(world: &mut World, slot: usize, frame: &Context) -> u32 {
-    let result = match frame.rax {
+    let result = match frame.service() {
         0x0f => {
-            if frame.r10 > u32::MAX as u64 {
+            if frame.arg(0) > u32::MAX as u64 {
                 Err(HANDLE)
             } else {
                 world
-                    .close(slot, Handle::from_raw(frame.r10 as u32), false)
+                    .close(slot, Handle::from_raw(frame.arg(0) as u32), false)
                     .map(|_| 0)
             }
         }

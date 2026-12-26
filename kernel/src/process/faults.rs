@@ -5,7 +5,7 @@ use crate::{
     drivers::serial::Serial,
 };
 use core::fmt::Write;
-use deados_kernel::memory::{Access, RootRetirement};
+use deados_kernel::memory::{Access, PageCause, RootRetirement};
 
 /// The architecture proves a synchronous CPL3 exception with interrupts masked
 /// and hands over the complete interrupted context. No kernel Rust borrower
@@ -44,31 +44,23 @@ pub(super) unsafe fn dispose(fault: arch::faults::UserFault, mut context: arch::
 /// Whether a page fault was a permitted access whose backing could not be
 /// read, NT's in-page error rather than an access violation.
 pub(super) fn in_page(world: &World, slot: usize, fault: arch::faults::UserFault) -> bool {
-    fault.vector == 14 && {
-        let task = world.task(slot);
-        let space = task.space.as_ref().unwrap();
-        let image_write = fault.error == 7
-            && task
-                .regions
-                .containing(fault.address, 1)
-                .is_some_and(|region| region.kind.image());
-        let pending_access = image_write || (fault.error & !0x16 == 0 && fault.error & 4 != 0);
-        let access = if fault.error & 0x10 != 0 {
-            Access::Execute
-        } else if fault.error & 2 != 0 {
-            Access::Write
-        } else {
-            Access::Read
-        };
-        // A permitted disk-backed fault that could not be resolved retains
-        // its paging slot. An ordinary denied access is still AV.
-        pending_access
-            && (space.disk_pending(fault.address)
-                || space.is_image_pending(fault.address)
-                || space.image_data_pending(fault.address).is_some()
-                || world.persistent_section_pending(slot, fault.address))
-            && space.permits(fault.address, 1, access)
-    }
+    let Some(cause) = fault.page_cause() else {
+        return false;
+    };
+    let task = world.task(slot);
+    let space = task.space.as_ref().unwrap();
+    let access = match cause {
+        PageCause::Missing(access) => access,
+        PageCause::ReadOnly if task.regions.in_image(fault.address) => Access::Write,
+        PageCause::ReadOnly | PageCause::Denied => return false,
+    };
+    // A permitted disk-backed fault that could not be resolved retains
+    // its paging slot. An ordinary denied access is still AV.
+    (space.disk_pending(fault.address)
+        || space.is_image_pending(fault.address)
+        || space.image_data_pending(fault.address).is_some()
+        || world.persistent_section_pending(slot, fault.address))
+        && space.permits(fault.address, 1, access)
 }
 
 pub(super) fn report(world: &World, slot: usize, fault: arch::faults::UserFault, status: u32) {
@@ -78,7 +70,7 @@ pub(super) fn report(world: &World, slot: usize, fault: arch::faults::UserFault,
         world.pids[slot],
         fault.vector,
         fault.error,
-        fault.rip,
+        fault.pc,
         fault.address
     );
 }

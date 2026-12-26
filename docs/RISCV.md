@@ -1,7 +1,7 @@
 # RISC-V port plan
 
-Status: steps 1, 3, 4 and 5 work in QEMU. No board has been booted. Everything
-else is still a plan.
+Status: steps 1, 3, 4 and 5 work in QEMU. Step 6 has started. No board has been
+booted. Everything else is still a plan.
 
 The goal is a native RISC-V DeadOS that also runs existing Windows programs:
 
@@ -77,8 +77,8 @@ Listed by expected effect. Confirm each with a profile before building it.
   [device tree](../crates/bootinfo/src/fdt/platform.rs), which may have several
   RAM banks, reserved memory and translated buses. Startup must not require
   PCI, ACPI or a framebuffer.
-- Give system calls a neutral register frame. Today 523 lines in `syscall`
-  and `process` use x86 register names. This work can start on AMD64.
+- System call handlers use a [neutral register frame](#step-6-native-desktop-in-qemu)
+  and do not name processor registers.
 - Add DMA direction, address limit and cache maintenance to the driver HAL.
   Review device ordering in each reused driver. A Rust `SeqCst` fence orders
   memory only. Device registers need a fence that includes I/O.
@@ -110,7 +110,7 @@ Stock Rust has no RISC-V Windows target. Programs are built for
 converts the result to PE. Step 5 describes this.
 
 The [architecture boundary](../user/win32/src/arch.rs) already serves x64 and
-x86 and gains a third case. Outside the tests, 36 user-mode files contain x86
+x86 and gains a third case. Outside the tests, 35 user-mode files contain x86
 assembly or intrinsics and need portable or RISC-V versions. Table-based
 exception unwinding reports failure until a private format is defined.
 
@@ -179,9 +179,8 @@ the largest part. The CPU remains the fallback.
 | 10. Native DLLs for x64 programs | The same tests pass, with a measured speedup on the board |
 | 11. PowerVR GPU | Composition and a 3D test match software output and run faster |
 
-Four pieces of work do not depend on booting the board and can proceed in
-parallel: the register frame, multi-core system services, the converter
-prototype and the translator crate. Steps 8 to 10 need step 5.
+Multi-core system services and the translator crate do not depend on booting the
+board and can proceed in parallel. Steps 8 to 10 need step 5.
 
 ## Step 1: early boot in QEMU
 
@@ -286,7 +285,7 @@ QEMU cannot show some errors, so check these on the board:
 
 Left for later steps:
 
-- NT system calls. They need the neutral register frame first.
+- NT system calls. They are part of step 6.
 - Device interrupts through the PLIC. The disk driver polls.
 - DMA address limits and cache maintenance, which the board needs.
 - Changing page tables without stopping their users. The shared code would have
@@ -343,6 +342,48 @@ Left for step 6:
 - Resources, thread-local storage and unwind data in converted files. The
   converter reports an error if a program has thread-local data.
 - Loading pages of an image when they are first used.
+
+## Step 6: native desktop in QEMU
+
+This step has four parts. Each keeps AMD64 working.
+
+| Part | Complete when |
+| --- | --- |
+| 6a. Neutral register frame (done) | No system call handler names an x86 register, and AMD64 behaves as before |
+| 6b. Shared executive on RISC-V | A converted program uses the shared system calls for files, memory, threads and waits on several harts |
+| 6c. Native DLLs and programs | The converted system DLLs load, and the thread, synchronization, section and file test programs pass |
+| 6d. Display and input | Explorer runs on a VirtIO display with a USB keyboard and pointer |
+
+### 6a: neutral register frame
+
+Handlers use methods of the processor's `Context`: `service`, `arg`,
+`set_result`, `pc` and `sp`. `World::args` reads arguments that may be on the
+stack. AMD64 passes four arguments in registers and RISC-V eight, so handlers
+must not assume where an argument is. A page fault has a
+[cause](../kernel/src/memory/fault.rs) instead of an x86 error code. Only the
+exception context code still has x86 registers, because it writes the documented
+AMD64 and x86 layouts.
+
+Repeat these checks after a change:
+
+- AMD64 passes its library tests and guest runs of the memory, section, file,
+  thread, synchronization and affinity test programs.
+- A 32-bit program passes, because its arguments come from memory and its 64-bit
+  results are split between two registers.
+
+### 6b: shared executive
+
+A trial build of the shared kernel for RISC-V failed only where it uses the
+processor, starts the machine or drives PC hardware. The window, process, memory
+and file code compiled. RISC-V needs:
+
+- the functions that shared code calls to run threads on other processors, enter
+  user mode, report faults and access user memory
+- a RISC-V thread context and exception frame
+- a start sequence without ACPI, PC firmware tables or a framebuffer
+
+Start with the AMD64 arrangement, in which core 0 performs most services. Running
+them on every core is separate work that helps both processors.
 
 ## References and licensing
 

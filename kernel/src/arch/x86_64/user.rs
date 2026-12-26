@@ -33,8 +33,13 @@ pub(crate) const USER_CODE: u64 = 0x33;
 pub(crate) const COMPAT_CODE: u64 = 0x23;
 pub(crate) const USER_DATA: u64 = 0x2b;
 impl Context {
-    pub(crate) fn new(entry: u64, stack: u64) -> Self {
-        Self::with_code(entry, stack, USER_CODE)
+    /// A thread that starts at `entry` with two arguments. The x64 convention
+    /// has a return address and four home slots below `top`.
+    pub(crate) fn new(entry: u64, top: u64, [first, second]: [u64; 2]) -> Self {
+        let mut result = Self::with_code(entry, top - 40, USER_CODE);
+        result.rcx = first;
+        result.rdx = second;
+        result
     }
     /// Initial IA-32e compatibility-mode thread. Entry and stack are 32-bit.
     pub(crate) fn new32(entry: u32, stack: u32) -> Self {
@@ -70,6 +75,72 @@ impl Context {
         result.fx[..2].copy_from_slice(&0x037fu16.to_le_bytes());
         result.fx[24..28].copy_from_slice(&0x1f80u32.to_le_bytes());
         result
+    }
+}
+/// What system calls need from a frame on every processor.
+impl Context {
+    /// How many arguments are in registers.
+    pub(crate) const REGISTER_ARGUMENTS: usize = 4;
+    /// The number of the requested service.
+    #[inline(always)]
+    pub(crate) fn service(&self) -> u64 {
+        self.rax
+    }
+    /// An argument in a register, counted from zero.
+    #[inline(always)]
+    pub(crate) fn arg(&self, index: usize) -> u64 {
+        [self.r10, self.rdx, self.r8, self.r9][index]
+    }
+    pub(crate) fn set_args(&mut self, [first, second, third, fourth]: [u64; 4]) {
+        self.r10 = first;
+        self.rdx = second;
+        self.r8 = third;
+        self.r9 = fourth;
+    }
+    /// Where the caller stored an argument that is not in a register. A
+    /// 32-bit caller stores all of them, each in 64 bits.
+    pub(crate) fn arg_address(&self, index: usize) -> Option<u64> {
+        self.rsp.checked_add(8 + index as u64 * 8)
+    }
+    #[inline(always)]
+    pub(crate) fn set_result(&mut self, value: u64) {
+        self.rax = value;
+    }
+    /// Give a 32-bit caller a 64-bit result in EDX:EAX, the x86 convention for
+    /// 64-bit returns. Its RAX upper half does not survive compatibility mode.
+    #[inline]
+    pub(crate) fn split_result(&mut self) {
+        if self.is_compat() {
+            self.rdx = self.rax >> 32;
+        }
+    }
+    #[inline(always)]
+    pub(crate) fn pc(&self) -> u64 {
+        self.rip
+    }
+    #[inline(always)]
+    pub(crate) fn sp(&self) -> u64 {
+        self.rsp
+    }
+    /// The upper halves of general registers are undefined after
+    /// compatibility-mode execution (Intel SDM vol. 1, 3.4.1.1). RSP locates
+    /// the argument slots and RIP is reported in faults.
+    #[inline]
+    pub(crate) fn discard_undefined(&mut self) {
+        if self.is_compat() {
+            self.rax &= 0xffff_ffff;
+            self.rsp &= 0xffff_ffff;
+            self.rip &= 0xffff_ffff;
+        }
+    }
+    /// Whether the frame has only the privileges of user mode.
+    pub(crate) fn is_unprivileged(&self) -> bool {
+        self.flags & ((3 << 12) | (1 << 14) | (1 << 17)) == 0
+    }
+    /// Keep only the flags that a system call returns to user mode.
+    #[inline]
+    pub(crate) fn restrict_flags(&mut self) {
+        self.flags = (self.flags & 0x0000_0000_0024_0cd5) | 0x202;
     }
 }
 #[repr(C)]

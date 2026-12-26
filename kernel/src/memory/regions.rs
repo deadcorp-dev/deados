@@ -236,6 +236,10 @@ impl<const N: usize> Regions<N> {
             .flatten()
             .filter(|r| r.contains(base, bytes))
     }
+    pub fn in_image(&self, address: u64) -> bool {
+        self.containing(address, 1)
+            .is_some_and(|region| region.kind.image())
+    }
     /// Find a complete image reservation without colliding with private memory
     /// or an uncommitted stack. Loader images are released by their own owner.
     pub fn choose_image(&self, preferred: u64, bytes: u64) -> Result<Region, RegionError> {

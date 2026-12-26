@@ -693,10 +693,8 @@ impl World {
     }
     pub(super) fn complete_wait(&mut self, tid: ThreadId, status: u64) {
         let registers = &mut self.scheduler.context_mut(tid).unwrap().registers;
-        registers.rax = status;
-        if registers.is_compat() {
-            registers.rdx = status >> 32;
-        }
+        registers.set_result(status);
+        registers.split_result();
         self.scheduler
             .wake_thread(tid)
             .expect("waiting thread");

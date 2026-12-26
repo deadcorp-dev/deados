@@ -48,7 +48,7 @@ struct RangeOperands {
 impl RangeOperands {
     fn new(frame: &Context, size: u64) -> Self {
         Self {
-            base: frame.rdx,
+            base: frame.arg(1),
             size,
             word: if frame.is_compat() { 4 } else { 8 },
         }
@@ -135,18 +135,14 @@ fn allocation_owner(world: &World, caller: usize, handle: u64) -> Result<usize, 
 }
 
 fn allocate(world: &mut World, caller: usize, frame: &Context) -> Result<(), u32> {
-    if frame.r8 != 0 {
+    if frame.arg(2) != 0 {
         return Err(UNSUPPORTED);
     }
-    let slot = allocation_owner(world, caller, frame.r10)?;
-    let operands = RangeOperands::new(frame, frame.r9);
+    let slot = allocation_owner(world, caller, frame.arg(0))?;
+    let operands = RangeOperands::new(frame, frame.arg(3));
     let (requested, bytes) = operands.capture(world, caller)?;
-    let flags: u64 = world
-        .read(caller, frame.rsp.checked_add(40).ok_or(FAULT)?)
-        .map_err(|_| FAULT)?;
-    let protection: u64 = world
-        .read(caller, frame.rsp.checked_add(48).ok_or(FAULT)?)
-        .map_err(|_| FAULT)?;
+    let flags: u64 = world.arg(caller, frame, 4).map_err(|_| FAULT)?;
+    let protection: u64 = world.arg(caller, frame, 5).map_err(|_| FAULT)?;
     const MEM_TOP_DOWN: u64 = 0x0010_0000;
     let top_down = flags & MEM_TOP_DOWN != 0;
     let flags = flags & !MEM_TOP_DOWN;
@@ -286,10 +282,10 @@ fn allocate(world: &mut World, caller: usize, frame: &Context) -> Result<(), u32
     Ok(())
 }
 fn free(world: &mut World, caller: usize, frame: &Context) -> Result<(), u32> {
-    let slot = allocation_owner(world, caller, frame.r10)?;
-    let operands = RangeOperands::new(frame, frame.r8);
+    let slot = allocation_owner(world, caller, frame.arg(0))?;
+    let operands = RangeOperands::new(frame, frame.arg(2));
     let (requested, size) = operands.capture(world, caller)?;
-    if !matches!(frame.r9, 0x4000 | 0x8000) {
+    if !matches!(frame.arg(3), 0x4000 | 0x8000) {
         return Err(UNSUPPORTED);
     }
     let region = world
@@ -298,8 +294,8 @@ fn free(world: &mut World, caller: usize, frame: &Context) -> Result<(), u32> {
         .containing(requested, size)
         .filter(|r| r.private())
         .ok_or(0xc000001au32)?;
-    let (base, bytes) = if frame.r9 == 0x8000 || size == 0 {
-        if requested != region.base || frame.r9 == 0x8000 && size != 0 {
+    let (base, bytes) = if frame.arg(3) == 0x8000 || size == 0 {
+        if requested != region.base || frame.arg(3) == 0x8000 && size != 0 {
             return Err(INVALID);
         }
         (region.base, region.bytes)
@@ -313,7 +309,7 @@ fn free(world: &mut World, caller: usize, frame: &Context) -> Result<(), u32> {
     // Both output operands must remain writable when the operation completes.
     if slot != caller {
         let child = world.task(slot);
-        if frame.r9 != 0x8000
+        if frame.arg(3) != 0x8000
             || !(child.startup_data == Some(region) || child.startup_reservation == Some(region))
         {
             return Err(UNSUPPORTED);
@@ -325,7 +321,7 @@ fn free(world: &mut World, caller: usize, frame: &Context) -> Result<(), u32> {
     world
         .edit_space(slot, |edit| edit.unmap_range(base, bytes))
         .map_err(space_error)?;
-    if frame.r9 == 0x8000 {
+    if frame.arg(3) == 0x8000 {
         world
             .task_mut(slot)
             .regions
@@ -346,7 +342,7 @@ fn free(world: &mut World, caller: usize, frame: &Context) -> Result<(), u32> {
             crate::drivers::serial::Serial::emergency(),
             "deados: VM freed pid={} base={base:#x} bytes={bytes} kind={:#x}",
             world.pids[slot],
-            frame.r9
+            frame.arg(3)
         );
     }
     Ok(())
@@ -371,12 +367,10 @@ fn target(world: &World, caller: usize, handle: u64, rights: u32) -> Result<usiz
 }
 
 fn change_protection(world: &mut World, caller: usize, frame: &Context) -> Result<(), u32> {
-    let protection = protect(frame.r9)?;
-    let operands = RangeOperands::new(frame, frame.r8);
+    let protection = protect(frame.arg(3))?;
+    let operands = RangeOperands::new(frame, frame.arg(2));
     let (requested, size) = operands.capture(world, caller)?;
-    let old_pointer: u64 = world
-        .read(caller, frame.rsp.checked_add(40).ok_or(FAULT)?)
-        .map_err(|_| FAULT)?;
+    let old_pointer: u64 = world.arg(caller, frame, 4).map_err(|_| FAULT)?;
     if old_pointer & 3 != 0 {
         return Err(0x80000002);
     }
@@ -389,7 +383,7 @@ fn change_protection(world: &mut World, caller: usize, frame: &Context) -> Resul
     }
     let (base, bytes) = page_range(requested, size)?;
     operands.check_width(base, bytes)?;
-    let target = target(world, caller, frame.r10, 8)?; // PROCESS_VM_OPERATION
+    let target = target(world, caller, frame.arg(0), 8)?; // PROCESS_VM_OPERATION
     if protection.executable() && world.task(target).prohibit_dynamic_code {
         return Err(0xc0000604);
     }
@@ -542,15 +536,11 @@ fn basic_information(
 }
 
 fn query(world: &mut World, caller: usize, frame: &Context) -> Result<(), u32> {
-    if frame.r8 != 0 {
+    if frame.arg(2) != 0 {
         return Err(0xc0000003); // MemoryBasicInformation only
     }
-    let length: u64 = world
-        .read(caller, frame.rsp.checked_add(40).ok_or(FAULT)?)
-        .map_err(|_| FAULT)?;
-    let returned: u64 = world
-        .read(caller, frame.rsp.checked_add(48).ok_or(FAULT)?)
-        .map_err(|_| FAULT)?;
+    let length: u64 = world.arg(caller, frame, 4).map_err(|_| FAULT)?;
+    let returned: u64 = world.arg(caller, frame, 5).map_err(|_| FAULT)?;
     let (required, word) = if frame.is_compat() {
         (size_of::<abi::MemoryBasicInformation32>() as u64, 4)
     } else {
@@ -559,19 +549,19 @@ fn query(world: &mut World, caller: usize, frame: &Context) -> Result<(), u32> {
     if length < required {
         return Err(0xc0000004);
     }
-    if returned != 0 && overlaps(frame.r9, required, returned, word) {
+    if returned != 0 && overlaps(frame.arg(3), required, returned, word) {
         return Err(INVALID);
     }
     world
-        .prepare_user_write(caller, frame.r9, required)
+        .prepare_user_write(caller, frame.arg(3), required)
         .map_err(|_| FAULT)?;
     if returned != 0 {
         world
             .prepare_user_write(caller, returned, word)
             .map_err(|_| FAULT)?;
     }
-    let target = target(world, caller, frame.r10, 0x400)?;
-    let info = basic_information(world, target, frame.rdx)?;
+    let target = target(world, caller, frame.arg(0), 0x400)?;
+    let info = basic_information(world, target, frame.arg(1))?;
     if frame.is_compat() {
         let narrow = |value| u32::try_from(value).map_err(|_| 0xc0000095u32);
         let info = abi::MemoryBasicInformation32 {
@@ -583,9 +573,13 @@ fn query(world: &mut World, caller: usize, frame: &Context) -> Result<(), u32> {
             protection: info.protection,
             kind: info.kind,
         };
-        world.write(caller, frame.r9, &info).map_err(|_| FAULT)?;
+        world
+            .write(caller, frame.arg(3), &info)
+            .map_err(|_| FAULT)?;
     } else {
-        world.write(caller, frame.r9, &info).map_err(|_| FAULT)?;
+        world
+            .write(caller, frame.arg(3), &info)
+            .map_err(|_| FAULT)?;
     }
     if returned != 0 {
         world
@@ -596,7 +590,7 @@ fn query(world: &mut World, caller: usize, frame: &Context) -> Result<(), u32> {
 }
 
 pub(crate) fn call(world: &mut World, slot: usize, frame: &Context) -> u32 {
-    match match frame.rax {
+    match match frame.service() {
         0x18 => allocate(world, slot, frame),
         0x1e => free(world, slot, frame),
         abi::MEMORY_PROTECT_SERVICE => change_protection(world, slot, frame),
@@ -608,12 +602,12 @@ pub(crate) fn call(world: &mut World, slot: usize, frame: &Context) -> u32 {
             let _ = writeln!(
                 crate::drivers::serial::Serial::emergency(),
                 "deados: VM refused service={:#x} pid={} status={status:#x} process={:#x} base_ptr={:#x} arg3={:#x} arg4={:#x}",
-                frame.rax,
+                frame.service(),
                 world.pids[slot],
-                frame.r10,
-                frame.rdx,
-                frame.r8,
-                frame.r9
+                frame.arg(0),
+                frame.arg(1),
+                frame.arg(2),
+                frame.arg(3)
             );
             status
         }
@@ -623,14 +617,14 @@ pub(crate) fn call(world: &mut World, slot: usize, frame: &Context) -> u32 {
 /// Private residency transport. Query writes one pointer-sized PSAPI
 /// attribute word. Other operations take a byte count in the same slot.
 pub(crate) fn residency(world: &mut World, caller: usize, frame: &Context) -> Result<(), u32> {
-    let op = frame.rdx;
+    let op = frame.arg(1);
     let slot = match op {
-        0 => target(world, caller, frame.r10, 0x400)?,
-        3 => target(world, caller, frame.r10, 0x8)?,
-        1 | 2 | 4 if frame.r10 == u64::MAX => caller,
+        0 => target(world, caller, frame.arg(0), 0x400)?,
+        3 => target(world, caller, frame.arg(0), 0x8)?,
+        1 | 2 | 4 if frame.arg(0) == u64::MAX => caller,
         _ => return Err(INVALID),
     };
-    let address = frame.r8;
+    let address = frame.arg(2);
     let task = world.task(slot);
     let space = task.space.as_ref().unwrap();
     if op == 0 {
@@ -642,12 +636,12 @@ pub(crate) fn residency(world: &mut World, caller: usize, frame: &Context) -> Re
             0
         };
         return if frame.is_compat() {
-            world.write(caller, frame.r9, &flags)
+            world.write(caller, frame.arg(3), &flags)
         } else {
-            world.write(caller, frame.r9, &u64::from(flags))
+            world.write(caller, frame.arg(3), &u64::from(flags))
         }.map_err(|_| FAULT);
     }
-    let (base, bytes) = page_range(address, frame.r9)?;
+    let (base, bytes) = page_range(address, frame.arg(3))?;
     if !task.regions.containing(base, bytes).is_some_and(|region| region.private()) {
         return Err(INVALID);
     }
@@ -656,7 +650,7 @@ pub(crate) fn residency(world: &mut World, caller: usize, frame: &Context) -> Re
             .map_err(|_| 0xc000002au32); // STATUS_NOT_LOCKED
     }
     if op == 4 {
-        if address != base || frame.r9 != bytes {
+        if address != base || frame.arg(3) != bytes {
             return Err(INVALID);
         }
         let (protection, end) = space.protection_run(base, base + bytes);
@@ -691,13 +685,13 @@ pub(crate) fn residency(world: &mut World, caller: usize, frame: &Context) -> Re
 
 /// Access-checked process policies, indexed by live process identity.
 pub(crate) fn policy(world: &mut World, caller: usize, frame: &Context) -> Result<u32, u32> {
-    let arg = u32::try_from(frame.r8).map_err(|_| INVALID)?;
-    let op = frame.rdx;
+    let arg = u32::try_from(frame.arg(2)).map_err(|_| INVALID)?;
+    let op = frame.arg(1);
     let slot = match op {
-        0 | 5 => target(world, caller, frame.r10, 0x1000 | 0x400)?,
-        1 => target(world, caller, frame.r10, 0x200)?,
-        2 => target(world, caller, frame.r10, 0x400)?,
-        3 | 4 if frame.r10 == u64::MAX => caller,
+        0 | 5 => target(world, caller, frame.arg(0), 0x1000 | 0x400)?,
+        1 => target(world, caller, frame.arg(0), 0x200)?,
+        2 => target(world, caller, frame.arg(0), 0x400)?,
+        3 | 4 if frame.arg(0) == u64::MAX => caller,
         _ => return Err(INVALID),
     };
     let task = world.task_mut(slot);
@@ -708,7 +702,7 @@ pub(crate) fn policy(world: &mut World, caller: usize, frame: &Context) -> Resul
         3 if arg > 1 => return Err(UNSUPPORTED),
         3 if arg == 0 && task.prohibit_dynamic_code => return Err(0xc0000022),
         3 => task.prohibit_dynamic_code = arg != 0,
-        4 if arg <= 0x3ff && frame.r9 <= 1 => task.shutdown_level = arg,
+        4 if arg <= 0x3ff && frame.arg(3) <= 1 => task.shutdown_level = arg,
         5 => return Ok(match task.layout {
             deados_kernel::memory::UserLayout::Native64 => 0x8664,
             deados_kernel::memory::UserLayout::Compat32 => 0x14c,

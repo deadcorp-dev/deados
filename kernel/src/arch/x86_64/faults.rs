@@ -1,5 +1,6 @@
 //! Permanent CPU descriptors and a registered page-fault recovery boundary.
 use core::arch::{asm, global_asm};
+use deados_kernel::memory::PageCause;
 global_asm!(include_str!("faults.S"));
 #[repr(C, align(16))]
 #[derive(Clone, Copy)]
@@ -264,8 +265,22 @@ struct Frame {
 pub(crate) struct PageFault {
     pub address: u64,
     pub error: u64,
-    pub rip: u64,
-    pub rsp: u64,
+    pub pc: u64,
+    pub sp: u64,
+}
+impl PageFault {
+    pub(crate) fn cause(&self) -> PageCause {
+        PageCause::from_amd64(self.error)
+    }
+    /// The same fault for the thread's exception handlers.
+    pub(crate) fn unresolved(&self) -> UserFault {
+        UserFault {
+            vector: 14,
+            error: self.error,
+            pc: self.pc,
+            address: self.address,
+        }
+    }
 }
 type Recovery = unsafe fn(PageFault) -> bool;
 static mut RECOVERY: Option<Recovery> = None;
@@ -274,8 +289,13 @@ static mut RECOVERY: Option<Recovery> = None;
 pub(crate) struct UserFault {
     pub vector: u8,
     pub error: u64,
-    pub rip: u64,
+    pub pc: u64,
     pub address: u64,
+}
+impl UserFault {
+    pub(crate) fn page_cause(&self) -> Option<PageCause> {
+        (self.vector == 14).then(|| PageCause::from_amd64(self.error))
+    }
 }
 /// Receives a synchronous CPL3 exception with the complete interrupted
 /// context. It must either redirect the thread or retire it; it never returns.
@@ -352,8 +372,8 @@ unsafe extern "C" fn page_fault_recover(frame: *const Frame, fx: *const [u8; 512
     let fault = PageFault {
         address,
         error: frame.error,
-        rip: frame.rip,
-        rsp: context.rsp,
+        pc: frame.rip,
+        sp: context.rsp,
     };
     if super::smp::current_slot() != 0 {
         // Hand back the fault metadata and exact context for owner-side recovery.
@@ -364,13 +384,7 @@ unsafe extern "C" fn page_fault_recover(frame: *const Frame, fx: *const [u8; 512
         return true;
     }
     // An unresolved fault becomes the thread's access-violation exception.
-    let user = UserFault {
-        vector: 14,
-        error: frame.error,
-        rip: frame.rip,
-        address,
-    };
-    unsafe { dispose_user(user, context, frame) }
+    unsafe { dispose_user(fault.unresolved(), context, frame) }
 }
 
 /// Entry for every other synchronous CPL3 exception (user_exception_entry).
@@ -386,7 +400,7 @@ unsafe extern "C" fn user_exception_capture(frame: *const Frame, fx: *const [u8;
     let fault = UserFault {
         vector: frame.vector as u8,
         error: frame.error,
-        rip: frame.rip,
+        pc: frame.rip,
         address: 0,
     };
     unsafe { dispose_user(fault, context, frame) }

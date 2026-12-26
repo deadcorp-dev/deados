@@ -2007,6 +2007,35 @@ impl World {
         self.capture_user(slot, address, bytes).map_err(|_| ())?;
         Ok(unsafe { output.assume_init() })
     }
+    /// Read consecutive system call arguments, from number `first` on. Later
+    /// ones than the registers hold are on the caller's stack.
+    pub(crate) fn args<const N: usize>(
+        &self,
+        slot: usize,
+        frame: &Context,
+        first: usize,
+    ) -> Result<[u64; N], ()> {
+        if first >= Context::REGISTER_ARGUMENTS {
+            return self.read(slot, frame.arg_address(first).ok_or(())?);
+        }
+        let mut result = [0; N];
+        for (index, value) in (first..).zip(&mut result) {
+            *value = if index < Context::REGISTER_ARGUMENTS {
+                frame.arg(index)
+            } else {
+                self.read(slot, frame.arg_address(index).ok_or(())?)?
+            };
+        }
+        Ok(result)
+    }
+    pub(crate) fn arg(&self, slot: usize, frame: &Context, index: usize) -> Result<u64, ()> {
+        self.args(slot, frame, index).map(|[value]| value)
+    }
+    /// Set what the current thread's system call returns.
+    pub(crate) fn set_result(&mut self, value: u64) {
+        let task = self.scheduler.current_context_mut().unwrap();
+        task.registers.set_result(value);
+    }
     /// Resolve a checked destination before a kernel copy or service publishes
     /// output. Materialization is serialized with other root edits.
     pub(crate) fn prepare_user_write(
@@ -2619,12 +2648,11 @@ impl World {
             startup_reservation: None,
             gui_thread: None,
         });
-        // The 32-bit entry sees a return-address slot; the native entry also
-        // receives its four-register home area.
+        // The 32-bit entry sees a return-address slot.
         let registers = if compat {
             Context::new32(entry as u32, (stack_top - 4) as u32)
         } else {
-            Context::new(entry, stack_top - 40)
+            Context::new(entry, stack_top, [0; 2])
         };
         let task = Task {
             registers,
@@ -3621,14 +3649,8 @@ impl World {
                 Deferred::PageFault(fault) => {
                     if !self.recover_user_fault(fault) {
                         self.stop_users();
-                        let fault = arch::faults::UserFault {
-                            vector: 14,
-                            error: fault.error,
-                            rip: fault.rip,
-                            address: fault.address,
-                        };
                         let mut context = frame;
-                        if self.dispatch_fault(slot, fault, &mut context) {
+                        if self.dispatch_fault(slot, fault.unresolved(), &mut context) {
                             self.scheduler.current_context_mut().unwrap().registers = context;
                         }
                     }
@@ -3703,23 +3725,23 @@ impl World {
         const FAULT: u64 = 0xc0000005;
         const NOT_SET: u64 = 0xc0000245;
         const MS: u32 = 10_000;
-        if frame.r10 == abi::CLOCK_QUERY_RESOLUTION {
+        if frame.arg(0) == abi::CLOCK_QUERY_RESOLUTION {
             let actual = self.timer_period() * MS;
-            return if self.write(slot, frame.rdx, &(10 * MS)).is_err()
-                || self.write(slot, frame.r8, &MS).is_err()
-                || self.write(slot, frame.r9, &actual).is_err()
+            return if self.write(slot, frame.arg(1), &(10 * MS)).is_err()
+                || self.write(slot, frame.arg(2), &MS).is_err()
+                || self.write(slot, frame.arg(3), &actual).is_err()
             {
                 FAULT
             } else {
                 0
             };
         }
-        let request = (frame.r8 as u8 != 0).then(|| (frame.rdx as u32 / MS).clamp(1, 10));
+        let request = (frame.arg(2) as u8 != 0).then(|| (frame.arg(1) as u32 / MS).clamp(1, 10));
         // Validate and publish the resulting period before touching the PIT.
         let mut next = self.timer_requests;
         next[slot] = request;
         let actual = next.iter().flatten().copied().min().unwrap_or(10) * MS;
-        if self.write(slot, frame.r9, &actual).is_err() {
+        if self.write(slot, frame.arg(3), &actual).is_err() {
             return FAULT;
         }
         if request.is_none() && self.timer_requests[slot].is_none() {

@@ -1,4 +1,5 @@
 //! Physical pages and address-space policy have one memory-subsystem owner.
+mod fault;
 pub mod pagefile;
 mod physical;
 mod frame_list;
@@ -6,6 +7,7 @@ mod pressure;
 mod read_ahead;
 mod regions;
 mod space;
+pub use fault::PageCause;
 pub use frame_list::{FRAMES_PER_LIST_PAGE, FrameList, FrameListPage, ListAllocation, ListSource};
 pub use physical::{
     Error, Frame, FrameRun, MANAGED_BYTES, PAGE_BYTES, PagingSlot, PhysicalMemory, Range, SharedCommitment, SharedFrame, Statistics,

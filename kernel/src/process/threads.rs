@@ -103,7 +103,7 @@ impl World {
         let tid = self.scheduler.current().unwrap();
         let busy = self.loader_waits(slot, tid);
         let task = self.scheduler.current_context_mut().unwrap();
-        task.registers.rax = 0;
+        task.registers.set_result(0);
         if busy {
             task.pending = Some(Pending::Loader);
             self.scheduler.wait_current(u64::from(tid.raw())).unwrap();
@@ -216,10 +216,7 @@ impl World {
                 .expect("committed i386 thread entry stack");
             Context::new32(request.wrapper as u32, stack as u32)
         } else {
-            let mut context = Context::new(request.wrapper, teb - 40);
-            context.rcx = request.entry;
-            context.rdx = request.parameter;
-            context
+            Context::new(request.wrapper, teb, [request.entry, request.parameter])
         };
         let task = Task {
             registers,

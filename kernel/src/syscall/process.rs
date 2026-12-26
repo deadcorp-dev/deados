@@ -372,32 +372,30 @@ pub(crate) fn spawn(world: &mut World, slot: usize, address: u64, extra: u64) ->
 }
 pub(crate) fn query(world: &mut World, slot: usize, frame: &crate::arch::user::Context) -> u32 {
     (|| -> Result<u32, u32> {
-        if frame.rdx as u32 != 0 {
+        if frame.arg(1) as u32 != 0 {
             return Err(0xc00000bb);
         }
-        if frame.r9 as u32 != 48 {
+        if frame.arg(3) as u32 != 48 {
             return Err(0xc0000004);
         }
-        if frame.r8 & 7 != 0 {
+        if frame.arg(2) & 7 != 0 {
             return Err(0x80000002);
         }
-        let returned: u64 = world
-            .read(slot, frame.rsp.checked_add(40).ok_or(0xc0000005u32)?)
-            .map_err(|_| 0xc0000005u32)?;
+        let returned: u64 = world.arg(slot, frame, 4).map_err(|_| 0xc0000005u32)?;
         let space = world.task(slot).space.as_ref().unwrap();
-        if !space.permits(frame.r8, 48, Access::Write)
+        if !space.permits(frame.arg(2), 48, Access::Write)
             || returned != 0 && (!space.permits(returned, 4, Access::Write) || returned & 3 != 0)
         {
             return Err(0xc0000005);
         }
         if returned != 0
             && world
-                .user_aliases(slot, returned, 4, frame.r8, 48)
+                .user_aliases(slot, returned, 4, frame.arg(2), 48)
                 .map_err(|_| 0xc0000005u32)?
         {
             return Err(0xc00000bb);
         }
-        let (status, pid, parent) = world.process_status(slot, frame.r10)?;
+        let (status, pid, parent) = world.process_status(slot, frame.arg(0))?;
         let mut output = [0u8; 48];
         output[..4].copy_from_slice(&status.to_le_bytes());
         output[8..16].copy_from_slice(&startup::BASE.to_le_bytes());
@@ -406,7 +404,7 @@ pub(crate) fn query(world: &mut World, slot: usize, frame: &crate::arch::user::C
         output[32..40].copy_from_slice(&u64::from(pid).to_le_bytes());
         output[40..48].copy_from_slice(&u64::from(parent).to_le_bytes());
         world
-            .write(slot, frame.r8, &output)
+            .write(slot, frame.arg(2), &output)
             .map_err(|_| 0xc0000005u32)?;
         if returned != 0 {
             world
@@ -423,12 +421,12 @@ pub(crate) fn wait(
     frame: &crate::arch::user::Context,
 ) -> Option<u32> {
     let result = (|| -> Result<Option<u32>, u32> {
-        let flags = if frame.rdx as u8 != 0 { deados_abi::WAIT_ALERTABLE } else { 0 };
+        let flags = if frame.arg(1) as u8 != 0 { deados_abi::WAIT_ALERTABLE } else { 0 };
         let now = world.clock.milliseconds();
-        let deadline = if frame.r8 == 0 {
+        let deadline = if frame.arg(2) == 0 {
             None
         } else {
-            let ticks: i64 = world.read(slot, frame.r8).map_err(|_| 0xc0000005u32)?;
+            let ticks: i64 = world.read(slot, frame.arg(2)).map_err(|_| 0xc0000005u32)?;
             if ticks > 0 {
                 return Err(0xc00000bb);
             }
@@ -437,7 +435,7 @@ pub(crate) fn wait(
                     .ok_or(0xc000000du32)?,
             )
         };
-        Ok(world.wait_handles(slot, &[frame.r10], flags, deadline))
+        Ok(world.wait_handles(slot, &[frame.arg(0)], flags, deadline))
     })();
     match result {
         Ok(status) => status,

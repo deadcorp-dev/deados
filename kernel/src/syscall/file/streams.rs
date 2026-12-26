@@ -114,23 +114,23 @@ impl Streams {
 }
 
 fn range(world: &mut World, slot: usize, f: &Context) -> Result<u64, u32> {
-    let description = file(world, slot, f.rdx, 0).map_err(|_| 6u32)?;
+    let description = file(world, slot, f.arg(1), 0).map_err(|_| 6u32)?;
     let node = description.node();
-    if node.kind() != Kind::File || granted(world, slot, f.rdx).map_err(|_| 6u32)? & 3 == 0 {
+    if node.kind() != Kind::File || granted(world, slot, f.arg(1)).map_err(|_| 6u32)? & 3 == 0 {
         return Err(5);
     }
     if description.options() & 0x30 == 0 {
         return Err(50);
     }
     let description = description.description_id();
-    let start = f.r8;
+    let start = f.arg(2);
     // LockFileEx takes an unsigned length. Whole-file locks may cover
     // u64::MAX bytes, including ranges ending at the last byte.
     let last = start
-        .checked_add(f.r9.checked_sub(1).ok_or(87u32)?)
+        .checked_add(f.arg(3).checked_sub(1).ok_or(87u32)?)
         .ok_or(87u32)?;
     let locks = &mut world.streams.locks;
-    if f.r10 == abi::RANGE_UNLOCK {
+    if f.arg(0) == abi::RANGE_UNLOCK {
         let found = locks
             .iter_mut()
             .find(|l| {
@@ -142,7 +142,7 @@ fn range(world: &mut World, slot: usize, f: &Context) -> Result<u64, u32> {
         *found = None;
         return Ok(0);
     }
-    let exclusive = f.r10 == abi::RANGE_EXCLUSIVE;
+    let exclusive = f.arg(0) == abi::RANGE_EXCLUSIVE;
     // The owning open may layer a shared lock over its own exclusive lock.
     if locks.iter().flatten().any(|l| {
         l.overlaps(node, start, last)
@@ -233,7 +233,7 @@ fn open_null(world: &mut World, slot: usize, inherit: bool, access: u32) -> Resu
 }
 
 fn transfer(world: &mut World, slot: usize, f: &Context) -> Result<u64, u32> {
-    let handle = Handle::from_raw(u32::try_from(f.rdx).map_err(|_| 6u32)?);
+    let handle = Handle::from_raw(u32::try_from(f.arg(1)).map_err(|_| 6u32)?);
     let book = world
         .processes
         .inspect(world.process_refs[slot].as_ref().unwrap())
@@ -241,22 +241,22 @@ fn transfer(world: &mut World, slot: usize, f: &Context) -> Result<u64, u32> {
         .handles();
     let reference = book.reference(handle, 0).map_err(|_| 6u32)?;
     let endpoint = *world.stream_objects.inspect(reference).map_err(|_| 6u32)?;
-    if f.r10 == abi::PIPE_QUERY {
+    if f.arg(0) == abi::PIPE_QUERY {
         return Ok(1);
     }
-    let writing = f.r10 == abi::PIPE_WRITE;
+    let writing = f.arg(0) == abi::PIPE_WRITE;
     let Some(channel) = endpoint.channel else {
-        if f.r10 == abi::PIPE_PEEK {
+        if f.arg(0) == abi::PIPE_PEEK {
             return Err(1);
         }
         book.reference(handle, if writing { 2 } else { 1 })
             .map_err(|_| 5u32)?;
-        let bytes = u32::try_from(f.r9).map_err(|_| 87u32)?;
+        let bytes = u32::try_from(f.arg(3)).map_err(|_| 87u32)?;
         if writing && bytes != 0 {
             world
                 .prepare_user_access(
                     slot,
-                    f.r8,
+                    f.arg(2),
                     bytes.into(),
                     deados_kernel::memory::Access::Read,
                 )
@@ -272,7 +272,7 @@ fn transfer(world: &mut World, slot: usize, f: &Context) -> Result<u64, u32> {
         .bodies()
         .any(|v| v.channel == endpoint.channel && v.writer != writing);
     let used = world.streams.buffers[channel].used;
-    let size = usize::try_from(f.r9).map_err(|_| 87u32)?;
+    let size = usize::try_from(f.arg(3)).map_err(|_| 87u32)?;
     let mut temp = [0u8; CAPACITY];
     if writing {
         if !peer {
@@ -284,7 +284,7 @@ fn transfer(world: &mut World, slot: usize, f: &Context) -> Result<u64, u32> {
         }
         if count != 0 {
             world
-                .capture_user(slot, f.r8, &mut temp[..count])
+                .capture_user(slot, f.arg(2), &mut temp[..count])
                 .map_err(|_| 998u32)?;
             let buffer = &mut world.streams.buffers[channel];
             buffer.bytes[used..used + count].copy_from_slice(&temp[..count]);
@@ -296,7 +296,7 @@ fn transfer(world: &mut World, slot: usize, f: &Context) -> Result<u64, u32> {
         if !peer {
             return Err(109);
         }
-        if f.r10 == abi::PIPE_READ && size != 0 {
+        if f.arg(0) == abi::PIPE_READ && size != 0 {
             return Ok(abi::STREAM_WAIT);
         }
     }
@@ -304,9 +304,9 @@ fn transfer(world: &mut World, slot: usize, f: &Context) -> Result<u64, u32> {
     if count != 0 {
         temp[..count].copy_from_slice(&world.streams.buffers[channel].bytes[..count]);
         world
-            .copy_to_user(slot, f.r8, &temp[..count])
+            .copy_to_user(slot, f.arg(2), &temp[..count])
             .map_err(|_| 998u32)?;
-        if f.r10 == abi::PIPE_READ {
+        if f.arg(0) == abi::PIPE_READ {
             let buffer = &mut world.streams.buffers[channel];
             buffer.bytes.copy_within(count..used, 0);
             buffer.used -= count;
@@ -315,11 +315,11 @@ fn transfer(world: &mut World, slot: usize, f: &Context) -> Result<u64, u32> {
     Ok(((used as u64) << 32) | count as u64)
 }
 pub(crate) fn call(world: &mut World, slot: usize, f: &Context) -> u64 {
-    match f.r10 {
-        abi::STREAM_OPEN_NULL if f.rdx <= 1 && f.r8 <= 3 => {
-            open_null(world, slot, f.rdx != 0, f.r8 as u32)
+    match f.arg(0) {
+        abi::STREAM_OPEN_NULL if f.arg(1) <= 1 && f.arg(2) <= 3 => {
+            open_null(world, slot, f.arg(1) != 0, f.arg(2) as u32)
         }
-        abi::PIPE_CREATE if f.rdx <= 1 => create(world, slot, f.rdx != 0),
+        abi::PIPE_CREATE if f.arg(1) <= 1 => create(world, slot, f.arg(1) != 0),
         abi::PIPE_QUERY | abi::PIPE_READ | abi::PIPE_WRITE | abi::PIPE_PEEK => {
             transfer(world, slot, f)
         }

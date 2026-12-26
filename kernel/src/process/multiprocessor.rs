@@ -153,7 +153,7 @@ pub(crate) unsafe fn serve_on_ap(slot: usize, context: *mut Context, frame: &Con
 /// create objects or need every processor.
 fn is_dispatcher_service(frame: &Context) -> bool {
     matches!(
-        frame.rax,
+        frame.service(),
         abi::SYNC_SERVICE
             | abi::WAIT_MANY_SERVICE
             | abi::ADDRESS_WAIT_SERVICE
@@ -199,15 +199,16 @@ impl World {
         let task = self.scheduler.current_context_mut().unwrap();
         let slot = task.slot;
         task.registers = *frame;
-        let yields =
-            frame.rax == 0x46 || frame.rax == abi::SYNC_SERVICE && frame.r10 == abi::SYNC_YIELD;
+        let yields = frame.service() == 0x46
+            || frame.service() == abi::SYNC_SERVICE && frame.arg(0) == abi::SYNC_YIELD;
         let ready = self.scheduler.ready_count();
         crate::syscall::session::dispatcher_service(self, slot, frame);
-        let owner_work = frame.rax == abi::SYNC_SERVICE && !yields && self.finish_object_waits();
+        let owner_work =
+            frame.service() == abi::SYNC_SERVICE && !yields && self.finish_object_waits();
         let woke = !yields && self.scheduler.ready_count() > ready;
         if frame.is_compat() && self.scheduler.current() == Some(caller) {
-            let registers = &mut self.scheduler.current_context_mut().unwrap().registers;
-            registers.rdx = registers.rax >> 32;
+            let task = self.scheduler.current_context_mut().unwrap();
+            task.registers.split_result();
         }
         (woke, owner_work)
     }
@@ -220,48 +221,44 @@ impl World {
         let task = self.task(slot);
         let space = task.space.as_ref().unwrap();
         if self.job_exit.iter().any(Option::is_some)
-            || !space.permits(frame.rip, 1, Access::Execute)
-            || !task.layout.contains(frame.rsp, 1)
+            || !space.permits(frame.pc(), 1, Access::Execute)
+            || !task.layout.contains(frame.sp(), 1)
         {
             return None;
         }
         let mut frame = *frame;
         if frame.is_compat() {
-            if !space.permits(frame.rsp, 40, Access::Write)
-                || !self.resident(slot, frame.rsp + 8, 32)
+            if !space.permits(frame.sp(), 40, Access::Write)
+                || !self.resident(slot, frame.sp() + 8, 32)
             {
                 return None;
             }
-            let [first, second, third, fourth] = self.read::<[u64; 4]>(slot, frame.rsp + 8).ok()?;
-            frame.r10 = first;
-            frame.rdx = second;
-            frame.r8 = third;
-            frame.r9 = fourth;
+            frame.set_args(self.read(slot, frame.sp() + 8).ok()?);
         }
-        frame.flags = (frame.flags & 0x0000_0000_0024_0cd5) | 0x202;
-        let resident = match frame.rax {
-            abi::SYNC_SERVICE => match frame.r10 {
+        frame.restrict_flags();
+        let resident = match frame.service() {
+            abi::SYNC_SERVICE => match frame.arg(0) {
                 abi::SYNC_SET_EVENT
                 | abi::SYNC_RESET_EVENT
                 | abi::SYNC_RELEASE_MUTEX
                 | abi::SYNC_CANCEL_TIMER
                 | abi::SYNC_YIELD => true,
                 // The previous count is a write, which can break copy-on-write.
-                abi::SYNC_SIGNAL | abi::SYNC_RELEASE_SEMAPHORE => frame.r9 == 0,
-                abi::SYNC_SET_TIMER => self.resident(slot, frame.r8, 8),
+                abi::SYNC_SIGNAL | abi::SYNC_RELEASE_SEMAPHORE => frame.arg(3) == 0,
+                abi::SYNC_SET_TIMER => self.resident(slot, frame.arg(2), 8),
                 _ => false,
             },
             abi::WAIT_MANY_SERVICE => {
-                (1..=abi::MAX_WAIT_OBJECTS as u64).contains(&frame.r10)
-                    && self.resident(slot, frame.rdx, frame.r10 * 8)
+                (1..=abi::MAX_WAIT_OBJECTS as u64).contains(&frame.arg(0))
+                    && self.resident(slot, frame.arg(1), frame.arg(0) * 8)
             }
             abi::ADDRESS_WAIT_SERVICE => {
-                matches!(frame.r8, 1 | 2 | 4 | 8)
-                    && self.resident(slot, frame.r10, frame.r8)
-                    && self.resident(slot, frame.rdx, frame.r8)
+                matches!(frame.arg(2), 1 | 2 | 4 | 8)
+                    && self.resident(slot, frame.arg(0), frame.arg(2))
+                    && self.resident(slot, frame.arg(1), frame.arg(2))
             }
             // NtWaitForSingleObject's optional timeout.
-            0x04 => frame.r8 == 0 || self.resident(slot, frame.r8, 8),
+            0x04 => frame.arg(2) == 0 || self.resident(slot, frame.arg(2), 8),
             _ => true,
         };
         resident.then_some(frame)

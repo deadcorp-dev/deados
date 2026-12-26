@@ -40,7 +40,7 @@ pub(crate) fn admitted(world: &World, slot: usize, op: u64) -> bool {
 
 pub(crate) fn call(world: &mut World, slot: usize, frame: &Context) -> Result<Option<u64>, ()> {
     let owner = world.pids[slot];
-    let op = frame.r10;
+    let op = frame.arg(0);
     if world.private_desktop(slot) && !matches!(op,abi::CLOCK|abi::SPAWN|abi::CLOSE|abi::IMAGE_BASE|abi::AUDIO_RENDER){
         world.connect_desktop(slot).map_err(|_|())?;
     }
@@ -61,16 +61,16 @@ pub(crate) fn call(world: &mut World, slot: usize, frame: &Context) -> Result<Op
     if ui&1!=0 && matches!(op,abi::WINDOW_INFO|abi::WINDOW_GEOMETRY|abi::WINDOW_RECT|
         abi::CLIENT_RECT|abi::IS_VISIBLE|abi::WINDOW_REGION|abi::SET_FOREGROUND_WINDOW|
         abi::CHILD_AT_POINT|abi::GET_DC)
-        && !world.job_window_allowed(slot,frame.rdx as u32){return Err(())}
+        && !world.job_window_allowed(slot,frame.arg(1) as u32){return Err(())}
     if !world.interactive_station(slot)
         && matches!(op, abi::CLIPBOARD_CONTROL | abi::CLIPBOARD_WRITE | abi::CLIPBOARD_READ)
     {
         return Err(());
     }
-    let a = frame.rdx;
+    let a = frame.arg(1);
     world.scanout_barrier(op, a);
-    let b = frame.r8;
-    let c = frame.r9;
+    let b = frame.arg(2);
+    let c = frame.arg(3);
     if matches!(
         op,
         abi::ENABLE_WINDOW
