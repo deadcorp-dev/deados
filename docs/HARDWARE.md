@@ -1641,6 +1641,15 @@ The volume is only read, unless the kernel command line contains
 again, compares the file, removes it and mounts the volume once more. Use this
 option only with a disk made for testing.
 
+The option `run=NAME ARGUMENTS` runs a native program from the volume's root
+directory. It takes the rest of the command line, or the part up to the next
+`run=`, so other options come first. The kernel loads the program, `ntdll.dll`
+and the DLLs that they import, and logs the exit status or the reason for a
+refusal. The boot continues when the program has ended. Only programs made for
+this stage work: they need an `ntdll.dll` with `DeadosProcessStart`. x86 and x64
+programs are refused. See the [plan](RISCV.md#step-5-first-native-program) for
+the interface and its limits.
+
 Build from the repository root in PowerShell:
 
 ```powershell
@@ -1658,8 +1667,11 @@ qemu-system-riscv64 -machine virt -m 256M -smp 4 -nographic \
 
 Add `-drive if=none,id=disk,file=test.raw,format=raw` and
 `-device virtio-blk-pci,drive=disk` for a disk, and `-append verify-storage` to
-test writing. `python scripts/verify_riscv.py --qemu PATH` makes such a disk and
-boots 14 combinations of harts, memory, processor features and devices.
+test writing. `python scripts/verify_riscv.py --qemu PATH` makes such a disk,
+builds test programs and boots 20 combinations of harts, memory, processor
+features, devices and programs. The programs need
+`rustup target add riscv64gc-unknown-none-elf` and a processor with vector
+registers, for example `-cpu rv64,v=true,vlen=256`.
 
 Boot loaders on boards need the flat image. QEMU accepts it too. The
 toolchain includes the tool that writes it:
@@ -1680,19 +1692,19 @@ unavailable`. Before it, the kernel:
 - takes 100 timer interrupts at 1 kHz on every hart. `missed` counts ticks that
   came too late, which is normal in an emulator.
 - reads the largest file of up to 1 MiB on the volume
-- runs 45 user threads in three processes on all harts, with the scheduler,
+- runs 54 user threads in three processes on all harts, with the scheduler,
   dispatcher objects, address spaces and memory accounting of the AMD64 kernel.
   They check mutexes, events, timeouts, preemption, file reads, new and shared
-  pages, and changes of page protection while other harts use the page.
+  pages, floating-point and vector registers, and changes of page protection
+  while other harts use the page.
 
 These threads use services made for this check, not NT system calls. `at_once`
 is the largest number of harts that handled traps from user code at the same
 time.
 
 The harts then park. A refused boot prints its reason. Any other trap prints
-its cause and all registers, then stops every hart. NT system calls, programs,
-device interrupts, user floating-point and vector registers, and drivers other
-than the VirtIO disk are not implemented.
+its cause and all registers, then stops every hart. The NT system call layer,
+device interrupts and drivers other than the VirtIO disk are not implemented.
 
 Interface references: [RISC-V boot requirements](https://docs.kernel.org/arch/riscv/boot.html),
 [boot image header](https://docs.kernel.org/arch/riscv/boot-image-header.html),

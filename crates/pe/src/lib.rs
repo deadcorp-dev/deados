@@ -42,6 +42,7 @@ pub enum Machine {
     I386 = 0x014c,
     Amd64 = 0x8664,
     Arm64 = 0xaa64,
+    Riscv64 = 0x5064,
 }
 
 impl Machine {
@@ -50,13 +51,22 @@ impl Machine {
             0x014c => Ok(Self::I386),
             0x8664 => Ok(Self::Amd64),
             0xaa64 => Ok(Self::Arm64),
+            0x5064 => Ok(Self::Riscv64),
             _ => Err(Error::Machine),
         }
     }
     pub const fn pointer_bytes(self) -> usize {
         match self {
             Self::I386 => 4,
-            Self::Amd64 | Self::Arm64 => 8,
+            Self::Amd64 | Self::Arm64 | Self::Riscv64 => 8,
+        }
+    }
+    /// Instructions start at multiples of this. RISC-V has compressed ones.
+    const fn instruction_alignment(self) -> u32 {
+        match self {
+            Self::I386 | Self::Amd64 => 1,
+            Self::Riscv64 => 2,
+            Self::Arm64 => 4,
         }
     }
     pub const fn ordinal_flag(self) -> u64 {
@@ -278,7 +288,7 @@ impl<'a> File<'a> {
         }
         if !resource_data
             && result.entry_rva != 0
-            && ((machine == Machine::Arm64 && result.entry_rva & 3 != 0)
+            && (result.entry_rva % machine.instruction_alignment() != 0
                 || !result.sections().any(|s| {
                     s.executable()
                         && result.entry_rva >= s.rva

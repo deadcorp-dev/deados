@@ -1,11 +1,13 @@
 //! Experimental RISC-V boot backend. No NT executive yet.
 mod checks;
+mod float;
 mod hart;
 mod image;
 mod lock;
 mod paging;
 pub(crate) mod physical;
 mod ports;
+mod program;
 mod sbi;
 pub(crate) mod serial;
 mod storage;
@@ -40,6 +42,12 @@ macro_rules! log {
     };
 }
 use log;
+
+fn free_pages() -> usize {
+    let memory = MEMORY.lock();
+    let memory = memory.as_ref().expect("admitted memory");
+    memory.statistics().free_pages
+}
 
 /// Stop this hart for good.
 fn park() -> ! {
@@ -194,6 +202,8 @@ extern "C" fn riscv64_main(hart: usize, tree: u64, load: u64) -> ! {
         "harts={online} listed={} stacks checked",
         platform.harts().len()
     );
+    let (floats, vector_bytes) = float::detect();
+    log!("floats={floats} vector_bytes={vector_bytes}");
     checks::ticks(timer, frequency);
     // Writing to a disk that may be somebody's needs a request.
     let write = platform
@@ -204,8 +214,15 @@ extern "C" fn riscv64_main(hart: usize, tree: u64, load: u64) -> ! {
     if volume.is_none() {
         log!("volume=none");
     }
-    let file = volume.and_then(|volume| checks::volume(volume, write));
-    checks::services::run(&kernel, frequency, file);
+    let file = volume.map(|volume| checks::volume(volume, write));
+    let mut volume = checks::services::run(&kernel, frequency, file);
+    // The rest of the command line, or up to the next `run=`, is for a program.
+    for line in platform.command.split("run=").skip(1).map(str::trim) {
+        match &mut volume {
+            Some(volume) => program::run(&kernel, volume, line, frequency),
+            None => log!("program=\"{line}\" not started: no volume"),
+        }
+    }
     log!("early boot PASS; executive unavailable");
     park()
 }

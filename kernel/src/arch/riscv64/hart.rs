@@ -44,6 +44,11 @@ pub(super) struct Hart {
     pub code: AtomicU32,
     pub timer: timer::Timer,
     pub probe: trap::Probe,
+    /// What handles traps from user code.
+    pub handler: AtomicUsize,
+    /// Page of the thread whose floating-point and vector registers this hart
+    /// was the last to load.
+    pub registers: AtomicU64,
 }
 const _: () = assert!(
     offset_of!(Hart, scratch) == 0
@@ -92,6 +97,8 @@ impl Hart {
             code: AtomicU32::new(0),
             timer: timer::Timer::new(),
             probe: trap::Probe::new(),
+            handler: AtomicUsize::new(0),
+            registers: AtomicU64::new(0),
         }
     }
 

@@ -1,6 +1,13 @@
 use super::Error;
 use crate::memory::{MappingDemand, Protection, SpaceError, UserLayout};
 use deados_pe::{Binding, File, ImageLayout, Mapped, Machine, PagePlan, Symbol};
+
+/// The machine type of native programs. Only this processor's can run.
+pub const NATIVE_MACHINE: Machine = if cfg!(target_arch = "riscv64") {
+    Machine::Riscv64
+} else {
+    Machine::Amd64
+};
 /// A PE reserves virtual stack space separately from its initially committed
 /// pages. The loader maps only `commit` bytes at the top of the reservation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -156,7 +163,7 @@ impl<'s, 'f> ReadyImage<'s, 'f> {
 fn validate_policy(file: &File<'_>, base: u64, layout: UserLayout, library: bool) -> Result<(), Error> {
     // Match the validated machine with the explicitly selected address layout.
     let machine = match layout {
-        UserLayout::Native64 => Machine::Amd64,
+        UserLayout::Native64 => NATIVE_MACHINE,
         UserLayout::Compat32 => Machine::I386,
     };
     if file.machine() != machine

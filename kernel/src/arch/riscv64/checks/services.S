@@ -2,7 +2,7 @@
 // at one of the global labels, and end with status zero if all went well.
 .section .rodata.services, "a"
 .option push
-.option arch, +m, +a
+.option arch, +m, +a, +d, +v
 .balign 4
 
 .macro service number
@@ -228,6 +228,94 @@ sampler:
     addi s0, s0, -1
     bnez s0, 1b
     j done
+
+// a0: a small number of this thread's own, a1: zero, or rounds to go on after
+// the file has been read. Such a thread sleeps in each round, and any hart can
+// continue it.
+.global floats
+floats:
+    mv s0, a0
+    mv s1, a1
+    li s2, {data}
+    // Nothing that another thread has left may show.
+    .irp n, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31
+    fmv.x.d t0, f\n
+    bnez t0, 3f
+    .endr
+    slli s3, s0, 32
+    fscsr s0
+    // New values each time, so that an old copy in another hart would show
+1:  .irp n, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31
+    addi t0, s3, \n
+    fmv.d.x f\n, t0
+    .endr
+    beqz s1, 2f
+    li a0, {never}
+    li a1, {pause}
+    service {wait}
+    li t0, 1
+    bne a0, t0, 3f
+2:  ld s4, {finished}(s2)
+    .irp n, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31
+    addi t0, s3, \n
+    fmv.x.d t1, f\n
+    bne t0, t1, 3f
+    .endr
+    frcsr t0
+    bne t0, s0, 3f
+    addi s3, s3, 64
+    beqz s4, 1b
+    beqz s1, 4f
+    addi s1, s1, -1
+    bnez s1, 1b
+4:  j done
+3:  j fail
+
+// a0: a small number of this thread's own. System calls may change vector
+// registers, so there are none until the end.
+.global vectors
+vectors:
+    mv s0, a0
+    li s1, {data}
+    slli s2, s0, 32
+    vsetvli t0, zero, e64, m1, ta, ma
+    .irp n, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31
+    vredor.vs v0, v\n, v0
+    .endr
+    vmv.x.s t0, v0
+    bnez t0, 3b
+    .irp n, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31
+    addi t0, s2, \n
+    vmv.v.x v\n, t0
+    .endr
+    // An element size, length, fixed-point mode and start of its own
+    andi s3, s0, 3
+    slli s3, s3, 3
+    andi s4, s0, 1
+    addi s4, s4, 1
+    vsetvl zero, s4, s3
+    andi s5, s0, 7
+    csrw vcsr, s5
+    csrw vstart, s4
+1:  ld t0, {finished}(s1)
+    beqz t0, 1b
+    csrr t0, vstart
+    bne t0, s4, 3b
+    csrr t0, vcsr
+    bne t0, s5, 3b
+    csrr t0, vl
+    bne t0, s4, 3b
+    csrr t0, vtype
+    bne t0, s3, 3b
+    vsetvli t0, zero, e64, m1, ta, ma
+    .irp n, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31
+    addi t0, s2, \n
+    vmsne.vx v0, v\n, t0
+    vfirst.m t0, v0
+    bgez t0, 2f
+    .endr
+    j done
+2:  j fail
 
 .global services_end
 services_end:

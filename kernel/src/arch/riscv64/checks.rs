@@ -6,7 +6,7 @@ use super::{
     paging::{self, Kernel, Pages, WINDOW, usable},
     storage::{self, Volume},
     timer,
-    trap::{Action, FETCH, Fault, LOAD, STORE, attempt},
+    trap::{Action, BREAKPOINT, FETCH, Fault, ILLEGAL, LOAD, STORE, attempt},
 };
 use core::{
     arch::asm,
@@ -19,9 +19,6 @@ use deados_kernel::memory::{
     MANAGED_BYTES, PAGE_BYTES, PhysicalMemory, Protection, Range, UserLayout,
 };
 use deados_paging::{Builder, SYSTEM_DATA};
-
-const ILLEGAL: usize = 2;
-const BREAKPOINT: usize = 3;
 
 unsafe extern "C" {
     fn probe_load(address: usize) -> usize;
@@ -314,7 +311,7 @@ fn digest(start: u64, bytes: &[u8]) -> u64 {
         .fold(start, |sum, &byte| sum.wrapping_mul(31) + u64::from(byte))
 }
 
-/// A file on the volume, and its checksum
+/// A file on the volume, and its checksum. Without one, the length is zero.
 pub(super) struct File {
     volume: Volume,
     id: u64,
@@ -324,7 +321,7 @@ pub(super) struct File {
 
 /// Read the largest file that is no longer than a mebibyte and, if the disk
 /// may be written, write another one.
-pub(super) fn volume(mut volume: Volume, write: bool) -> Option<File> {
+pub(super) fn volume(mut volume: Volume, write: bool) -> File {
     const LIMIT: usize = 1 << 20;
     if write {
         volume = written(volume);
@@ -335,7 +332,12 @@ pub(super) fn volume(mut volume: Volume, write: bool) -> Option<File> {
     });
     let Some(file) = files.max_by_key(|file| file.length) else {
         log!("file=none");
-        return None;
+        return File {
+            volume,
+            id: 0,
+            length: 0,
+            digest: 0,
+        };
     };
     let mut sum = 0;
     let mut buffer = [0; 16384];
@@ -350,12 +352,12 @@ pub(super) fn volume(mut volume: Volume, write: bool) -> Option<File> {
         file.name.as_str(),
         file.length
     );
-    Some(File {
+    File {
         id: file.id,
         length: file.length,
         digest: sum,
         volume,
-    })
+    }
 }
 
 fn named(volume: &Volume, name: &str) -> Option<u64> {

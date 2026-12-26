@@ -1,5 +1,5 @@
 //! Traps: interrupts, user code, deliberate faults and fatal errors.
-use super::{checks, hart, park, sbi, timer};
+use super::{hart, park, sbi, timer};
 use core::{
     arch::{asm, global_asm},
     fmt::Write,
@@ -11,6 +11,8 @@ global_asm!(include_str!("trap.S"));
 const INTERRUPT: usize = 1 << 63;
 pub(super) const SOFTWARE: usize = INTERRUPT | 1;
 pub(super) const TIMER: usize = INTERRUPT | 5;
+pub(super) const ILLEGAL: usize = 2;
+pub(super) const BREAKPOINT: usize = 3;
 pub(super) const SYSTEM_CALL: usize = 8;
 pub(super) const FETCH: usize = 12;
 pub(super) const LOAD: usize = 13;
@@ -25,14 +27,15 @@ pub(super) struct Frame {
     pub pc: usize,
     /// Registers x1 to x31.
     registers: [usize; 31],
-    status: usize,
+    /// `sstatus`
+    pub status: usize,
     padding: usize,
 }
 const _: () = assert!(size_of::<Frame>() == 272 && size_of::<Frame>() % 16 == 0);
 
 impl Frame {
-    /// A user thread that starts with zero in every register. It cannot use
-    /// floating-point or vector registers, which the kernel does not save.
+    /// A user thread that starts with zero in every register. Floating-point
+    /// and vector registers are off until float.rs turns them on.
     pub fn user(pc: usize) -> Self {
         /// Interrupts are on in user mode.
         const SPIE: usize = 1 << 5;
@@ -110,19 +113,25 @@ pub(super) unsafe fn install() {
     unsafe { asm!("csrw stvec, {}", in(reg) trap_entry as *const u8, options(nostack)) };
 }
 
-/// Run user code until a trap handler calls `leave`.
+/// Handles a trap from user code. It gets the cause and the value that belongs
+/// to it. The frame is what continues afterwards.
+pub(super) type Handler = fn(&mut Frame, usize, usize);
+
+/// Run user code until its trap handler calls `leave`.
 ///
 /// # Safety
 /// The user address space that the frame belongs to is active.
-pub(super) unsafe fn run(frame: &Frame) {
+pub(super) unsafe fn run(frame: &Frame, handler: Handler) {
+    let hart = hart::current();
+    hart.handler.store(handler as usize, Ordering::Relaxed);
     // SAFETY: user code cannot reach the kernel's memory.
     unsafe { user_run(frame) }
 }
 
-/// End `run`. The caller is a trap from user code, and holds nothing that
-/// must be dropped.
+/// End `run`. The caller is a trap handler that holds nothing which must be
+/// dropped.
 pub(super) fn leave() -> ! {
-    // SAFETY: only `checks` calls this, below a trap from user code.
+    // SAFETY: only handlers call this, below a trap from user code.
     unsafe { user_leave() }
 }
 
@@ -145,20 +154,20 @@ pub(super) unsafe fn attempt(action: Action, argument: usize) -> Result<usize, F
     })
 }
 
-fn name(cause: usize) -> &'static str {
+pub(super) fn name(cause: usize) -> &'static str {
     match cause {
         0 => "misaligned instruction",
         1 => "instruction access fault",
-        2 => "illegal instruction",
-        3 => "breakpoint",
+        ILLEGAL => "illegal instruction",
+        BREAKPOINT => "breakpoint",
         4 => "misaligned load",
         5 => "load access fault",
         6 => "misaligned store",
         7 => "store access fault",
-        8 | 9 => "system call",
-        12 => "instruction page fault",
-        13 => "load page fault",
-        15 => "store page fault",
+        SYSTEM_CALL | 9 => "system call",
+        FETCH => "instruction page fault",
+        LOAD => "load page fault",
+        STORE => "store page fault",
         18 => "software check",
         19 => "hardware error",
         cause if cause & INTERRUPT != 0 => "unexpected interrupt",
@@ -174,7 +183,10 @@ extern "C" fn riscv64_trap(frame: &mut Frame, cause: usize, value: usize) {
         _ => {}
     }
     if frame.status & SPP == 0 {
-        return checks::services::trap(frame, cause, value);
+        let handler = hart::current().handler.load(Ordering::Relaxed);
+        // SAFETY: `run` has stored a handler before any user code runs.
+        let handler = unsafe { core::mem::transmute::<usize, Handler>(handler) };
+        return handler(frame, cause, value);
     }
     if matches!(cause, TIMER | SOFTWARE) {
         return;

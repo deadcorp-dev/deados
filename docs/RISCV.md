@@ -1,6 +1,6 @@
 # RISC-V port plan
 
-Status: steps 1, 3 and 4 work in QEMU. No board has been booted. Everything
+Status: steps 1, 3, 4 and 5 work in QEMU. No board has been booted. Everything
 else is still a plan.
 
 The goal is a native RISC-V DeadOS that also runs existing Windows programs:
@@ -87,21 +87,27 @@ Listed by expected effect. Confirm each with a profile before building it.
 
 Windows has no RISC-V release, so there is no user-mode ABI to match. The
 [PE format](https://learn.microsoft.com/en-us/windows/win32/debug/pe-format)
-defines only the machine type (`0x5064`) and some relocation types. DeadOS
-needs a private ABI covering:
+defines only the machine type and some relocation types. DeadOS has a private
+ABI. It may change until step 6 is done:
 
-- system call registers, the TEB register and the thread context layout
-- calling convention: standard RISC-V LP64D
-- PE files with machine type `0x5064` and 64-bit base relocations
-- a user address limit of 256 GiB instead of 128 TiB
-- a processor baseline of RVA22 with vector 1.0, so programs need no slower
-  fallback paths. Boards without vector support are out of scope.
+| Item | Rule |
+| --- | --- |
+| Function calls | [Standard LP64D](https://github.com/riscv-non-isa/riscv-elf-psabi-doc/blob/master/riscv-cc.adoc). `long` has 32 bits in Windows declarations, as on x64. |
+| Files | PE32+ with machine type `0x5064` and `DIR64` base relocations |
+| Processor | RVA22 with vector 1.0, so programs need no slower paths. Boards without vector support are out of scope. |
+| `tp` | Address of the TEB, whose fields have their x64 offsets |
+| `gp` | Reserved. Programs do not use it. |
+| System call | `ecall` with the service number in `t0`. Arguments are where a function has them: `a0` to `a7`, then the stack from `sp`. |
+| Result | In `a0`. A 32-bit value such as `NTSTATUS` has its sign extended. |
+| Registers after a system call | The same, except for `a0` and the vector registers, `vl`, `vtype` and `vcsr` |
+| User addresses | 64 KiB to 256 GiB, less the last 64 KiB |
 
-Stock Rust has no RISC-V Windows target. The proposed route builds each
-program for `riscv64gc-unknown-none-elf`, then uses a first-party host tool to
-convert the ELF file to PE with imports, exports, relocations and resources.
-This is unproven. Test it with one small EXE and one DLL before porting the
-providers. The fallback is a Rust toolchain built with an LLVM fork.
+A stub is therefore `li t0, number`, `ecall` and `ret`. System calls and the
+TEB register work as in LiberNT. The thread context layout is still open.
+
+Stock Rust has no RISC-V Windows target. Programs are built for
+`riscv64gc-unknown-none-elf`, and [riscv_pe.py](../scripts/riscv_pe.py)
+converts the result to PE. Step 5 describes this.
 
 The [architecture boundary](../user/win32/src/arch.rs) already serves x64 and
 x86 and gains a third case. Outside the tests, 36 user-mode files contain x86
@@ -165,7 +171,7 @@ the largest part. The CPU remains the fallback.
 | 2. Early boot on the BPI-F3 | The same image reaches the same checkpoint |
 | 3. Paging, traps and timer (done in QEMU) | Deliberate faults are reported correctly, and AMD64 tests and a guest run still pass |
 | 4. Kernel services and storage (done in QEMU) | A volume mounts from a VirtIO disk, and services run on several cores at once |
-| 5. First native program | A converted EXE and DLL run and exit with the expected status |
+| 5. First native program (done in QEMU) | A converted EXE and DLL run and exit with the expected status |
 | 6. Native desktop in QEMU | Explorer runs with display, input and several cores |
 | 7. Native desktop on the BPI-F3 | It runs from SD with USB input on the U-Boot framebuffer. Record the speed baseline. |
 | 8. Translated console programs | Existing x86 and x64 user tests match AMD64 results individually |
@@ -281,14 +287,62 @@ QEMU cannot show some errors, so check these on the board:
 Left for later steps:
 
 - NT system calls. They need the neutral register frame first.
-- Saving user floating-point and vector registers. User code cannot use them
-  yet.
 - Device interrupts through the PLIC. The disk driver polls.
 - DMA address limits and cache maintenance, which the board needs.
 - Changing page tables without stopping their users. The shared code would have
   to keep removed pages until all harts have forgotten them.
 - One lock protects the scheduler, objects and address spaces, as on AMD64. Disk
   reads run beside it.
+
+## Step 5: first native program
+
+Done in QEMU. An EXE and two DLLs are built as PE files, load from the FAT
+volume and run in user mode. The parts are:
+
+- [riscv_pe.py](../scripts/riscv_pe.py) builds PE files with the unchanged Rust
+  toolchain. It writes import and export tables as assembly, so that `rust-lld`
+  places them and drops unused imports. The program is linked as a
+  position-independent ELF file. Its relative relocations become PE base
+  relocations. Exports are listed as in a module definition file, with
+  ordinals, exports without a name and forwarders.
+- [program.rs](../kernel/src/arch/riscv64/program.rs) loads and runs a program
+  for the boot option `run=`. It uses the AMD64 kernel's PE parser, module
+  catalogue, address spaces, PEB, TEB and shared data.
+- [float.rs](../kernel/src/arch/riscv64/float.rs) keeps floating-point and
+  vector registers for each thread. They are off until a thread uses them,
+  saved only if they have changed, and loaded only if the hart does not have
+  them any more.
+- The [test program](../user/tests/modules/riscv64_program.rs) has its own small
+  `ntdll.dll` and a second DLL. They are never part of a release image.
+
+Repeat these checks after a change:
+
+- `python scripts/verify_riscv.py` passes. It covers vector registers of 128,
+  256 and 512 bits, processors without usable ones, programs that crash, and
+  files that must be refused.
+- The services check fails if the kernel does not save or restore a
+  floating-point or vector register or control register, or keeps old ones in a
+  hart after the thread has used another hart.
+- A second run of the test program fails if registers from the first are left.
+- The test program fails if the converter leaves out one of the DLL's base
+  relocations.
+- AMD64 passes its library tests and a guest run.
+
+QEMU keeps instruction caches coherent, so a missing `fence.i` shows only on the
+board.
+
+Left for step 6:
+
+- The NT system call layer. `run=` has only `NtTerminateProcess`,
+  `NtYieldExecution` and debug output, and each program has one thread.
+- Exceptions in programs. Any fault ends the program with its status.
+- Stack growth. The whole stack is committed at the start. The compiler adds no
+  stack probes for this target, so code with large frames can skip the guard
+  page that AMD64 relies on. The kernel must accept a fault anywhere in the
+  reservation.
+- Resources, thread-local storage and unwind data in converted files. The
+  converter reports an error if a program has thread-local data.
+- Loading pages of an image when they are first used.
 
 ## References and licensing
 
@@ -334,7 +388,5 @@ after the first sentence under "Sources of truth" if the plan is accepted:
 
 - Which SBI version and extensions does the board firmware provide?
 - Does the vendor U-Boot pass its framebuffer address to the kernel?
-- Does the ELF-to-PE route work for DLL exports, thread-local storage and
-  resources?
-- Should the private ABI follow LiberNT's so native programs can run on both?
+- Does the ELF-to-PE route work for thread-local storage and resources?
 - Which x86 and x64 applications are the first compatibility targets?

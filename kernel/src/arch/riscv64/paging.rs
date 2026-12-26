@@ -1,11 +1,12 @@
 //! The kernel's half of the Sv39 address space, shared by every user root.
-use super::{hart, image};
+use super::{MEMORY, hart, image, trap};
+use crate::arch::physical::Physical;
 use core::{
     arch::asm,
     sync::atomic::{AtomicU32, AtomicU64, Ordering::*},
 };
 use deados_bootinfo::fdt::platform::Platform;
-use deados_kernel::memory::{KernelLinks, MANAGED_BYTES, Range};
+use deados_kernel::memory::{Access, AddressSpace, KernelLinks, MANAGED_BYTES, Range};
 use deados_paging::{Error, KernelAccess, KernelTables};
 
 /// Physical memory, starting with address zero.
@@ -221,11 +222,52 @@ pub(super) fn leave() {
     hart::current().root.store(0, Release);
 }
 
-/// Look up a user address again after its entry has changed or a fault has
-/// shown that this hart kept an old one.
-pub(super) fn refresh(address: u64) {
-    // SAFETY: only makes this hart forget translations.
+/// What a user access needed before it could go on
+pub(super) enum Resolved {
+    /// The first use of new memory
+    Demand,
+    /// An accessed bit that the processor leaves to the kernel
+    Accessed,
+    /// Nothing any more
+    Spurious,
+}
+
+/// What an address was used for, if the cause is a page fault.
+pub(super) fn access(cause: usize) -> Option<Access> {
+    match cause {
+        trap::FETCH => Some(Access::Execute),
+        trap::LOAD => Some(Access::Read),
+        trap::STORE => Some(Access::Write),
+        _ => None,
+    }
+}
+
+/// Handle a page fault in the address space that this hart uses. The error is
+/// for an access that the space does not permit.
+pub(super) fn resolve(
+    space: &mut AddressSpace<0>,
+    address: u64,
+    access: Access,
+) -> Result<Resolved, ()> {
+    if !space.permits(address, 1, access) {
+        return Err(());
+    }
+    let mut memory = MEMORY.lock();
+    let memory = memory.as_mut().expect("admitted memory");
+    let resolved = if space
+        .materialize_demand_live(memory, address, access, &mut Physical)
+        .expect("new page")
+    {
+        Resolved::Demand
+    } else if space.restore_accessed_live(address).expect("page") {
+        Resolved::Accessed
+    } else {
+        Resolved::Spurious
+    };
+    // This hart may have kept the old entry.
+    // SAFETY: only makes it forget translations.
     unsafe { asm!("sfence.vma {}", in(reg) address, options(nostack)) };
+    Ok(resolved)
 }
 
 /// Report that user code has been written or replaced. A hart notices when it

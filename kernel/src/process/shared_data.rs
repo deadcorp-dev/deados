@@ -1,4 +1,4 @@
-//! Selected public KUSER_SHARED_DATA facts for the owned AMD64 PC profile.
+//! Selected public KUSER_SHARED_DATA facts for the owned PC profile.
 //! The memory/paging owners expose the one backing frame read-only to clients.
 pub const ADDRESS: u64 = deados_paging::SYSTEM_DATA;
 pub const BYTES: usize = 4096;
@@ -15,8 +15,9 @@ pub fn initial(
         image[at..at + 4].copy_from_slice(&value.to_le_bytes());
     }
     word(&mut image, 4, 1 << 24); // one millisecond per selected tick unit
-    image[0x2c..0x2e].copy_from_slice(&0x8664u16.to_le_bytes());
-    image[0x2e..0x30].copy_from_slice(&0x8664u16.to_le_bytes());
+    let machine = super::NATIVE_MACHINE as u16;
+    image[0x2c..0x2e].copy_from_slice(&machine.to_le_bytes());
+    image[0x2e..0x30].copy_from_slice(&machine.to_le_bytes());
     for (i, u) in root.iter().take(259).enumerate() {
         image[0x30 + i * 2..0x32 + i * 2].copy_from_slice(&u.to_le_bytes());
     }

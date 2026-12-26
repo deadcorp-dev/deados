@@ -39,6 +39,13 @@ revision, notably `ntos/ke/procctrl.c`, `ntos/ke/thrdctrl.c` and
 `ntos/ps/psinfoprocessset.c`. DeadOS implements its own Rust single-group
 affinity and mailbox dispatch rather than importing those implementations.
 
+The private RISC-V user interface follows LiberNT revision
+`ea9c0899a4673bfb1f7396c1a063df77cb1085ab` in which registers a system call
+uses and in keeping the TEB address in `tp`, as described by
+`ntos/ke/riscv64/syscall.c`, `ntos/ke/riscv64/thrdini.c` and
+`sdk/include/xdk/riscv64/ketypes.h`. No code is copied. docs/RISCV.md defines
+the DeadOS interface.
+
 Demand-zero private commitment references LiberNT revision
 `8987d721ced02111ca356d3199dc5979a975d9db`, `ntos/mm/vm/vmops.c`
 (GPL-3.0-or-later), for the distinction between a software demand-zero PTE

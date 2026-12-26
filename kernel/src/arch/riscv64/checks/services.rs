@@ -1,17 +1,17 @@
 //! Threads of several processes use the shared executive on every hart at the
 //! same time. The services have no numbers or names from NT. NT's own need the
 //! system call layer, which RISC-V does not have yet.
-use super::File;
+use super::{File, Volume};
 use crate::arch::{
     physical::{Physical, mapping_metadata, read_user, table_io, write_user},
     riscv64::{
-        MEMORY,
+        MEMORY, float, free_pages,
         hart::{self, MAX_HARTS},
         lock::Lock,
         log,
-        paging::{self, Kernel},
+        paging::{self, Kernel, Resolved},
         timer,
-        trap::{self, FETCH, Frame, LOAD, SOFTWARE, STORE, SYSTEM_CALL, TIMER},
+        trap::{self, Frame, ILLEGAL, SOFTWARE, SYSTEM_CALL, TIMER},
     },
 };
 use core::{
@@ -25,7 +25,7 @@ use deados_kernel::{
     },
     memory::{Access, AddressSpace, PAGE_BYTES, Protection, SharedFrame, SpaceBuilder, SpaceError},
     objects::{ObjectStore, Reference},
-    process::{Process, UnboundImage},
+    process::{NATIVE_MACHINE, Process, UnboundImage},
     security::{Sid, Token},
 };
 
@@ -36,7 +36,7 @@ mod executable;
 const PROCESSES: usize = 3;
 /// More than the most harts that can run.
 const THREADS: usize = PROCESSES * ROLES;
-const ROLES: usize = 15;
+const ROLES: usize = 18;
 
 // Services, in a7. Arguments and results are in a0 to a2.
 const EXIT: usize = 0;
@@ -118,6 +118,8 @@ unsafe extern "C" {
     static toucher: u8;
     static sleeper: u8;
     static sampler: u8;
+    static floats: u8;
+    static vectors: u8;
 }
 
 /// A name, the label where the thread starts, and its arguments
@@ -125,6 +127,12 @@ type Role = (&'static str, *const u8, [usize; 2]);
 
 fn roles(process: usize, length: usize) -> [Role; ROLES] {
     let count = ("counter", &raw const counter, [COUNTS, 0]);
+    // Registers of threads that share a hart must all be different.
+    let seed = 3 * process + 1;
+    let last = match float::vector_bytes() {
+        0 => ("floats", &raw const floats, [seed + 2, 0]),
+        _ => ("vectors", &raw const vectors, [seed + 2, 0]),
+    };
     [
         count,
         count,
@@ -141,11 +149,15 @@ fn roles(process: usize, length: usize) -> [Role; ROLES] {
         ("toucher", &raw const toucher, [DEMAND_PAGES, 2]),
         ("sleeper", &raw const sleeper, [20, 0]),
         ("sampler", &raw const sampler, [200, 0]),
+        ("floats", &raw const floats, [seed, 0]),
+        ("floats", &raw const floats, [seed + 1, 50]),
+        last,
     ]
 }
 
 struct Task {
     frame: Frame,
+    registers: float::State,
     process: usize,
     role: &'static str,
     /// When the current wait ends in any case.
@@ -174,6 +186,8 @@ struct Events {
     read_only: u32,
     /// Faults that needed nothing any more
     spurious: u32,
+    /// Times that a thread began to use floating-point or vector registers
+    enabled: u32,
 }
 
 /// Everything that one hart at a time may use.
@@ -205,8 +219,12 @@ static PEAK: AtomicU32 = AtomicU32::new(0);
 /// Services that other harts began while one hart read the disk.
 static DURING_READS: AtomicU64 = AtomicU64::new(0);
 
-/// Run the check on every hart.
-pub(in crate::arch::riscv64) fn run(kernel: &Kernel, frequency: u64, file: Option<File>) {
+/// Run the check on every hart. The volume is free again afterwards.
+pub(in crate::arch::riscv64) fn run(
+    kernel: &Kernel,
+    frequency: u64,
+    file: Option<File>,
+) -> Option<Volume> {
     let (length, expected) = file
         .as_ref()
         .map_or((0, 0), |file| (file.length, file.digest));
@@ -221,6 +239,7 @@ pub(in crate::arch::riscv64) fn run(kernel: &Kernel, frequency: u64, file: Optio
     let elapsed = timer::now() - began;
 
     let mut executive = EXECUTIVE.lock().take().expect("finished executive");
+    assert!(timer::now() < executive.limit, "a hart was not woken up");
     let total = word(executive.space(0), SHARED);
     assert_eq!(total, THREADS as u64, "threads that finished");
     for (process, owner) in owners.into_iter().enumerate() {
@@ -267,12 +286,7 @@ pub(in crate::arch::riscv64) fn run(kernel: &Kernel, frequency: u64, file: Optio
     log!("services {:?}", executive.events);
     let traps = TRAPS.each_ref().map(|count| count.load(Relaxed));
     log!("services traps={:?}", &traps[..harts.count_ones() as usize]);
-}
-
-fn free_pages() -> usize {
-    let memory = MEMORY.lock();
-    let memory = memory.as_ref().expect("admitted memory");
-    memory.statistics().free_pages
+    FILE.lock().take().map(|file| file.volume)
 }
 
 fn frame() -> SharedFrame {
@@ -306,7 +320,12 @@ fn build(
     let memory = memory.as_mut().expect("admitted memory");
     let mut builder =
         SpaceBuilder::<0>::new_dynamic(kernel.links, memory, mapping_metadata, table_io())?;
-    builder.map(CODE, Protection::Execute, program, &mut Physical)?;
+    for (address, page) in (CODE..DATA)
+        .step_by(PAGE_BYTES as usize)
+        .zip(program.chunks(PAGE_BYTES as usize))
+    {
+        builder.map(address, Protection::Execute, page, &mut Physical)?;
+    }
     paging::code_changed();
     builder.map(DATA, Protection::ReadWrite, &[], &mut Physical)?;
     builder.map(PROTECTED, Protection::ReadWrite, &[], &mut Physical)?;
@@ -346,11 +365,12 @@ fn prepare(
         objects,
         live: THREADS,
         idle: 0,
-        quantum: frequency / 200,
+        quantum: frequency / 500,
         limit: timer::now() + 60 * frequency,
         events: Events::default(),
     };
-    let file = executable::executable();
+    let mut file = executable::executable();
+    file[0x84..0x86].copy_from_slice(&(NATIVE_MACHINE as u16).to_le_bytes());
     let mut ids = executive.ids.iter_mut();
     for (process, owner) in owners.iter_mut().enumerate() {
         let mut storage = [0; 0x2000];
@@ -374,8 +394,14 @@ fn prepare(
             let mut frame = Frame::user(entry);
             *frame.register(10) = arguments[0];
             *frame.register(11) = arguments[1];
+            let registers = {
+                let mut memory = MEMORY.lock();
+                let memory = memory.as_mut().expect("admitted memory");
+                float::State::new(memory).expect("page for registers")
+            };
             let task = Task {
                 frame,
+                registers,
                 process,
                 role,
                 deadline: None,
@@ -410,7 +436,7 @@ fn serve() {
             drop(guard);
             hart::interrupt(wake);
             // SAFETY: `enter` has activated the thread's address space.
-            unsafe { trap::run(&frame) };
+            unsafe { trap::run(&frame, trap) };
             continue;
         }
         executive.idle |= 1 << hart;
@@ -431,7 +457,7 @@ fn serve() {
 
 /// Handle a trap from user code, and continue there. The frame then belongs to
 /// whichever thread is next.
-pub(in crate::arch::riscv64) fn trap(frame: &mut Frame, cause: usize, value: usize) {
+fn trap(frame: &mut Frame, cause: usize, value: usize) {
     let hart = hart::current().slot;
     TRAPS[hart].fetch_add(1, Relaxed);
     PEAK.fetch_max(INSIDE.fetch_add(1, Relaxed) + 1, Relaxed);
@@ -540,11 +566,13 @@ impl Executive {
     }
 
     /// Store the frame of a thread that does not continue at once.
-    fn settle(&mut self, hart: usize, frame: &Frame, next: Next) -> bool {
+    fn settle(&mut self, hart: usize, frame: &mut Frame, next: Next) -> bool {
         if matches!(next, Next::Continue) {
             return true;
         }
-        self.task(hart).frame = *frame;
+        let task = self.task(hart);
+        task.registers.save(frame);
+        task.frame = *frame;
         match next {
             Next::Continue => unreachable!(),
             Next::Yield => self.threads.yield_on(hart),
@@ -564,7 +592,11 @@ impl Executive {
                 self.threads
                     .terminate_on(&mut self.processes, hart, id, status)
                     .and_then(|()| self.threads.reap(&mut self.processes, id))
-                    .map(drop)
+                    .map(|thread| {
+                        let mut memory = MEMORY.lock();
+                        let memory = memory.as_mut().expect("admitted memory");
+                        thread.context.registers.release(memory);
+                    })
             }
         }
         .expect("thread state");
@@ -577,6 +609,7 @@ impl Executive {
             return false;
         };
         *frame = next.context.frame;
+        next.context.registers.restore(frame);
         self.events.dispatches += 1;
         let end = timer::now() + self.quantum;
         timer::once(self.deadlines().fold(end, u64::min));
@@ -599,15 +632,15 @@ impl Executive {
                 self.events.preemptions += 1;
                 Next::Yield
             }
-            SYSTEM_CALL => self.service(hart, frame, part),
-            FETCH | LOAD | STORE => self.fault(hart, frame.pc, cause, value as u64),
-            _ => {
-                let role = self.task(hart).role;
-                panic!(
-                    "{role} thread: cause={cause:#x} value={value:#x} pc={:#x}",
-                    frame.pc
-                );
+            SYSTEM_CALL => {
+                float::system_call(frame);
+                self.service(hart, frame, part)
             }
+            ILLEGAL if self.task(hart).registers.enable(frame) => {
+                self.events.enabled += 1;
+                Next::Continue
+            }
+            _ => self.fault(hart, frame.pc, cause, value as u64),
         }
     }
 
@@ -714,35 +747,24 @@ impl Executive {
 
     fn fault(&mut self, hart: usize, pc: usize, cause: usize, address: u64) -> Next {
         let Task { process, role, .. } = *self.task(hart);
-        let access = match cause {
-            FETCH => Access::Execute,
-            LOAD => Access::Read,
-            _ => Access::Write,
+        let name = trap::name(cause);
+        let Some(access) = paging::access(cause) else {
+            panic!("{role} thread: {name}, value={address:#x} pc={pc:#x}");
         };
-        let space = self.space(process);
-        if !space.permits(address, 1, access) {
-            assert!(
-                address & !4095 == PROTECTED && access == Access::Write,
-                "{role} thread: {access:?} at {address:#x}, pc={pc:#x}"
-            );
-            self.events.read_only += 1;
-            return Next::Yield;
-        }
-        let mut memory = MEMORY.lock();
-        let memory = memory.as_mut().expect("admitted memory");
-        let event = if space
-            .materialize_demand_live(memory, address, access, &mut Physical)
-            .expect("new page")
-        {
-            &mut self.events.demand
-        } else if space.restore_accessed_live(address).expect("page") {
-            &mut self.events.accessed
-        } else {
-            &mut self.events.spurious
+        let event = match paging::resolve(self.space(process), address, access) {
+            Ok(Resolved::Demand) => &mut self.events.demand,
+            Ok(Resolved::Accessed) => &mut self.events.accessed,
+            Ok(Resolved::Spurious) => &mut self.events.spurious,
+            Err(()) => {
+                assert!(
+                    address & !4095 == PROTECTED && access == Access::Write,
+                    "{role} thread: {name} at {address:#x}, pc={pc:#x}"
+                );
+                self.events.read_only += 1;
+                return Next::Yield;
+            }
         };
         *event += 1;
-        // This hart may have kept the old entry.
-        paging::refresh(address);
         Next::Continue
     }
 }

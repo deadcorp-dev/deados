@@ -306,6 +306,28 @@ fn pe32_mapping_and_imports_use_only_four_byte_words() {
 }
 
 #[test]
+fn riscv64_images_bind_relocate_and_check_instruction_alignment() {
+    let mut raw = imported_fixture();
+    put16(&mut raw, 0x84, 0x5064);
+    let pe = File::parse(&raw).unwrap();
+    assert_eq!(pe.machine(), Machine::Riscv64);
+    let mut memory = vec![0; 0x3000];
+    let mut image = pe.map(&mut memory, 0x180000000).unwrap();
+    assert_eq!(u64_at(image.bytes(), 0x1010), Ok(0x180001080));
+    let mut bindings = [Binding::EMPTY; 2];
+    pe.resolve_imports(&mut bindings, |_, _| Ok(0x1_1234_5678))
+        .unwrap()
+        .apply(&mut image)
+        .unwrap();
+    assert_eq!(u64_at(image.bytes(), 0x11a0), Ok(0x1_1234_5678));
+    // Compressed instructions make every even address a valid entry.
+    put32(&mut raw, 0x98 + 16, 0x1002);
+    assert_eq!(File::parse(&raw).unwrap().entry_rva, 0x1002);
+    put32(&mut raw, 0x98 + 16, 0x1001);
+    assert_eq!(File::parse(&raw).unwrap_err(), Error::Address);
+}
+
+#[test]
 fn arm64_pe32plus_and_machine_format_mismatches() {
     let mut raw = imported_fixture();
     put16(&mut raw, 0x84, 0xaa64);
@@ -357,9 +379,12 @@ fn pe32_and_arm64_compact_discovery_preserve_machine_and_patch_width() {
     }
     let mut arm = imported_fixture();
     put16(&mut arm, 0x84, 0xaa64);
+    let mut riscv = imported_fixture();
+    put16(&mut riscv, 0x84, 0x5064);
     for (raw, machine, base) in [
         (x86_imported_fixture(), Machine::I386, 0x500000),
         (arm, Machine::Arm64, 0x180000000),
+        (riscv, Machine::Riscv64, 0x180000000),
     ] {
         let original = File::parse(&raw).unwrap();
         let mut staged = vec![0; raw.len()];
