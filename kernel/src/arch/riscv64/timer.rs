@@ -110,7 +110,9 @@ pub(super) fn interrupt() {
     let timer = &hart::current().timer;
     let deadline = timer.deadline.load(Ordering::Relaxed);
     let Some(late) = now().checked_sub(deadline) else {
-        // The interrupt can stay pending for a moment after a new deadline.
+        // An old deadline passed just when this one was set. QEMU can then keep
+        // the interrupt pending until the deadline is set again.
+        arm(deadline);
         return;
     };
     let interval = timer.interval.load(Ordering::Relaxed);
