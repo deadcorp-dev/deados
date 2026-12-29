@@ -173,6 +173,10 @@ pub unsafe extern "system" fn GetClipboardData(format: u32) -> Handle {
 }
 
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GetClipboardOwner() -> Handle {
+    native(abi::CLIPBOARD_CONTROL, abi::CLIP_OWNER, 0, 0) as Handle
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn GetClipboardSequenceNumber() -> u32 {
     native(abi::CLIPBOARD_CONTROL, abi::CLIP_SEQUENCE, 0, 0) as u32
 }

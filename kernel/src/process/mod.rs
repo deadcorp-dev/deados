@@ -1,4 +1,6 @@
 //! Process identity, primary security, handle book, and image lifetime.
+mod console_input;
+pub use console_input::ConsoleInput;
 pub mod exceptions;
 mod image;
 pub mod modules;

@@ -66,6 +66,8 @@ struct Endpoint {
     local: SockAddrIn,
     remote: Option<SockAddrIn>,
     stream: Option<transport::Stream>,
+    // Keep an explicit wildcard bind reserved while the adapter owns I/O.
+    binding: Option<transport::Stream>,
     connecting: bool,
     needs_context: bool,
     socket_error: u32,
@@ -84,6 +86,23 @@ struct Endpoint {
     selection: events::Selection,
 }
 impl Endpoint {
+    fn close_streams(&self) {
+        for stream in [self.stream, self.binding].into_iter().flatten() {
+            stream.close();
+        }
+    }
+
+    fn rollback_connect(&mut self, stream: transport::Stream) {
+        stream.close();
+        self.stream = self.binding.take();
+        self.remote = None;
+        if self.stream.is_some() {
+            self.local.ip = 0;
+        } else {
+            self.local = SockAddrIn::default();
+        }
+    }
+
     fn writable(&self) -> bool {
         if let Some(stream) = self.stream {
             return self.stopped & 2 == 0
@@ -122,6 +141,7 @@ impl Net {
             local: SockAddrIn::default(),
             remote: None,
             stream: None,
+            binding: None,
             connecting: false,
             needs_context: false,
             socket_error: 0,
@@ -160,10 +180,7 @@ impl Net {
             return Ok(0);
         }
         self.tickets.retain(|pair| pair.1 != id);
-        let s = self.sockets.swap_remove(i);
-        if let Some(stream) = s.stream {
-            stream.close();
-        }
+        self.sockets.swap_remove(i).close_streams();
         Ok(0)
     }
     fn bind(&mut self, id: usize, mut addr: SockAddrIn) -> Result<i32> {
@@ -341,9 +358,7 @@ pub unsafe extern "system" fn WSACleanup() -> i32 {
         n.users -= 1;
         if n.users == 0 {
             for s in &n.sockets {
-                if let Some(stream) = s.stream {
-                    stream.close();
-                }
+                s.close_streams();
             }
             n.sockets.clear();
             n.aliases.clear();
@@ -465,11 +480,7 @@ pub unsafe extern "system" fn connect(id: usize, addr: *const SockAddrIn, len: i
                 Ok(_) => Ok(0),
                 Err(AGAIN) => Err(AGAIN),
                 Err(error) => {
-                    stream.close();
-                    let s = n.get_mut(id)?;
-                    s.stream = None;
-                    s.remote = None;
-                    s.local = SockAddrIn::default();
+                    n.get_mut(id)?.rollback_connect(stream);
                     Err(error)
                 }
             };
@@ -484,11 +495,11 @@ pub unsafe extern "system" fn connect(id: usize, addr: *const SockAddrIn, len: i
             if s.kind != TCP || a.ip == 0 {
                 return Err(10051);
             }
-            if s.local.port != 0 {
+            if s.local.ip != 0 || (s.local.port != 0 && s.stream.is_none()) {
                 return Err(UNSUPPORTED);
             }
             let asynchronous = s.nonblock;
-            let (stream, local) = transport::Stream::open(a)?;
+            let (stream, local) = transport::Stream::open(a, s.stream)?;
             if asynchronous && let Err(e) = transport::monitor(n) {
                 stream.close();
                 return Err(e);
@@ -499,7 +510,7 @@ pub unsafe extern "system" fn connect(id: usize, addr: *const SockAddrIn, len: i
             s.selection.rearm(events::CONNECT | events::WRITE);
             s.local = local;
             s.remote = Some(a);
-            s.stream = Some(stream);
+            s.binding = s.stream.replace(stream);
             connecting = true;
             return Err(AGAIN);
         }

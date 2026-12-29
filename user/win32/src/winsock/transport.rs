@@ -29,14 +29,16 @@ impl Stream {
         }
     }
 
-    pub fn open(addr: SockAddrIn) -> Result<(Self, SockAddrIn)> {
+    pub fn open(addr: SockAddrIn, binding: Option<Self>) -> Result<(Self, SockAddrIn)> {
         let mut random = [0; 8];
         if !crate::random::fill(&mut random) {
             return Err(10050);
         }
         let nonce = u64::from_ne_bytes(random);
         let stream = Self(nonce as u32, 0);
-        let local = stream.call(abi::TCP_OPEN, pack(addr), nonce >> 32)?;
+        // Keep all 32 bits of the initial sequence number in the low half.
+        let token = binding.map_or(0, |s| u64::from(s.0));
+        let local = stream.call(abi::TCP_OPEN, pack(addr), (nonce >> 32) | (token << 32))?;
         Ok((stream, unpack(local)))
     }
 
@@ -158,10 +160,7 @@ impl Endpoint {
                     self.connecting = false;
                     self.socket_error = error;
                     self.selection.failure(events::CONNECT, error);
-                    stream.close();
-                    self.local = SockAddrIn::default();
-                    self.stream = None;
-                    self.remote = None;
+                    self.rollback_connect(stream);
                 } else if !self.eof {
                     self.eof = true;
                     self.socket_error = error;

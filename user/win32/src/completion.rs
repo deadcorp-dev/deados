@@ -146,7 +146,7 @@ pub unsafe extern "system" fn GetOverlappedResultEx(
     if ov.is_null() || bytes.is_null() {
         return fail(87);
     }
-    if let Err(e) = call(5, h, 0, 0) {
+    if crate::channels::kind(h) != 4 && let Err(e) = call(5, h, 0, 0) {
         return fail(e);
     }
     let mut started = None;
@@ -204,6 +204,27 @@ pub(super) unsafe fn transfer(
     ov: *mut Overlapped,
     write: bool,
 ) -> i32 {
+    // The null device has no backing file, file offset or pending queue.
+    // Keep the stream access checks, then publish the result before waking
+    // an event waiter. The low bit of hEvent is a completion-port flag.
+    if crate::channels::kind(h) == 4 {
+        let event = unsafe { (*ov).event } as usize & !1;
+        if event != 0 && unsafe { crate::ResetEvent(event) } == 0 {
+            return 0;
+        }
+        let mut done = 0;
+        if unsafe { crate::streams::transfer(h, data, len, &mut done, write) } == 0 {
+            return 0;
+        }
+        unsafe {
+            (*ov).internal_high = done as usize;
+            (*ov).internal = 0;
+            if !returned.is_null() {
+                returned.write(done);
+            }
+        }
+        return if event == 0 { 1 } else { unsafe { crate::SetEvent(event) } };
+    }
     if let Err(e) = call(7, h, ov as u64, 0) {
         return fail(e);
     }

@@ -1,11 +1,16 @@
 """Assemble the production BIOS/UEFI ISO from explicit DeadOS build inputs."""
 from pathlib import Path
+import hashlib
+import io
+import zipfile
 import argparse,json,shutil,struct,subprocess,tempfile
 from runtime import provider_exports
 
 parser=argparse.ArgumentParser(description=__doc__)
 parser.add_argument('root',type=Path)
 parser.add_argument('--output',type=Path)
+parser.add_argument('--putty', type=Path, metavar='ZIP',
+    help='Include the official PuTTY 0.85 x64 clients on a separate ISO')
 wireless = parser.add_mutually_exclusive_group()
 wireless.add_argument('--iwl6300-wifi', action='store_true',
     help='Enable desktop Intel 6300 Wi-Fi on the default entry')
@@ -85,6 +90,9 @@ if verify_controller and (args.compat32_fixture or not args.output or args.outpu
         or args.output.resolve() == (args.root/'target/deados.iso').resolve()):
     parser.error('Controller verification requires a new, separate ISO')
 root=args.root.resolve()
+if args.putty and (not args.output or args.output.exists() or args.output.is_symlink()
+        or args.output.resolve() == (root/'target/deados.iso').resolve()):
+    parser.error('PuTTY requires a new, separate ISO')
 if args.compat32_fixture and (args.output is None or
         args.output.resolve()==(root/'target/deados.iso').resolve()):
     parser.error('compat32 verification requires a separate output ISO')
@@ -154,6 +162,17 @@ for name in ['explorer.exe','control.exe','run.exe','winver.exe','taskmgr.exe','
     modules.append((name,name))
 shutil.copyfile(root/'target/user/dwm.exe',image/'boot/dwm.exe')
 modules.append(('dwm.exe','compositor:dwm.exe'))
+if args.putty:
+    # Pin the complete w64/putty.zip from the upstream 0.85 SHA256SUMS.
+    archive = args.putty.read_bytes()
+    if hashlib.sha256(archive).hexdigest() != 'e0b36e5381ecc78dd06a291bab25fb9d95bc991d0d864cf2741a5bde82816668':
+        parser.error('Expected the official PuTTY 0.85 w64/putty.zip (SHA-256 mismatch)')
+    with zipfile.ZipFile(io.BytesIO(archive)) as clients:
+        for name in ('putty.exe', 'plink.exe', 'pscp.exe', 'psftp.exe', 'scp.exe'):
+            source = 'PSCP.EXE' if name == 'scp.exe' else name.upper()
+            (image/'boot'/name).write_bytes(clients.read(source))
+            modules.append((name, 'file:/Windows/System32/' + name))
+    shutil.copytree(root/'licenses/putty', licenses/'putty')
 providers=['deados_runtime.dll',*provider_exports(root,'x64')]
 for name in providers:
     source = root/'target/user'/name

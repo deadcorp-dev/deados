@@ -401,7 +401,8 @@ pub(crate) unsafe fn open(
                 .cast::<deados_bindings::SecurityAttributes>()
                 .read_unaligned()
         };
-        if !security.descriptor.is_null() {
+        // OPEN_EXISTING never applies a new object's security descriptor.
+        if !security.descriptor.is_null() && creation != 3 {
             failure(0xc00000bbu32 as i32);
             return usize::MAX;
         }
@@ -771,6 +772,9 @@ pub unsafe extern "system" fn ReadFile(
         unsafe {
             returned.write(0);
         }
+    }
+    if overlapped.is_null() && crate::console::owns_handle(handle) {
+        return unsafe { crate::console::ReadConsoleA(handle, output.cast(), length, returned, ptr::null()) };
     }
     let kind = crate::channels::kind(handle);
     if matches!(kind, 1 | 3) {

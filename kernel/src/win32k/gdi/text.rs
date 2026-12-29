@@ -132,7 +132,13 @@ impl<'a> Font<'a> {
             last: m.last_char,
             default_char: m.default_char,
             break_char: m.break_char,
-            pitch: u8::from(!m.fixed_pitch) | if strike.is_some() { 0 } else { 6 },
+            pitch: if (selection >> 16) as usize == super::font::FIXED {
+                // UniVGA's post table omits isFixedPitch. Its cell advances
+                // are uniform. TMPF_FIXED_PITCH is set for variable fonts.
+                0x30 | 6
+            } else {
+                u8::from(!m.fixed_pitch) | if strike.is_some() { 0 } else { 6 }
+            },
             bitmap: u8::from(strike.is_some()),
             glyphs: face.glyph_count(),
         })
@@ -311,6 +317,21 @@ mod tests {
         Surface,
         font::{files, logical},
     };
+    #[test]
+    fn fixed_pitch_measures_a_terminal_row_in_equal_cells() {
+        let mut scratch = [0; 8192];
+        let font = Font::from_files(files(), &mut scratch).unwrap();
+        let mut request = logical("Courier New", -16, 400);
+        request.pitch_family = 0x31;
+        let selected = font.resolve(&request).unwrap();
+        let details = font.details(selected).unwrap();
+        assert_eq!((details.average, details.maximum, details.height), (8, 8, 16));
+        assert_eq!(details.pitch & 1, 0);
+        for ch in 32..=126 {
+            assert_eq!(font.extent(&[ch; 80], selected).unwrap().width, 640);
+        }
+    }
+
     #[test]
     fn original_nine_point_metrics_keep_cell_height_and_whole_glyph_advances() {
         let mut scratch = [0; 8192];

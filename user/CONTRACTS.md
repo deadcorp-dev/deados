@@ -806,9 +806,12 @@ UDP delivery remains process-local. Readiness sets hold up to 64 sockets.
 Legacy name queries cover the local host, numeric IPv4 addresses and a
 small service table.
 
-An initially unbound IPv4 stream can also connect through the first
+An unbound IPv4 stream or one bound to INADDR_ANY can connect through the first
 Ethernet adapter with a DHCP lease, falling back to a leased desktop
-Wi-Fi adapter. Up to eight external connections
+Wi-Fi adapter. An explicit wildcard binding retains its assigned port
+through the adapter connection. A failed connect restores the binding.
+Automatic port allocation skips wildcard reservations and live or closing
+adapter connections. Up to eight external connections
 and one DNS lookup can run at a time per adapter. Existing operations
 stay on their original interface. Nonblocking connect reports WSAEWOULDBLOCK while
 the handshake is in progress. WSAEnumNetworkEvents reports the outcome
@@ -816,17 +819,19 @@ in FD_CONNECT. SO_ERROR consumes the saved asynchronous socket error.
 The adapter requires a DHCP lease and the client needs the shared random
 source described above. The stream supports send, receive, peek, timeouts,
 select, WSAPoll and shutdown. It has a 4 KiB receive window and sends one
-segment at a time. No external listen, pre-bound external connect, generic
-UDP, IPv6 or cross-process socket handle transfer is available. See docs/HARDWARE.md
-for transport limits.
+segment at a time. External listening, external connections bound to a
+specific local address, generic UDP, IPv6 and cross-process socket handle
+transfer are unsupported. See docs/HARDWARE.md for transport limits.
 
-The shared IPv4 resolver can send an ASCII A question to the DHCP DNS
+GetAddrInfoW and FreeAddrInfoW share the IPv4 resolver with getaddrinfo.
+The resolver can send an ASCII A question to the DHCP DNS
 server. Numeric-only queries and reserved invalid names stay local.
 The resolver consumes one address. It has no search suffix, cache,
 DNSSEC, TCP fallback or reverse network lookup. No public Schannel or
 general HTTPS implementation is implied by the private TLS client.
 WSAPoll checks local read and write readiness, pending accepts, EOF and
-invalid descriptors. There is no out-of-band source. The if_nametoindex
+invalid descriptors. Notification masks accept FD_OOB, but there is no
+out-of-band source. The if_nametoindex
 lookup is limited to the identifiers returned by GetAdaptersInfo.
 
 InternetGetConnectedState and InternetGetConnectedStateExW report a LAN
@@ -2534,8 +2539,10 @@ these queues for synchronous transfers without an event, APC, offset or key. Pee
 Duplicate handles keep their endpoint alive. These anonymous endpoints do
 not support overlapped transfers or custom security descriptors.
 
-NUL is a synchronous character endpoint. Reads return zero bytes and
-writes discard the supplied bytes. Handles support inheritance and duplication.
+NUL is a character endpoint. Reads return zero bytes and writes discard
+the supplied bytes. Handles support inheritance and duplication. ReadFile
+and WriteFile can complete immediately with an OVERLAPPED and signal its
+event. There is no completion port association for this device.
 
 The native pipe directory supports handle-relative, unnamed byte streams.
 NtCreateNamedPipeFile accepts one asynchronous server instance with
@@ -2648,10 +2655,16 @@ zero-fills the unused part of the request. These calls support up to 65,536
 input or output units per request. AttachConsole can join a live console of
 the same user by PID or parent. Attached writers share a 4096-unit output
 queue serviced by the window owner, and writes can be short. Closing the
-host detaches its clients. The display is windowed. The host retains input,
-editing and screen buffer access. Changing the code page is unsupported.
+host detaches its clients. The display is windowed. The host retains the
+screen buffer and command history. Changing the code page is unsupported.
 A console-subsystem child on the interactive desktop joins the parent's
-console for output unless detached or given explicit standard handles.
+console unless detached or given explicit standard handles. While the
+owner pumps keyboard messages outside its own line editor, one attached
+reader can receive characters through ReadConsoleA/W or synchronous
+ReadFile. Client input modes are local to the attached process. Line
+mode supports Backspace, up to 512 characters, CRLF and optional echo.
+Hidden input bypasses the owner's keyboard records and command history.
+There is no shared input record queue or simultaneous client editing.
 GetConsoleProcessList reports membership. CMD waits for attached commands,
 services the window and collects the exit status. START runs independently.
 
@@ -3297,6 +3310,10 @@ marks in UTF-16. Case mapping is limited to one unit per input unit.
 SendMessageA translates WM_SETTEXT, WM_GETTEXT, character input and common
 control string inputs. ANSI creation structures and list/combo text output
 are unsupported. CheckDlgButton supports unchecked and checked states.
+CheckRadioButton uses the inclusive child ID range. Auto radio buttons
+use WS_GROUP boundaries. New child windows start below existing siblings.
+Dialog templates may name a locally registered class with DLGWINDOWEXTRA
+storage that delegates dialog processing to DefDlgProcA.
 GetDlgItemInt uses a 512-unit buffer. On the observed Windows 26100 profile,
 a numeric prefix followed by other text returns the prefix with the
 translation flag clear.
@@ -3685,6 +3702,10 @@ brushes and explicit or reserved palette entries are unsupported.
 
 Font enumeration and text metrics use the installed outline faces and
 the System bitmap font. CreateFontA decodes its face name as Windows-1252.
+Fixed-pitch requests and common terminal face names can select the bundled
+UniVGA outline. Height selects the size, with no independent width stretch.
+The ANSI width calls convert Windows-1252 characters individually.
+GetCharacterPlacementW and GetOutlineTextMetricsA report unsupported operations.
 Window DC text supports horizontal and vertical alignment, updating
 the current point, explicit character advances, opaque backgrounds and
 rectangular clipping. Language flags cover simple glyph availability.
@@ -3817,7 +3838,9 @@ ordinals 410 through 413. InitCommonControlsEx accepts ICC_STANDARD_CLASSES
 for the built-in USER32 controls, including combined requests with
 ICC_PROGRESS_CLASS. It supports single-row tabs, text-only
 report list views, classic Unicode status bars and
-single-selection Unicode tree views. Tree views retain hierarchical items,
+single-selection tree views. The A and W messages for inserting, reading
+and updating items share one UTF-16 store. Selection and expansion notices
+follow the parent window's character encoding. Tree views retain hierarchical items,
 expansion, keyboard/mouse selection, notification callbacks and vertical
 scrolling. An owner can insert a node with TVIF_CHILDREN and cChildren set
 to one, then populate it during TVN_ITEMEXPANDINGW or veto the request.

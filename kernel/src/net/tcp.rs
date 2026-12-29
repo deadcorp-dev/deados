@@ -255,6 +255,10 @@ impl Stream {
 }
 
 impl Client {
+    pub fn port_in_use(&self, port: u16) -> bool {
+        self.transport.streams.iter().flatten().any(|s| s.local == port)
+    }
+
     pub fn connect(
         &mut self,
         now: u64,
@@ -263,6 +267,20 @@ impl Client {
         peer: Ip,
         port: u16,
         seq: u32,
+    ) -> Result<(Ip, u16), u32> {
+        self.connect_from(now, owner, token, peer, port, seq, None, |_| true)
+    }
+
+    pub fn connect_from(
+        &mut self,
+        now: u64,
+        owner: u32,
+        token: u32,
+        peer: Ip,
+        port: u16,
+        seq: u32,
+        bound: Option<u16>,
+        available: impl Fn(u16) -> bool,
     ) -> Result<(Ip, u16), u32> {
         let (c, _) = self.config().ok_or(10051u32)?;
         let route = Route::new(c, peer).ok_or(10051u32)?;
@@ -276,10 +294,15 @@ impl Client {
         let index = streams.iter().position(Option::is_none).ok_or(10055u32)?;
         // Tokens are process-local. Even identical low bits must produce
         // distinct local ports, including during another flow's teardown.
-        let mut local = 49152 | token as u16;
-        while streams.iter().flatten().any(|s| s.local == local) {
-            local = 49152 | local.wrapping_add(1);
-        }
+        let occupied = |p| streams.iter().flatten().any(|s| s.local == p);
+        let local = match bound {
+            Some(p) if p == 0 || occupied(p) => return Err(10048),
+            Some(p) => p,
+            None => (0..16384)
+                .map(|i| 49152 | (token as u16).wrapping_add(i))
+                .find(|&p| !occupied(p) && available(p))
+                .ok_or(10048u32)?,
+        };
         streams[index] = Some(Stream {
             owner,
             token,

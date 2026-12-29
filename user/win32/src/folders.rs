@@ -1,5 +1,17 @@
 //! Physical Shell paths on the single local profile.
 use crate::*;
+
+// The session has one fixed profile and no per-token hive loading.
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub extern "system" fn LoadUserProfileW(_: Handle, _: *mut core::ffi::c_void) -> i32 {
+    unsafe { SetLastError(50) };
+    0
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub extern "system" fn UnloadUserProfile(_: Handle, _: Handle) -> i32 {
+    unsafe { SetLastError(6) };
+    0
+}
 const MAX: usize = 260;
 const DOWNLOADS: i32 = 0x100; // Private selector, no legacy CSIDL.
 const INVALID: i32 = 0x80070057u32 as i32;

@@ -1,4 +1,4 @@
-//! SSPI ANSI dispatch, Windows SDK sspi.h. Version 1 ends at
+//! SSPI dispatch, Windows SDK sspi.h. Version 1 ends at
 //! DecryptMessage. The local package catalogue is currently empty.
 //! No credential, context, message protection or trust is issued here.
 use core::{ffi::c_void, mem::offset_of, ptr};
@@ -11,7 +11,7 @@ const BAD_HANDLE: Status = 0x80090301u32 as i32;
 const UNSUPPORTED: Status = 0x80090302u32 as i32;
 
 #[repr(C)]
-pub struct SecurityFunctionTableA {
+pub struct SecurityFunctionTable<T> {
     version: u32,
     enumerate: unsafe extern "system" fn(*mut u32, *mut P) -> Status,
     query_credentials: extern "system" fn(P, u32, P) -> Status,
@@ -29,7 +29,7 @@ pub struct SecurityFunctionTableA {
     sign: extern "system" fn(P, u32, P, u32) -> Status,
     verify: extern "system" fn(P, P, u32, P) -> Status,
     free_buffer: extern "system" fn(P) -> Status,
-    query_package: unsafe extern "system" fn(*const u8, *mut P) -> Status,
+    query_package: unsafe extern "system" fn(*const T, *mut P) -> Status,
     reserved3: usize,
     reserved4: usize,
     export: extern "system" fn(P, u32, P, P) -> Status,
@@ -43,9 +43,11 @@ pub struct SecurityFunctionTableA {
     later: [usize; 5],
 }
 
+type SecurityFunctionTableA = SecurityFunctionTable<u8>;
 const _: () = {
     const WORD: usize = size_of::<usize>();
     assert!(size_of::<SecurityFunctionTableA>() == 32 * WORD);
+    assert!(size_of::<SecurityFunctionTable<u16>>() == 32 * WORD);
     assert!(offset_of!(SecurityFunctionTableA, enumerate) == WORD);
     assert!(offset_of!(SecurityFunctionTableA, query_package) == 17 * WORD);
     assert!(offset_of!(SecurityFunctionTableA, decrypt) == 26 * WORD);
@@ -110,7 +112,17 @@ pub extern "system" fn InitializeSecurityContextW(
     BAD_HANDLE
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
-pub extern "system" fn AcceptSecurityContext(_: P, _: P, _: P, _: u32, _: u32, _: P, _: P, _: P, _: P) -> Status {
+pub extern "system" fn AcceptSecurityContext(
+    _: P,
+    _: P,
+    _: P,
+    _: u32,
+    _: u32,
+    _: P,
+    _: P,
+    _: P,
+    _: P,
+) -> Status {
     BAD_HANDLE
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
@@ -135,40 +147,52 @@ pub extern "system" fn FreeContextBuffer(_: P) -> Status {
     UNSUPPORTED
 }
 
-static TABLE: SecurityFunctionTableA = SecurityFunctionTableA {
-    version: 1,
-    enumerate,
-    query_credentials: QueryContextAttributesW,
-    acquire,
-    free_credentials: invalid,
-    reserved2: 0,
-    initialize: InitializeSecurityContextW,
-    accept: AcceptSecurityContext,
-    complete: invalid_pair,
-    delete: invalid,
-    apply: invalid_pair,
-    query_context: QueryContextAttributesW,
-    impersonate: invalid,
-    revert: invalid,
-    sign: EncryptMessage,
-    verify: DecryptMessage,
-    free_buffer: FreeContextBuffer,
-    query_package,
-    reserved3: 0,
-    reserved4: 0,
-    export,
-    import,
-    add,
-    reserved8: 0,
-    query_token: invalid_pair,
-    encrypt: EncryptMessage,
-    decrypt: DecryptMessage,
-    later: [0; 5],
-};
+const fn security_table<T>(
+    query_package: unsafe extern "system" fn(*const T, *mut P) -> Status,
+) -> SecurityFunctionTable<T> {
+    SecurityFunctionTable {
+        version: 1,
+        enumerate,
+        query_credentials: QueryContextAttributesW,
+        acquire,
+        free_credentials: invalid,
+        reserved2: 0,
+        initialize: InitializeSecurityContextW,
+        accept: AcceptSecurityContext,
+        complete: invalid_pair,
+        delete: invalid,
+        apply: invalid_pair,
+        query_context: QueryContextAttributesW,
+        impersonate: invalid,
+        revert: invalid,
+        sign: EncryptMessage,
+        verify: DecryptMessage,
+        free_buffer: FreeContextBuffer,
+        query_package,
+        reserved3: 0,
+        reserved4: 0,
+        export,
+        import,
+        add,
+        reserved8: 0,
+        query_token: invalid_pair,
+        encrypt: EncryptMessage,
+        decrypt: DecryptMessage,
+        later: [0; 5],
+    }
+}
+
+static TABLE: SecurityFunctionTableA = security_table(query_package);
+static WIDE_TABLE: SecurityFunctionTable<u16> = security_table(QuerySecurityPackageInfoW);
 
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub extern "system" fn InitSecurityInterfaceA() -> *const SecurityFunctionTableA {
     &TABLE
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub extern "system" fn InitSecurityInterfaceW() -> *const SecurityFunctionTable<u16> {
+    &WIDE_TABLE
 }
 
 // The wide entry uses the same empty package catalogue as the ANSI table.
@@ -244,6 +268,21 @@ pub unsafe extern "system" fn QuerySecurityPackageInfoW(name: *const u16, out: *
     NO_PACKAGE
 }
 // No authentication port, package or LSA return-buffer allocator.
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn LsaRegisterLogonProcess(_: P, out: *mut P, _: *mut u32) -> Status {
+    unsafe { LsaConnectUntrusted(out) }
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub extern "system" fn LsaLookupAuthenticationPackage(_: P, _: P, _: *mut u32) -> Status {
+    0xc0000008u32 as i32
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn LsaManageSidNameMapping(_: i32, _: P, out: *mut P) -> Status {
+    if !out.is_null() {
+        unsafe { out.write(ptr::null_mut()) };
+    }
+    0xc00000bbu32 as i32
+}
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn LsaConnectUntrusted(out: *mut P) -> Status {
     if out.is_null() {

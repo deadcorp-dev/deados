@@ -1,6 +1,8 @@
-//! Output from attached processes is queued by the kernel for the process
-//! hosting the console window. Console pointers never cross address spaces.
+//! Queue output to the window owner and route keyboard characters to one
+//! waiting console client. Console pointers never cross address spaces.
 use super::*;
+use deados_kernel::process::ConsoleInput;
+
 const INVALID: u32 = 0xc000000d;
 const DENIED: u32 = 0xc0000022;
 const BAD: u32 = 0xc0000008;
@@ -12,6 +14,7 @@ pub(super) struct Links {
     window: [u32; SLOTS],
     queue: [[u16; 4096]; SLOTS],
     used: [usize; SLOTS],
+    input: [ConsoleInput; SLOTS],
 }
 impl Links {
     pub(super) const fn new() -> Self {
@@ -20,13 +23,22 @@ impl Links {
             window: [0; SLOTS],
             queue: [[0; 4096]; SLOTS],
             used: [0; SLOTS],
+            input: [const { ConsoleInput::new() }; SLOTS],
         }
     }
 }
 impl World {
     pub(super) fn console_detach(&mut self, slot: usize) {
         let c = &mut self.consoles;
-        if c.owner[slot].take() == Some(slot) {
+        let Some(owner) = c.owner[slot].take() else {
+            return;
+        };
+        if owner == slot {
+            c.input[owner] = ConsoleInput::new();
+        } else {
+            c.input[owner].release(slot);
+        }
+        if owner == slot {
             c.window[slot] = 0;
             c.used[slot] = 0;
             for v in &mut c.owner {
@@ -142,6 +154,24 @@ impl World {
                     self.copy_to_user(slot, a, bytes).map_err(|_| FAULT)?;
                 }
                 Ok(count as u32)
+            }
+            7 | 9 => {
+                let owner = self.consoles.owner[slot].ok_or(BAD)?;
+                if owner == slot {
+                    return Err(BAD);
+                }
+                let input = &mut self.consoles.input[owner];
+                if op == 7 {
+                    return input.read(slot).ok_or(DENIED);
+                }
+                input.release(slot).then_some(0).ok_or(DENIED)
+            }
+            8 => {
+                if self.consoles.owner[slot] != Some(slot) {
+                    return Err(BAD);
+                }
+                let ch = u16::try_from(a).map_err(|_| INVALID)?;
+                Ok(u32::from(self.consoles.input[slot].forward(ch)))
             }
             _ => Err(INVALID),
         }

@@ -1,8 +1,97 @@
-//! Attach to the output side of another live console in this session.
-//! The owner retains its window, processed output, editing and input state.
+//! The owner keeps its window and command history. An attached reader
+//! edits its own line so hidden input never enters the shell's editor.
 use super::*;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 static CLIENT: AtomicBool = AtomicBool::new(false);
+static MODE: AtomicU32 = AtomicU32::new(7);
+static READING: AtomicBool = AtomicBool::new(false);
+static mut PENDING: Vec<u16> = Vec::new();
+
+pub(super) fn mode() -> u32 {
+    MODE.load(Ordering::Acquire)
+}
+
+pub(super) fn set_mode(value: u32) -> i32 {
+    if !matches!(value, 0..=3 | 6 | 7) {
+        return fail(50);
+    }
+    MODE.store(value, Ordering::Release);
+    1
+}
+
+pub(super) fn forward(ch: u16) -> bool {
+    call(8, ch.into(), 0) == Ok(1)
+}
+
+fn read_line(line: &mut Vec<u16>) -> Result<(), u32> {
+    let mode = mode();
+    line.try_reserve(514).map_err(|_| 8u32)?;
+    loop {
+        let ch = call(7, 0, 0)? as u16;
+        if ch == 0 {
+            unsafe { Sleep(10) };
+            continue;
+        }
+        if mode & 2 == 0 {
+            line.push(ch);
+            return Ok(());
+        }
+        let single = [ch];
+        let echo: &[u16] = match ch {
+            13 => {
+                line.extend_from_slice(&[13, 10]);
+                &[13, 10]
+            }
+            8 if !line.is_empty() => {
+                *line.last_mut().unwrap() = 0;
+                line.pop();
+                &[8, 32, 8]
+            }
+            3 if mode & 1 != 0 => return Err(995),
+            32.. if line.len() < 512 => {
+                line.push(ch);
+                &single
+            }
+            _ => continue,
+        };
+        if mode & 4 != 0 {
+            call(4, echo.as_ptr() as u64, echo.len() as u64)?;
+        }
+        if ch == 13 {
+            return Ok(());
+        }
+    }
+}
+
+pub(super) unsafe fn read(data: *mut u16, count: u32, read: *mut u32) -> i32 {
+    if READING.swap(true, Ordering::Acquire) {
+        return fail(170);
+    }
+    // READING grants exclusive access across short ReadFile/ReadConsole calls.
+    let line = unsafe { &mut *(&raw mut PENDING) };
+    if line.is_empty() {
+        let result = read_line(line);
+        let _ = call(9, 0, 0);
+        if let Err(error) = result {
+            line.fill(0);
+            line.clear();
+            READING.store(false, Ordering::Release);
+            return fail(error);
+        }
+    }
+    let n = line.len().min(count as usize);
+    unsafe {
+        ptr::copy_nonoverlapping(line.as_ptr(), data, n);
+        read.write(n as u32);
+    }
+    let remaining = line.len() - n;
+    line.copy_within(n.., 0);
+    line[remaining..].fill(0);
+    line.truncate(remaining);
+    READING.store(false, Ordering::Release);
+    1
+}
+
 fn call(op: u64, a: u64, b: u64) -> Result<u32, u32> {
     let s = unsafe { crate::ntdll::invoke(abi::CONSOLE_SERVICE, op, a, b, 0, 0, 0) };
     if s < 0 {
@@ -28,6 +117,12 @@ pub(super) fn host(window: Handle) -> Result<(), u32> {
 pub(super) fn detach() {
     CLIENT.store(false, Ordering::Release);
     let _ = call(2, 0, 0);
+    if !READING.swap(true, Ordering::Acquire) {
+        let line = unsafe { &mut *(&raw mut PENDING) };
+        line.fill(0);
+        line.clear();
+        READING.store(false, Ordering::Release);
+    }
 }
 pub(super) fn window() -> Handle {
     if CLIENT.load(Ordering::Acquire) {
@@ -108,6 +203,7 @@ pub(super) fn inherit() {
 }
 
 fn install() {
+    MODE.store(7, Ordering::Release);
     CLIENT.store(true, Ordering::Release);
     input::reset();
     unsafe {

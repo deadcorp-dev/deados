@@ -2,6 +2,8 @@
 use deados_abi::LogicalFont;
 use deados_truetype::{BitmapFace, Error, Face};
 pub(super) const SYSTEM: u32 = (7 << 16) | 16;
+// Indices 8..16 are reserved for dynamically installed outlines.
+pub(super) const FIXED: usize = 16;
 pub(super) const FACES: [(&str, u16, u16); 7] = [
     ("Selawik", 400, 400),
     ("Selawik", 700, 700),
@@ -18,6 +20,7 @@ struct Substitution {
 }
 pub(super) struct Catalog<'a> {
     faces: [Option<Face<'a>>; 7],
+    fixed: Face<'a>,
     // Only immutable file loans can outlive the caller's file handle.
     added: [Option<(u32, u32, Face<'a>)>; 8],
     system: Option<BitmapFace<'a>>,
@@ -45,6 +48,7 @@ impl<'a> Catalog<'a> {
         faces[0] = Some(Face::parse(bytes)?);
         Ok(Self {
             faces,
+            fixed: Face::parse(include_bytes!("../../../../fonts/reactos-vga/UniVGA16.ttf"))?,
             added: [None; 8],
             system: None,
             classic: [[None; 9]; 2],
@@ -155,22 +159,22 @@ impl<'a> Catalog<'a> {
         self.resolve_for(0, logical)
     }
     pub(super) fn resolve_for(&self, owner: u32, logical: &LogicalFont) -> Result<u32, Error> {
-        if logical.width != 0
+        if !(0..=48).contains(&logical.width)
             || logical.escapement != 0
             || logical.orientation != 0
             || logical.italic != 0
             || logical.underline != 0
             || logical.strikeout != 0
-            || !matches!(logical.charset, 0 | 1)
+            || !matches!(logical.charset, 0 | 1 | 255)
             // OUT_STROKE_PRECIS and CLIP_STROKE_PRECIS are enumeration
             // values, ignored by the mapper. DRAFT_QUALITY permits the
             // existing bitmap fallback. The UI families are proportional.
-            || !matches!(logical.output_precision, 0 | 3 | 8)
+            || !matches!(logical.output_precision, 0 | 3 | 4 | 7 | 8)
             || !matches!(logical.clip_precision, 0 | 2)
             // CLEARTYPE_QUALITY requests subpixel rendering when available.
             // Keep the existing rasterizer on displays without that mode.
-            || !matches!(logical.quality, 0 | 1 | 5)
-            || !matches!(logical.pitch_family, 0 | 2 | 0x20 | 0x22)
+            || !matches!(logical.quality, 0..=6)
+            || !matches!(logical.pitch_family, 0..=2 | 0x20..=0x22 | 0x30..=0x32)
             || !(0..=1000).contains(&logical.weight)
         {
             return Err(Error::Format);
@@ -202,6 +206,17 @@ impl<'a> Catalog<'a> {
         }).min();
         if let Some((_, _, i)) = matching {
             return self.sized(i + 8, logical.height);
+        }
+        // Use the packaged console outline for fixed-pitch requests. Width
+        // and height describe the desired cell. Do not stretch the outline.
+        if logical.pitch_family & 3 == 1 || logical.pitch_family == 0x30
+            || ["Courier New", "Courier", "Consolas", "Lucida Console", "Fixedsys", "UniVGA"]
+                .iter().any(|family| named(name, family))
+        {
+            return self.sized(FIXED, logical.height);
+        }
+        if logical.width != 0 || logical.charset == 255 {
+            return Err(Error::Format);
         }
         // Retain the original unscaled System fallback for unnamed or absent
         // families; known outline families keep their own actual files.
@@ -254,6 +269,9 @@ impl<'a> Catalog<'a> {
         Ok(((file as u32) << 16) | pixels as u32)
     }
     pub fn face(&self, selection: u32) -> Option<Face<'a>> {
+        if (selection >> 16) as usize == FIXED {
+            return Some(self.fixed);
+        }
         if let Some(index) = (selection >> 16).checked_sub(8) {
             return self.added.get(index as usize)?.map(|(_, _, f)| f);
         }

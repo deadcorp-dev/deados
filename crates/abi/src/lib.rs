@@ -2500,6 +2500,7 @@ pub const CLIP_ACCESS: u64 = 4;
 pub const CLIP_PUBLISH: u64 = 5;
 pub const CLIP_SEQUENCE: u64 = 6;
 pub const CLIP_HAS_TEXT: u64 = 7;
+pub const CLIP_OWNER: u64 = 8;
 pub const ASYNC_SHOW: u32 = 1;
 
 #[repr(C)]

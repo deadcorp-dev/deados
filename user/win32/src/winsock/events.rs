@@ -5,6 +5,9 @@ use super::*;
 
 pub(super) const READ: u32 = 1;
 pub(super) const WRITE: u32 = 2;
+// A caller can include FD_OOB in a combined mask. Neither transport
+// currently produces urgent data, so it never becomes ready.
+const OOB: u32 = 4;
 pub(super) const ACCEPT: u32 = 8;
 pub(super) const CONNECT: u32 = 16;
 pub(super) const CLOSE: u32 = 32;
@@ -120,7 +123,7 @@ pub unsafe extern "system" fn WSAEventSelect(id: usize, event: Handle, mask: u32
 fn select_notifications(id: usize, event: Handle, mask: u32, target: Option<(Handle, u32)>) -> i32 {
     call(-1, |net| {
         let socket = net.get(id)?;
-        if mask & !(READ | WRITE | ACCEPT | CONNECT | CLOSE) != 0 {
+        if mask & !(READ | WRITE | OOB | ACCEPT | CONNECT | CLOSE) != 0 {
             return Err(UNSUPPORTED);
         }
         let writable = socket.writable();

@@ -3,6 +3,7 @@ use crate::template::{Template, Value};
 use crate::*;
 use core::{ffi::c_void, ptr};
 const DWLP_DLGPROC: i32 = size_of::<isize>() as i32;
+const DLGWINDOWEXTRA: usize = 30;
 static CLASS: [u16; 7] = wide("#32770\0");
 static BUTTON: [u16; 7] = wide("Button\0");
 static STATIC: [u16; 7] = wide("Static\0");
@@ -63,7 +64,7 @@ unsafe fn register() {
             style: 0,
             procedure: Some(procedure),
             class_extra: 0,
-            window_extra: 30,
+            window_extra: DLGWINDOWEXTRA as i32,
             instance: GetModuleHandleW(ptr::null()),
             icon: 0,
             cursor: 0,
@@ -424,7 +425,8 @@ pub unsafe extern "system" fn IsDialogMessageW(window: Handle, message: *mut Mes
                 focus
             } else {
                 let index = unsafe { find(window) }.unwrap();
-                unsafe { GetDlgItem(window, state(index).default_id as i32) }
+                let id = unsafe { state(index).default_id };
+                unsafe { GetDlgItem(window, if id == 0 { 1 } else { id as i32 }) }
             };
             if button != 0 {
                 unsafe {
@@ -439,7 +441,13 @@ pub unsafe extern "system" fn IsDialogMessageW(window: Handle, message: *mut Mes
             }
             1
         }
-        _ => 0,
+        // A modeless loop may dispatch unhandled messages without translation.
+        // IsDialogMessage handles ordinary dialog keys itself.
+        _ => unsafe {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+            1
+        },
     }
 }
 unsafe fn construct(
@@ -448,9 +456,12 @@ unsafe fn construct(
     parent: Handle,
     index: usize,
 ) -> Result<Handle, u32> {
-    if !matches!(template.class, Value::Empty | Value::Ordinal(0x8002)) {
-        return Err(50);
-    }
+    let class_name = match template.class {
+        Value::Empty | Value::Ordinal(0x8002) => CLASS.as_ptr(),
+        Value::Text(name) => name,
+        _ => return Err(50),
+    };
+    let custom = !unsafe { equal(class_name, CLASS.as_ptr()) };
     let font = if let Some(spec) = template.font {
         if spec.points == 0 {
             return Err(87);
@@ -513,7 +524,7 @@ unsafe fn construct(
     let window = unsafe {
         CreateWindowExW(
             template.exstyle | 1 | 0x10000,
-            CLASS.as_ptr(),
+            class_name,
             title,
             template.style & !0x10000000,
             x,
@@ -523,7 +534,7 @@ unsafe fn construct(
             parent,
             menu,
             instance,
-            (index + 1) as *const c_void,
+            if custom { ptr::null() } else { (index + 1) as *const c_void },
         )
     };
     if window == 0 {
@@ -534,6 +545,19 @@ unsafe fn construct(
             }
         }
         return Err(error);
+    }
+    if custom {
+        // A registered dialog class receives its own creation messages.
+        // Install the dialog state before creating controls and WM_INITDIALOG.
+        unsafe {
+            if !window_record(window).is_some_and(|w| w.extra_bytes >= DLGWINDOWEXTRA) {
+                DestroyWindow(window);
+                return Err(87);
+            }
+            change(index, |s| s.window = window);
+            let callback = state(index).procedure.map_or(0, |p| p as usize as isize);
+            SetWindowLongPtrW(window, DWLP_DLGPROC, callback);
+        }
     }
     let mut controls = [0; WINDOW_CAPACITY];
     for (slot, item) in controls.iter_mut().zip(&template.items[..template.count]) {

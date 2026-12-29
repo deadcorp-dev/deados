@@ -139,9 +139,9 @@ pub(super) unsafe fn dispatch_ansi(
                 lparam,
             ),
             // Do not hand byte buffers or ANSI structure pointers to a wide procedure.
-            1 | 0x81 | 0xc4 | 0x148 | 0x189 | 0x14e | 0x18d | 0x1a9 | 0x213 | 0x229 => {
+            1 | 0x81 | 0xc4 | 0x148 | 0x189 | 0x18d | 0x1a9 | 0x213 | 0x229 => {
                 SetLastError(50);
-                if matches!(message, 0x148 | 0x189 | 0x14e | 0x18d | 0x1a9) {
+                if matches!(message, 0x148 | 0x189 | 0x18d | 0x1a9) {
                     -1
                 } else {
                     0
@@ -234,6 +234,29 @@ pub unsafe extern "system" fn CheckDlgButton(window: Handle, id: i32, check: u32
         return 0;
     }
     unsafe { SendMessageW(control, 0xf1, check as usize, 0) };
+    1
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn CheckRadioButton(
+    window: Handle,
+    first: i32,
+    last: i32,
+    selected: i32,
+) -> i32 {
+    if window == 0 || unsafe { window_record(window) }.is_none() {
+        unsafe { SetLastError(1400) };
+        return 0;
+    }
+    // IDs may be sparse. Disabled and hidden children still participate.
+    for index in 0..WINDOW_CAPACITY {
+        let w = crate::local_window(index);
+        let id = w.control_id as i32;
+        if w.id != 0 && w.parent == window && w.style & 0x40000000 != 0
+            && (first..=last).contains(&id)
+        {
+            unsafe { SendMessageW(w.id, 0xf1, usize::from(id == selected), 0) };
+        }
+    }
     1
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]

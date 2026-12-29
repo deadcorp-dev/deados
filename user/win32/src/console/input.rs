@@ -68,6 +68,9 @@ pub(super) unsafe fn keyboard(window: Handle, msg: u32, wp: usize, lp: isize) {
         .and_then(|w| w.translation)
         .filter(|v| v.key == wp && v.message == msg)
         .map_or(0, |v| v.character);
+    if attachment::forward(if down { character } else { 0 }) {
+        return;
+    }
     if down && character == 3 && control(0) {
         return;
     }

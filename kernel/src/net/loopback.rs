@@ -104,7 +104,17 @@ impl<const N: usize, const CAP: usize> Loopback<N, CAP> {
             .iter()
             .any(|s| s.token != 0 && matches(s.local, local))
     }
-    pub fn bind(&mut self, owner: u32, mut local: u64, limit: usize) -> Result<u32> {
+    #[cfg(test)]
+    fn bind(&mut self, owner: u32, local: u64, limit: usize) -> Result<u32> {
+        self.bind_available(owner, local, limit, |_| true)
+    }
+    pub fn bind_available(
+        &mut self,
+        owner: u32,
+        mut local: u64,
+        limit: usize,
+        available: impl Fn(u16) -> bool,
+    ) -> Result<u32> {
         let ip = local as u32;
         if local >> 48 != 0 || (ip != 0 && ip as u8 != 127) {
             return Err(10049);
@@ -117,16 +127,26 @@ impl<const N: usize, const CAP: usize> Loopback<N, CAP> {
                 let p = 49152 | self.ephemeral;
                 self.ephemeral = (self.ephemeral + 1) & 16383;
                 local = address(ip, p);
-                if !self.taken(local) {
+                if !self.taken(local) && (ip != 0 || available(p)) {
                     break;
                 }
             }
         }
-        if self.taken(local) {
+        if self.taken(local) || (ip == 0 && !available(port(local))) {
             return Err(10048);
         }
         let i = self.alloc(owner, local, limit.min(CAP))?;
         Ok(self.sockets[i].token)
+    }
+    pub fn wildcard_bound(&self, p: u16) -> bool {
+        self.sockets.iter().any(|s| s.token != 0 && s.local == address(0, p))
+    }
+    pub fn adapter_port(&self, owner: u32, token: u32) -> Result<u16> {
+        let s = &self.sockets[self.index(owner, token)?];
+        if s.local as u32 != 0 || s.remote != 0 || s.backlog != 0 {
+            return Err(10049);
+        }
+        Ok(port(s.local))
     }
     pub fn listen(&mut self, owner: u32, token: u32, backlog: usize) -> Result<()> {
         let i = self.index(owner, token)?;
@@ -319,6 +339,22 @@ mod tests {
         let c = n.bind(CLIENT, address(0, 0), 8).unwrap();
         n.connect(CLIENT, c, address(LOCAL, 1234)).unwrap();
         c
+    }
+    #[test]
+    fn adapter_binds_respect_owner_address_and_lifetime() {
+        let mut n = Net::empty();
+        let free = |p| p != 49152;
+        assert_eq!(n.bind_available(CLIENT, address(0, 49152), 8, free), Err(10048));
+        let c = n.bind_available(CLIENT, 0, 8, free).unwrap();
+        assert_eq!(n.adapter_port(CLIENT, c), Ok(49153));
+        assert_eq!(n.adapter_port(SERVER, c), Err(10038));
+        assert!(n.wildcard_bound(49153));
+        n.listen(CLIENT, c, 1).unwrap();
+        assert_eq!(n.adapter_port(CLIENT, c), Err(10049));
+        n.close(CLIENT, c).unwrap();
+        assert!(!n.wildcard_bound(49153));
+        let local = n.bind_available(CLIENT, address(LOCAL, 49152), 8, free).unwrap();
+        assert_eq!(n.adapter_port(CLIENT, local), Err(10049));
     }
     #[test]
     fn process_ownership_and_exit() {

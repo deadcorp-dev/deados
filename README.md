@@ -37,6 +37,9 @@ for AMD64 UEFI and legacy BIOS. It creates `target/deados-data.raw` only if
 absent. The ISO also boots as a raw USB disk image. Secure Boot signing is
 unsupported.
 
+For SSH terminals and file transfers, build the optional
+[PuTTY image](docs/PUTTY.md) with PuTTY, Plink, PSCP and PSFTP.
+
 Both Start entries try [Intel Gen6 acceleration](docs/HARDWARE.md#experimental-gen6-application-rendering)
 on supported hardware and fall back to software. Choose **Basic display**
 to skip the Intel driver if startup hangs.

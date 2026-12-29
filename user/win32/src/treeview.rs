@@ -1,4 +1,4 @@
-//! Shared classic Unicode tree view: hierarchical items, collapse/expand,
+//! Shared classic tree view with hierarchical items, collapse/expand,
 //! selection, keyboard navigation, optional image list and vertical scroll.
 use crate::*;
 use alloc::vec::Vec;
@@ -366,7 +366,7 @@ unsafe fn choose(window: Handle, id: usize, action: u32) -> bool {
             header: NotifyHeader {
                 window: window as deados_bindings::Handle,
                 id: r.control_id,
-                code: TVN_SELCHANGINGW,
+                code: if ansi_window(r.parent) { TVN_SELCHANGINGA } else { TVN_SELCHANGINGW },
             },
             action,
             old: item(&*p, (*p).selected),
@@ -383,7 +383,7 @@ unsafe fn choose(window: Handle, id: usize, action: u32) -> bool {
         (*p).selected = id;
         (*p).reveal(id, rows(client(window)));
         note.new = item(&*p, id);
-        note.header.code = TVN_SELCHANGEDW;
+        note.header.code = if ansi_window(r.parent) { TVN_SELCHANGEDA } else { TVN_SELCHANGEDW };
         InvalidateRect(window, ptr::null(), 0);
         SendMessageW(r.parent, 0x4e, r.control_id, (&raw const note) as isize);
         true
@@ -425,7 +425,7 @@ unsafe fn expand(window: Handle, id: usize, action: usize, interactive: bool) ->
             header: NotifyHeader {
                 window: window as deados_bindings::Handle,
                 id: r.control_id,
-                code: TVN_ITEMEXPANDINGW,
+                code: if ansi_window(r.parent) { TVN_ITEMEXPANDINGA } else { TVN_ITEMEXPANDINGW },
             },
             action: if opening { TVE_EXPAND } else { TVE_COLLAPSE } as u32,
             old: item(&*p, 0),
@@ -460,7 +460,7 @@ unsafe fn expand(window: Handle, id: usize, action: usize, interactive: bool) ->
         InvalidateRect(window, ptr::null(), 0);
         if notify {
             note.new = item(&*p, id);
-            note.header.code = TVN_ITEMEXPANDEDW;
+            note.header.code = if ansi_window(r.parent) { TVN_ITEMEXPANDEDA } else { TVN_ITEMEXPANDEDW };
             SendMessageW(r.parent, 0x4e, r.control_id, (&raw const note) as isize);
         }
         true
@@ -512,7 +512,7 @@ unsafe extern "system" fn procedure(window: Handle, msg: u32, wp: usize, lp: isi
                 0
             }
             0x87 => 1,
-            TVM_INSERTITEMW if lp != 0 => {
+            TVM_INSERTITEMA | TVM_INSERTITEMW if lp != 0 => {
                 // Read only the documented V1 common prefix, not the extra
                 // TVITEMEXW members callers may omit.
                 let prefix = lp as *const usize;
@@ -548,7 +548,22 @@ unsafe extern "system" fn procedure(window: Handle, msg: u32, wp: usize, lp: isi
                         return 0;
                     }
                 }
-                let Ok(text) = edit::capture(i.text) else {
+                if i.text.is_null() || i.text.addr() == usize::MAX {
+                    return 0;
+                }
+                // TVITEMA and TVITEMW have the same prefix. Only the text
+                // pointer refers to a different character representation.
+                let ansi;
+                let source = if msg == TVM_INSERTITEMA {
+                    let Ok(name) = files::WideName::from_ansi(i.text.cast()) else {
+                        return 0;
+                    };
+                    ansi = name;
+                    ansi.as_ptr()
+                } else {
+                    i.text.cast_const()
+                };
+                let Ok(text) = edit::capture(source) else {
                     return 0;
                 };
                 let nodes = &mut (*p).nodes;
@@ -670,7 +685,7 @@ unsafe extern "system" fn procedure(window: Handle, msg: u32, wp: usize, lp: isi
                     _ => 0,
                 }) as isize
             }
-            TVM_SETITEMW if lp != 0 => {
+            TVM_SETITEMA | TVM_SETITEMW if lp != 0 => {
                 let i = &*(lp as *const TreeItem);
                 if i.mask != TVIF_CHILDREN || !matches!(i.children, 0 | 1) {
                     return 0;
@@ -682,7 +697,7 @@ unsafe extern "system" fn procedure(window: Handle, msg: u32, wp: usize, lp: isi
                 InvalidateRect(window, ptr::null(), 0);
                 1
             }
-            TVM_GETITEMW if lp != 0 => {
+            TVM_GETITEMA | TVM_GETITEMW if lp != 0 => {
                 let i = &mut *(lp as *mut TreeItem);
                 let Some(n) = (*p).get(i.item as usize) else {
                     return 0;
@@ -691,9 +706,13 @@ unsafe extern "system" fn procedure(window: Handle, msg: u32, wp: usize, lp: isi
                     if i.text.is_null() || i.text_max <= 0 {
                         return 0;
                     }
-                    let count = n.text.len().min(i.text_max as usize - 1);
-                    ptr::copy_nonoverlapping(n.text.as_ptr(), i.text, count);
-                    i.text.add(count).write(0);
+                    if msg == TVM_GETITEMA {
+                        user_text::ansi_output(&n.text, i.text.cast(), i.text_max as usize);
+                    } else {
+                        let count = n.text.len().min(i.text_max as usize - 1);
+                        ptr::copy_nonoverlapping(n.text.as_ptr(), i.text, count);
+                        i.text.add(count).write(0);
+                    }
                 }
                 if i.mask & TVIF_PARAM != 0 {
                     i.parameter = n.parameter

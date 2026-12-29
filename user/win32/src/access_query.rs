@@ -61,6 +61,10 @@ pub unsafe extern "system" fn EqualSid(a: *const u8, b: *const u8) -> i32 {
     }
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GetSidIdentifierAuthority(sid: *mut u8) -> *mut u8 {
+    sid.wrapping_add(2)
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn GetSidSubAuthorityCount(sid: *mut u8) -> *mut u8 {
     sid.wrapping_add(1)
 }

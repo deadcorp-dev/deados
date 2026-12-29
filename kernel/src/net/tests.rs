@@ -355,6 +355,23 @@ fn active_stream_retransmit_wraparound_peek_and_fin() {
 }
 
 #[test]
+fn adapter_stream_keeps_the_bound_port_or_fails() {
+    let mut c = configured();
+    let local = 49161;
+    let dial = |c: &mut Client, token| {
+        c.connect_from(0, 5, token, ROUTER, 22, 31, Some(local), |_| false)
+    };
+    assert_eq!(dial(&mut c, 1), Ok((ADDRESS, local)));
+    assert_eq!(dial(&mut c, 2), Err(10048));
+    assert_eq!(c.stream_status(5, 2), Err(10057));
+    assert_eq!(c.connect_from(0, 6, 9, ROUTER, 22, 31, None, |p| p != local + 1),
+               Ok((ADDRESS, local + 2)));
+    c.close_stream(1, 5, 1).unwrap();
+    assert!(!c.port_in_use(local));
+    assert_eq!(dial(&mut c, 2), Ok((ADDRESS, local)));
+}
+
+#[test]
 fn parallel_streams_have_distinct_ports_and_independent_lifetimes() {
     let mut c = configured();
     let mut out = [0; FRAME_BYTES];

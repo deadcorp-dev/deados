@@ -155,6 +155,11 @@ pub unsafe extern "system" fn ImmGetCompositionFontW(_: Handle, _: *mut c_void) 
 }
 
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn ImmSetCompositionFontA(_: Handle, _: *const c_void) -> i32 {
+    0
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn ImmSetCompositionFontW(_: Handle, _: *const c_void) -> i32 {
     0
 }

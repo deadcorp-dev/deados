@@ -118,7 +118,9 @@ pub(crate) unsafe fn open_null(
     if !crate::accounts::same(leaf, "NUL") {
         return None;
     }
-    if creation != 3 || flags & !0x001fffff != 0 || access & !0xc012019f != 0 {
+    // FILE_FLAG_BACKUP_SEMANTICS has no effect on a character device.
+    // FILE_FLAG_OVERLAPPED requests can always complete immediately.
+    if creation != 3 || flags & !0x421fffff != 0 || access & !0xc012019f != 0 {
         fail(50);
         return Some(Handle::MAX);
     }

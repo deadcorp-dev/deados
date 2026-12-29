@@ -12,10 +12,10 @@ pub struct Hints {
 }
 
 #[repr(C)]
-pub struct AddrInfo {
+pub struct AddrInfo<T = u8> {
     hints: Hints,
     len: usize,
-    name: *mut u8,
+    name: *mut T,
     addr: *mut SockAddrIn,
     next: *mut Self,
 }
@@ -33,6 +33,8 @@ pub struct AddrInfoEx {
 const _: () = {
     assert!(size_of::<Hints>() == 16);
     assert!(size_of::<AddrInfo>() == 16 + 4 * size_of::<usize>());
+    assert!(size_of::<AddrInfo<u16>>() == size_of::<AddrInfo>());
+    assert!(core::mem::offset_of!(AddrInfo<u16>, addr) == 16 + 2 * size_of::<usize>());
     assert!(size_of::<AddrInfoEx>() == 16 + 7 * size_of::<usize>());
     assert!(core::mem::offset_of!(AddrInfoEx, addr) == 16 + 2 * size_of::<usize>());
     assert!(core::mem::offset_of!(AddrInfoEx, next) == 16 + 6 * size_of::<usize>());
@@ -193,10 +195,6 @@ pub unsafe extern "system" fn getaddrinfo(
     hints: *const AddrInfo,
     result: *mut *mut AddrInfo,
 ) -> i32 {
-    if result.is_null() {
-        return fail(FAULT, FAULT as i32);
-    }
-    unsafe { result.write(ptr::null_mut()) };
     let read = |s: *const u8| {
         if s.is_null() {
             Ok(None)
@@ -204,20 +202,47 @@ pub unsafe extern "system" fn getaddrinfo(
             unsafe { text(s) }.map(Some)
         }
     };
+    unsafe { lookup(hints, result, || Ok((read(node)?, read(service)?))) }
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GetAddrInfoW(
+    node: *const u16,
+    service: *const u16,
+    hints: *const AddrInfo<u16>,
+    result: *mut *mut AddrInfo<u16>,
+) -> i32 {
+    let mut host = [0; 256];
+    let mut port = [0; 256];
+    unsafe {
+        lookup(hints, result, || {
+            Ok((ascii(node, &mut host)?, ascii(service, &mut port)?))
+        })
+    }
+}
+
+unsafe fn lookup<'a, T: Copy + From<u8>>(
+    hints: *const AddrInfo<T>,
+    result: *mut *mut AddrInfo<T>,
+    names: impl FnOnce() -> Result<(Option<&'a [u8]>, Option<&'a [u8]>)>,
+) -> i32 {
+    if result.is_null() {
+        return fail(FAULT, FAULT as i32);
+    }
+    unsafe { result.write(ptr::null_mut()) };
     let r = (|| unsafe {
         let h = if hints.is_null() {
             Hints::default()
         } else {
             (*hints).hints
         };
-        allocate(read(node)?, read(service)?, h, |hints, addr, name| {
-            AddrInfo {
-                hints,
-                len: 16,
-                name,
-                addr,
-                next: ptr::null_mut(),
-            }
+        let (node, service) = names()?;
+        allocate(node, service, h, |hints, addr, name| AddrInfo {
+            hints,
+            len: 16,
+            name,
+            addr,
+            next: ptr::null_mut(),
         })
     })();
     match r {
@@ -227,6 +252,11 @@ pub unsafe extern "system" fn getaddrinfo(
         }
         Err(e) => fail(e, e as i32),
     }
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn FreeAddrInfoW(info: *mut AddrInfo<u16>) {
+    unsafe { freeaddrinfo(info.cast()) }
 }
 
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]

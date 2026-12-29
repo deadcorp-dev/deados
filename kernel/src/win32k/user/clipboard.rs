@@ -55,6 +55,12 @@ impl Clipboard {
         self.open = self.open.filter(|pair| pair.0 != pid);
         self.publisher = self.publisher.filter(|pair| pair.0 != pid);
     }
+    pub fn owner_window(&self) -> u32 {
+        self.publisher.map_or(0, |(_, window)| window)
+    }
+    pub fn remove_window(&mut self, window: u32) {
+        self.publisher = self.publisher.filter(|pair| pair.1 != window);
+    }
     pub fn sequence(&self) -> u32 {
         self.sequence
     }
@@ -78,6 +84,23 @@ impl Clipboard {
 mod tests {
     use super::*;
     use deados_abi::{CLIP_CLOSE, CLIP_EMPTY, CLIP_OPEN, CLIP_PUBLISH};
+
+    #[test]
+    fn ownership_survives_close_but_not_window_destruction() {
+        let mut clip = Clipboard::new();
+        assert_eq!(clip.control(1, CLIP_OPEN, 9), 0);
+        assert_eq!(clip.owner_window(), 0);
+        assert_eq!(clip.control(1, CLIP_EMPTY, 0), 0);
+        assert_eq!(clip.owner_window(), 9);
+        clip.replace(&[42]).unwrap();
+        assert_eq!(clip.control(1, CLIP_CLOSE, 0), 0);
+        assert_eq!(clip.control(2, CLIP_OPEN, 10), 0);
+        clip.remove_window(10);
+        assert_eq!(clip.owner_window(), 9);
+        clip.remove_window(9);
+        assert_eq!(clip.owner_window(), 0);
+        assert_eq!(clip.text(), Some(&[42, 0][..]));
+    }
 
     #[test]
     fn exclusive_publication_and_owner_exit_preserve_captured_text() {

@@ -1,4 +1,4 @@
-//! Per-process console host with attached output clients. Console APIs own the cooked
+//! Per-process console host with attached clients. Console APIs own the cooked
 //! input, screen buffer, history and window; cmd.exe only parses commands.
 //! Handles are local to the attached console, not kernel file descriptions.
 use crate::*;
@@ -583,7 +583,7 @@ pub unsafe extern "system" fn GetConsoleMode(handle: Handle, mode: *mut u32) -> 
     }
     if attachment::window() != 0 {
         let value = match handle {
-            INPUT => 7,
+            INPUT => attachment::mode(),
             OUTPUT => 3,
             _ => return fail(6),
         };
@@ -603,6 +603,14 @@ pub unsafe extern "system" fn GetConsoleMode(handle: Handle, mode: *mut u32) -> 
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn SetConsoleMode(handle: Handle, mode: u32) -> i32 {
+    if attachment::window() != 0 {
+        return match handle {
+            INPUT => attachment::set_mode(mode),
+            OUTPUT if mode == 3 => 1,
+            OUTPUT => fail(50),
+            _ => fail(6),
+        };
+    }
     let Some(c) = (unsafe { console() }) else {
         return fail(6);
     };
@@ -787,6 +795,9 @@ pub unsafe extern "system" fn ReadConsoleW(
     }
     if count == 0 {
         return 1;
+    }
+    if attachment::window() != 0 {
+        return unsafe { attachment::read(data, count, read) };
     }
     unsafe {
         loop {

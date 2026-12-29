@@ -46,6 +46,26 @@ pub unsafe fn test() -> u32 {
         }};
     }
     unsafe {
+        let null = CreateFileA(c"NUL".as_ptr().cast(), 0xc0000000, 3, 0, 3, 0x42000000, 0);
+        let event = CreateEventW(0, 1, 0, 0);
+        let mut request = [0usize, 0, 0, event];
+        let ov = request.as_mut_ptr() as H;
+        let mut done = 0;
+        check!(
+            "null-write-event",
+            null != H::MAX && event != 0
+                && (WriteFile(null, b"abc".as_ptr(), 3, &mut done, ov) != 0
+                    || GetLastError() == 997)
+                && WaitForSingleObject(event, 1000) == 0
+                && GetOverlappedResult(null, ov, &mut done, 0) != 0
+                && done == 3
+        );
+        if event != 0 {
+            CloseHandle(event);
+        }
+        if null != H::MAX {
+            CloseHandle(null);
+        }
         let port = CreateIoCompletionPort(usize::MAX, 0, 0, 1);
         let (mut bytes, mut key, mut address) = (0, 0, 0);
         check!(

@@ -245,6 +245,22 @@ pub unsafe extern "system" fn SelectPalette(
     })
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn UnrealizeObject(object: Handle) -> i32 {
+    match unsafe { GetObjectType(object) } {
+        // Brush origins belong to the DC, not the brush.
+        2 => 1,
+        5 => access(|t| {
+            for style in t.styles.iter_mut().chain(t.saved.iter_mut().map(|s| &mut s.1)) {
+                if style.palette == object {
+                    style.realized.clear();
+                }
+            }
+            Ok(1)
+        }),
+        _ => error(6),
+    }
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn RealizePalette(dc: Handle) -> u32 {
     if !valid(dc) {
         unsafe { SetLastError(6) };
@@ -1197,6 +1213,17 @@ pub(crate) fn memory_color(dc: Handle, background: bool, value: Option<u32>) -> 
         Ok(Some(old))
     })
     .unwrap_or(u32::MAX)
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GetBkMode(dc: Handle) -> i32 {
+    if local(dc) {
+        return access(|t| Ok(t.dc(dc)?.background_mode));
+    }
+    let mut state = abi::DcAttributes::default();
+    if native(abi::DC_ATTRIBUTES, dc as u64, (&raw mut state) as u64, 0) != 1 {
+        return error(6);
+    }
+    state.background_mode as i32
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn GetBkColor(dc: Handle) -> u32 {

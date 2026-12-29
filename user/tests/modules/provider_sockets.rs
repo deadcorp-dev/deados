@@ -52,6 +52,13 @@ unsafe extern "system" {
         out: *mut *mut Info<1>,
     ) -> i32;
     fn freeaddrinfo(out: *mut Info<1>);
+    fn GetAddrInfoW(
+        host: *const u16,
+        service: *const u16,
+        hints: *const Info<1>,
+        out: *mut *mut Info<1>,
+    ) -> i32;
+    fn FreeAddrInfoW(out: *mut Info<1>);
     fn GetAddrInfoExW(
         host: *const u16,
         service: *const u16,
@@ -175,6 +182,26 @@ pub unsafe fn test(guest: bool) -> u32 {
         info = core::ptr::null_mut();
         let result = getaddrinfo(c"bad".as_ptr().cast(), core::ptr::null(), &hints, &mut info);
         check!("numeric-reject", result == 11001 && info.is_null());
+        let result = GetAddrInfoW(
+            super::w(b"127.0.0.1\0").as_ptr(),
+            super::w(b"22\0").as_ptr(),
+            &hints,
+            &mut info,
+        );
+        check!(
+            "address-wide",
+            result == 0 && !info.is_null() && (*info).len == 16
+                && (*(*info).addr).port == 22u16.to_be()
+                && (*(*info).addr).ip == 0x0100007f
+        );
+        if result == 0 {
+            FreeAddrInfoW(info);
+        }
+        info = core::ptr::null_mut();
+        let result = GetAddrInfoW(
+            super::w(b"bad\0").as_ptr(), core::ptr::null(), &hints, &mut info,
+        );
+        check!("numeric-reject-wide", result == 11001 && info.is_null());
         let mut wide = core::ptr::null_mut();
         let result = GetAddrInfoExW(
             super::w(b"127.0.0.1\0").as_ptr(),
@@ -391,7 +418,7 @@ pub unsafe fn test(guest: bool) -> u32 {
                 && bind(rx, &local, 16) == 0
                 && getsockname(rx, &mut local, &mut len) == 0
         );
-        check!("select-event", WSAEventSelect(rx, e, 1) == 0);
+        check!("select-event", WSAEventSelect(rx, e, 1 | 4) == 0);
         let mut msg = *b"abcd";
         let mut out = [0u8; 4];
         let input = [

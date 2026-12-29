@@ -96,6 +96,14 @@ pub unsafe extern "system" fn EscapeCommFunction(h: Handle, code: u32) -> i32 {
     control(19, h, code.into(), ptr::null_mut()).map_or_else(fail, |_| 1)
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn SetCommBreak(h: Handle) -> i32 {
+    unsafe { EscapeCommFunction(h, 8) }
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn ClearCommBreak(h: Handle) -> i32 {
+    unsafe { EscapeCommFunction(h, 9) }
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn PurgeComm(h: Handle, flags: u32) -> i32 {
     control(20, h, flags.into(), ptr::null_mut()).map_or_else(fail, |_| 1)
 }

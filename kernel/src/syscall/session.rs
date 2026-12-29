@@ -24,7 +24,9 @@ fn tcp_service(world: &mut World, slot: usize, frame: &Context) -> Result<u64, u
     if frame.arg(0) & abi::TCP_LOOPBACK != 0 {
         let local = &mut world.loopback;
         return match operation {
-            abi::TCP_OPEN => local.bind(owner, frame.arg(2), frame.arg(3) as usize).map(u64::from),
+            abi::TCP_OPEN => local.bind_available(owner, frame.arg(2), frame.arg(3) as usize, |p| {
+                !world.devices.networks.iter().flatten().any(|(_, net)| net.ip.client.port_in_use(p))
+            }).map(u64::from),
             abi::TCP_STATUS => local.status(owner, token),
             abi::TCP_LISTEN => local.listen(owner, token, frame.arg(2) as usize).map(|_| 0),
             abi::TCP_CONNECT => local.connect(owner, token, frame.arg(2)).map(|_| 0),
@@ -56,8 +58,14 @@ fn tcp_service(world: &mut World, slot: usize, frame: &Context) -> Result<u64, u
     let stack = &mut port.ip.client;
     match frame.arg(0) {
         abi::TCP_OPEN => {
-            let (ip, local) = stack.connect(now, owner, token, (frame.arg(2) as u32).to_ne_bytes(),
-                (frame.arg(2) >> 32) as u16, frame.arg(3) as u32)?;
+            // The high half is a binding token, never a caller-selected port.
+            let binding = (frame.arg(3) >> 32) as u32;
+            let bound = if binding == 0 { None } else {
+                Some(world.loopback.adapter_port(owner, binding)?)
+            };
+            let (ip, local) = stack.connect_from(now, owner, token, (frame.arg(2) as u32).to_ne_bytes(),
+                (frame.arg(2) >> 32) as u16, frame.arg(3) as u32, bound,
+                |p| !world.loopback.wildcard_bound(p))?;
             Ok(u64::from(u32::from_ne_bytes(ip)) | (u64::from(local) << 32))
         }
         abi::TCP_STATUS => {

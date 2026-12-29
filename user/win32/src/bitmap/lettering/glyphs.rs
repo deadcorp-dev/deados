@@ -81,6 +81,42 @@ pub unsafe extern "system" fn GetCharWidthW(
     1
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GetCharWidth32W(
+    dc: Handle,
+    first: u32,
+    last: u32,
+    out: *mut i32,
+) -> i32 {
+    unsafe { GetCharWidthW(dc, first, last, out) }
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GetCharWidthA(
+    dc: Handle,
+    first: u32,
+    last: u32,
+    out: *mut i32,
+) -> i32 {
+    if out.is_null() || first > last || last > 255 {
+        return error(87);
+    }
+    for byte in first..=last {
+        let c = u32::from(nls::codepage::decode_byte(byte as u8));
+        if unsafe { GetCharWidthW(dc, c, c, out.add((byte - first) as usize)) } == 0 {
+            return 0;
+        }
+    }
+    1
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GetCharWidth32A(
+    dc: Handle,
+    first: u32,
+    last: u32,
+    out: *mut i32,
+) -> i32 {
+    unsafe { GetCharWidthA(dc, first, last, out) }
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn GetGlyphIndicesW(
     dc: Handle,
     text: *const u16,
@@ -253,6 +289,26 @@ pub unsafe extern "system" fn GetGlyphOutlineW(
     })
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GetOutlineTextMetricsA(
+    _dc: Handle,
+    _bytes: u32,
+    _out: *mut c_void,
+) -> u32 {
+    // Neither encoding has an OUTLINETEXTMETRIC provider yet.
+    error(50)
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GetCharacterPlacementW(
+    _dc: Handle,
+    _text: *const u16,
+    _count: i32,
+    _extent: i32,
+    _results: *mut c_void,
+    _flags: u32,
+) -> u32 {
+    error(50)
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn GetOutlineTextMetricsW(
     _dc: Handle,
     _bytes: u32,
@@ -316,13 +372,26 @@ pub unsafe extern "system" fn GetCharABCWidthsFloatW(
     last: u32,
     out: *mut [f32; 3],
 ) -> i32 {
-    if first > last || last > 65535 || out.is_null() {
+    unsafe { abc_float(dc, first, last, out, false) }
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GetCharABCWidthsFloatA(
+    dc: Handle,
+    first: u32,
+    last: u32,
+    out: *mut [f32; 3],
+) -> i32 {
+    unsafe { abc_float(dc, first, last, out, true) }
+}
+unsafe fn abc_float(dc: Handle, first: u32, last: u32, out: *mut [f32; 3], ansi: bool) -> i32 {
+    if first > last || last > 65535 || (ansi && last > 255) || out.is_null() {
         return error(87);
     }
     selected(dc, |font, face| {
         let unit = font.pixels as f32 / face.metrics().units_per_em as f32;
         for c in first..=last {
-            let id = face.glyph_index(c);
+            let code = if ansi { u32::from(nls::codepage::decode_byte(c as u8)) } else { c };
+            let id = face.glyph_index(code);
             let [x, _, right, _] = face.design_bounds(id).map_err(|_| 13u32)?;
             let a = face.left_bearing(id) as f32 * unit;
             let b = (right as f32 - x as f32).max(0.) * unit;

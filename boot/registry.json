@@ -183,6 +183,10 @@
         "type": "sz",
         "data": "C:\\Users\\Default"
       },
+      "ProgramData": {
+        "type": "sz",
+        "data": "C:\\ProgramData"
+      },
       "APPDATA": {
         "type": "sz",
         "data": "C:\\Users\\Default\\AppData\\Roaming"

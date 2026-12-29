@@ -363,13 +363,54 @@ unsafe extern "system" fn label(
         _ => unsafe { DefWindowProcW(window, message, wparam, lparam) },
     }
 }
+unsafe fn check_auto_radio(window: Handle, parent: Handle) {
+    // WS_GROUP boundaries follow sibling order, regardless of control IDs.
+    let mut ids = [0u32; abi::WINDOW_CAPACITY];
+    if native(abi::ENUM_WINDOWS, ids.as_mut_ptr() as u64, ids.len() as u64, parent as u64) != 1 {
+        return;
+    }
+    let mut start = 0;
+    let mut found = false;
+    let mut end = ids.len();
+    for (index, &id) in ids.iter().enumerate() {
+        if id == 0 {
+            end = index;
+            break;
+        }
+        let Some(w) = (unsafe { window_record(id as Handle) }) else { continue };
+        if w.parent != parent {
+            continue;
+        }
+        if w.style & 0x20000 != 0 {
+            if found {
+                end = index;
+                break;
+            }
+            start = index;
+        }
+        found |= w.id == window;
+    }
+    if !found {
+        return;
+    }
+    for &id in &ids[start..end] {
+        let Some(w) = (unsafe { window_record(id as Handle) }) else { continue };
+        let class = unsafe { (&raw const CLASSES).cast::<Class>().add(w.class_index) };
+        if w.parent == parent && w.style & 0xf == 9
+            && unsafe { equal((*class).name.as_ptr(), BUTTON.as_ptr()) } {
+            unsafe { SendMessageW(w.id, 0xf1, usize::from(w.id == window), 0) };
+        }
+    }
+}
 unsafe fn clicked(window: Handle, _record: Window) {
     let Some(record) = (unsafe { window_record(window) }) else {
         return;
     };
     if record.style & 0x08000000 == 0 && record.parent != 0 {
         unsafe {
-            if matches!(record.style & 0xf, 3 | 6) {
+            if record.style & 0xf == 9 {
+                check_auto_radio(window, record.parent);
+            } else if matches!(record.style & 0xf, 3 | 6) {
                 let states = if record.style & 0xf == 6 { 3 } else { 2 };
                 change_window(window, |item| {
                     let next = ((item.state >> 8 & 3) + 1) % states;
@@ -549,9 +590,9 @@ unsafe fn paint_button(window: Handle, record: Window) {
             EndPaint(window, &paint);
             return;
         }
-        if matches!(record.style & 0xf, 2..=6) {
+        if matches!(record.style & 0xf, 2..=6 | 9) {
             let top = ((rect.bottom - 13) / 2).max(0);
-            if record.style & 0xf == 4 {
+            if matches!(record.style & 0xf, 4 | 9) {
                 paint_radio(dc, top, record);
             } else {
                 paint_check(dc, top, record);
@@ -681,7 +722,7 @@ unsafe extern "system" fn button(
     }
     match message {
         0x81 => {
-            if !matches!(record.style & 0xf, 0..=6 | 11 | 14 | 15) {
+            if !matches!(record.style & 0xf, 0..=6 | 9 | 11 | 14 | 15) {
                 unsafe { SetLastError(50) };
                 0
             } else {
@@ -696,7 +737,7 @@ unsafe extern "system" fn button(
                 | match record.style & 0xf {
                     0 | 14 => 0x20,
                     1 | 15 => 0x10,
-                    4 => 0x40,
+                    4 | 9 => 0x40,
                     _ => 0,
                 }
         }
@@ -840,7 +881,7 @@ unsafe extern "system" fn button(
             0
         }
         0xf4 => {
-            if matches!(wparam & 0xf, 0..=6 | 14 | 15) {
+            if matches!(wparam & 0xf, 0..=6 | 9 | 14 | 15) {
                 unsafe {
                     change_window(window, |item| {
                         item.style = (item.style & !0xf) | (wparam as u32 & 0xf)
@@ -875,7 +916,7 @@ unsafe extern "system" fn button(
         0xf1 => {
             let limit = match record.style & 0xf {
                 5 | 6 => 2,
-                2..=4 => 1,
+                2..=4 | 9 => 1,
                 _ => return 0,
             };
             if wparam <= limit {

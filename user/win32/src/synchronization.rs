@@ -261,6 +261,18 @@ unsafe fn ansi_name(name: *const u8, output: &mut [u16; 260]) -> Result<*const u
     Err(())
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn CreateWaitableTimerA(
+    attributes: *const c_void,
+    manual: i32,
+    name: *const u8,
+) -> Handle {
+    let mut output = [0u16; 260];
+    let Ok(name) = (unsafe { ansi_name(name, &mut output) }) else {
+        return 0;
+    };
+    unsafe { CreateWaitableTimerW(attributes, manual, name) }
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn CreateEventA(
     attributes: *const c_void,
     manual: i32,

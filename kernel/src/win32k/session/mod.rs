@@ -3020,6 +3020,7 @@ mod tests {
             }, &[]).unwrap();
             let back = child();
             let front = child();
+            assert_eq!(gui.child_at_point(parent, (5, 5), 0), Ok(back));
             gui.show(1, parent, 5).unwrap();
             gui.show(1, front, 5).unwrap();
             gui.raise_child(1, front).unwrap();
@@ -3673,6 +3674,16 @@ impl<'a> Session<'a> {
         let offset = self.surface_space(bytes, None)?;
         let id = self.id()?;
         self.z += 1;
+        // CreateWindowEx places a new child below existing siblings. Keep
+        // positive ranks for the bottom-up compositor walk. Each existing
+        // rank was at most the previous high-water mark.
+        if child {
+            for sibling in self.windows.iter_mut().flatten() {
+                if sibling.child && sibling.parent == create.parent as u32 {
+                    sibling.z += 1;
+                }
+            }
+        }
         let mut name = [0; 64];
         name[..title.len()].copy_from_slice(title);
         let window = Window {
@@ -3712,7 +3723,7 @@ impl<'a> Session<'a> {
             visible: false,
             enabled: create.style & 0x08000000 == 0,
             parent: if root { 0 } else { create.parent as u32 },
-            z: self.z,
+            z: if child { 1 } else { self.z },
             offset,
             bytes,
             paint_snapshot: None,
@@ -4149,6 +4160,7 @@ impl<'a> Session<'a> {
             self.caption_icons[icon as usize] = None;
         }
         self.windows[index] = None;
+        self.clipboard.remove_window(id);
         for hotkey in &mut self.hotkeys {
             if hotkey.is_some_and(|h| h.window == id && h.owner == owner) {
                 *hotkey = None;
