@@ -1,5 +1,5 @@
-//! D3D10/11 single-stream queries. Both boundaries resolve queued draws
-//! so End can publish a complete result immediately.
+//! D3D10/11 single-stream queries. Events follow the submission timeline.
+//! Measurements resolve both boundaries for exact counters and timing.
 use super::*;
 use crate::graphics_api::timing;
 
@@ -87,6 +87,7 @@ enum Status {
     New,
     Measuring(Counters),
     Ready(Counters),
+    Event(deados_softgl::stream::Fence),
     Timing(timing::Interval),
     Timestamp(u64),
     Interval(u64, bool),
@@ -233,10 +234,26 @@ pub(in super::super) unsafe extern "system" fn end_query(ctx: *mut Immediate, q:
         if !belongs(ctx, q) || (*ctx).state.predication.object.0 == q {
             return fault(ctx);
         }
+        if (*q).desc.kind == EVENT {
+            // Preserve a submitted color target for sampling or Present.
+            // An event observes ordering, never the contents of a plane.
+            flush_commands(ctx);
+            if reason((*ctx).device) != 0 {
+                return;
+            }
+            (*q).status = match crate::graphics_api::coverage::capture_fence() {
+                Ok(Some(fence)) => Status::Event(fence),
+                Ok(None) => Status::Ready(Counters::default()),
+                Err(()) => return fault(ctx),
+            };
+            return;
+        }
         resolve_draws(ctx);
+        if !crate::graphics_api::coverage::finish_streams() {
+            return fault(ctx);
+        }
         let current = (*ctx).counters;
         (*q).status = match (*q).status {
-            _ if (*q).desc.kind == EVENT => Status::Ready(Counters::default()),
             _ if (*q).desc.kind == TIMESTAMP => {
                 let Some(ticks) = timing::timestamp() else {
                     return fault(ctx);
@@ -297,6 +314,17 @@ pub(in super::super) unsafe extern "system" fn query_data(
             return failure;
         }
         match q.status {
+            Status::Event(fence) => {
+                match fence.wait(0) {
+                    Ok(deados_softgl::stream::Completion::Pending) => return 1, // S_FALSE
+                    Ok(_) if bytes != 0 => out.cast::<u32>().write_unaligned(1),
+                    Ok(_) => (),
+                    Err(()) => {
+                        fault(ctx);
+                        return reason(q.device);
+                    }
+                }
+            }
             Status::New | Status::Measuring(_) | Status::Timing(_) => return INVALID,
             _ if bytes == 0 => (),
             Status::Timestamp(ticks) => out.cast::<u64>().write_unaligned(ticks),

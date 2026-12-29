@@ -29,62 +29,74 @@ impl<'a> Program<'a> {
         let mut pos = 56;
         let mut count = 0;
         let mut paired = false;
-        let floating = matches!(p[pos + 1], 0x218077bd | 0x21807fbd);
+        let mut prefix = true;
+        let floating = matches!(p[pos + 1] & 0xffff, 0x77bd | 0x7fbd);
         while count < 8 && p[pos] != 0x00800001 {
             let op = &p[pos..];
-            if floating != matches!(op[1], 0x218077bd | 0x21807fbd) {
+            let lhs = op[2];
+            let reg = match lhs {
+                0x008d0180 => {
+                    prefix = false;
+                    0x21800000
+                }
+                0x008d01c0 if prefix && src.len() == 512 => 0x21c00000,
+                _ => return Err(Shader),
+            };
+            let field = op[1] & 0xffff;
+            if floating != matches!(field, 0x77bd | 0x7fbd) {
                 return Err(Shader);
             }
-            match op[..4] {
-                [0x00800040 | 0x00800041, 0x21807fbd, 0x008d0180, _] => pos += 4,
-                [0x00800040 | 0x00800041, 0x218077bd, 0x008d0180, 0x008d01c0] => {
-                    paired = true;
-                    pos += 4;
-                }
-                [0x00800008, 0x22800c21, 0x008d0180, 16] => {
-                    let k = op[7];
-                    let (hi, lo) = match (op[5], k) {
-                        (0x22800c21, _) => (0x22800c21, 0x21800c21),
-                        (0x22800421, 0x008d01c0) => {
-                            paired = true;
-                            (0x22800421, 0x21800421)
-                        }
-                        _ => return Err(Shader),
-                    };
-                    if op[4..20]
-                        != [
-                            0x00800041, hi, 0x008d0280, k, 0x00800009, 0x22800c21, 0x008d0280, 16,
-                            0x00800041, lo, 0x008d0180, k, 0x00800040, 0x21800421, 0x008d0180,
-                            0x008d0280,
-                        ]
-                    {
-                        return Err(Shader);
+            if op[..4] == [0x00800008, 0x22800c21, lhs, 16] {
+                let k = op[7];
+                let form = match (op[5], k) {
+                    (0x22800c21, _) => 0x0c21,
+                    (0x22800421, 0x008d01c0) if !prefix => {
+                        paired = true;
+                        0x0421
                     }
-                    pos += 20;
+                    _ => return Err(Shader),
+                };
+                if op[4..20]
+                    != [
+                        0x00800041,
+                        0x22800000 | form,
+                        0x008d0280,
+                        k,
+                        0x00800009,
+                        0x22800c21,
+                        0x008d0280,
+                        16,
+                        0x00800041,
+                        reg | form,
+                        lhs,
+                        k,
+                        0x00800040,
+                        reg | 0x0421,
+                        lhs,
+                        0x008d0280,
+                    ]
+                {
+                    return Err(Shader);
                 }
-                [
-                    0x00800005..=0x00800007 | 0x00800040,
-                    0x21800c21,
-                    0x008d0180,
-                    _,
-                ]
-                | [
-                    0x00800005..=0x00800007 | 0x00800040,
-                    0x21800421,
-                    0x008d0180,
-                    0x008d0100,
-                ]
-                | [0x00800008 | 0x00800009, 0x21800c21, 0x008d0180, 0..=31] => pos += 4,
-                [
-                    0x00800005..=0x00800007 | 0x00800040,
-                    0x21800421,
-                    0x008d0180,
-                    0x008d01c0,
-                ] => {
-                    paired = true;
-                    pos += 4;
+                pos += 20;
+            } else {
+                if op[1] != reg | field {
+                    return Err(Shader);
                 }
-                _ => return Err(Shader),
+                match (op[0], field, op[3]) {
+                    (0x00800040 | 0x00800041, 0x7fbd, _)
+                    | (0x00800005..=0x00800007 | 0x00800040, 0x0c21, _)
+                    | (0x00800005..=0x00800007 | 0x00800040, 0x0421, 0x008d0100)
+                    | (0x00800008 | 0x00800009, 0x0c21, 0..=31) => (),
+                    (0x00800040 | 0x00800041, 0x77bd, 0x008d01c0)
+                    | (0x00800005..=0x00800007 | 0x00800040, 0x0421, 0x008d01c0)
+                        if !prefix =>
+                    {
+                        paired = true
+                    }
+                    _ => return Err(Shader),
+                }
+                pos += 4;
             }
             count += 1;
         }
@@ -108,13 +120,23 @@ impl<'a> Program<'a> {
     pub(super) fn run(&self, x: u32, y: u32) -> u32 {
         let i = (y.min(15) * 16 + x.min(15)) as usize * (self.src.len() / 256);
         let mut value = self.src[i];
+        let mut second = if self.src.len() == 512 {
+            self.src[i + 1]
+        } else {
+            0
+        };
         let mut high = 0u32;
         for op in self.code.chunks_exact(4) {
-            let lhs = if op[2] == 0x008d0280 { high } else { value };
-            let rhs = match (op[1], op[3]) {
-                (0x21800421, 0x008d0100) => self.base + 16 * y + x,
-                (0x21800421 | 0x22800421 | 0x218077bd, 0x008d01c0) => self.src[i + 1],
-                (0x21800421, _) => high,
+            let lhs = match op[2] {
+                0x008d0280 => high,
+                0x008d01c0 => second,
+                _ => value,
+            };
+            let field = op[1] & 0xffff;
+            let rhs = match (field, op[3]) {
+                (0x0421, 0x008d0100) => self.base + 16 * y + x,
+                (0x0421 | 0x77bd, 0x008d01c0) => second,
+                (0x0421, _) => high,
                 (_, v) => v,
             };
             let result = match op[0] & 127 {
@@ -123,7 +145,7 @@ impl<'a> Program<'a> {
                 7 => lhs ^ rhs,
                 8 => lhs >> rhs,
                 9 => lhs << rhs,
-                64 | 65 if matches!(op[1], 0x218077bd | 0x21807fbd) => {
+                64 | 65 if matches!(field, 0x77bd | 0x7fbd) => {
                     let a = f32::from_bits(lhs);
                     let b = f32::from_bits(rhs);
                     if op[0] == 0x00800040 {
@@ -136,10 +158,10 @@ impl<'a> Program<'a> {
                 65 => (lhs & 65535).wrapping_mul(rhs),
                 _ => unreachable!(),
             };
-            if matches!(op[1], 0x22800c21 | 0x22800421) {
-                high = result;
-            } else {
-                value = result;
+            match op[1] >> 16 {
+                0x2280 => high = result,
+                0x21c0 => second = result,
+                _ => value = result,
             }
         }
         value

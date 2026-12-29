@@ -5,7 +5,7 @@ mod draw;
 pub(super) use draw::draw;
 
 pub(super) struct Layout {
-    rows: PixelRows,
+    pub(super) rows: PixelRows,
     bytes: usize,
     datum: usize,
     format: u32,

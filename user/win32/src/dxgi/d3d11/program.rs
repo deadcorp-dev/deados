@@ -2873,6 +2873,52 @@ impl Program {
         self.affine_instruction(op, vertices, constants)
     }
 
+    /// Exact position and varying passthrough. The pixel shader either
+    /// copies RGBA or samples a 2D view at the varying's unmodified XY.
+    pub fn stream_inputs(&self, ps: &Self) -> Option<(usize, usize)> {
+        let copy = |program: &Self, slot| {
+            let ins = program.output_instruction(slot)?;
+            let src = ins.src[0];
+            (ins.op == 54 && src.kind == 1 && src.modifier == Modifier::None && src.swizzle == 0xe4)
+                .then_some(src.index as usize)
+        };
+        if self.code.len() != 2
+            || ps.code.len() != 1
+            || ps.pixel_position.is_some()
+            || self.buffers != 0
+            || self.textures != 0
+            || ps.buffers != 0
+            || self.outputs.layer.is_some()
+            || self.outputs.viewport.is_some()
+            || !ps.perspective_inputs_only()
+        {
+            return None;
+        }
+        let varying = if ps.textures == 0 {
+            copy(ps, 0)?
+        } else {
+            // Frame::new validates the output, offsets and sampler via
+            // texture_draw. Here also require the exact input mapping.
+            let sample = &ps.code[0];
+            let uv = sample.src[0];
+            if sample.op != 69
+                || uv.kind != 1
+                || uv.modifier != Modifier::None
+                || uv.swizzle & 15 != 4
+                || ps.texture_kind(sample.resource as usize) != TextureKind::Flat
+            {
+                return None;
+            }
+            uv.index as usize
+        };
+        if varying == self.position {
+            return None;
+        }
+        let position = copy(self, self.position)?;
+        let color = copy(self, varying)?;
+        (position != color).then_some((position, color))
+    }
+
     /// Independent writes to color registers can be rendered in separate
     /// passes. Reject control flow, temporaries and partial or repeated
     /// writes rather than treating an intermediate value as a final color.

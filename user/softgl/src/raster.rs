@@ -489,7 +489,7 @@ impl Surface {
         depth: f32,
         stencil: i32,
     ) {
-        if c.flags & DISCARD != 0 {
+        if c.flags & DISCARD != 0 || c.queries.discard_render() {
             return;
         }
         if !self.offscreen() && self.device_clear(c, mask, only, color, depth, stencil) {
@@ -1251,8 +1251,7 @@ impl Surface {
                         let row_base = y * width;
                         let e0: [f32; 3] = core::array::from_fn(|i| {
                             let p = edges[i].0.p;
-                            dx[i] * (xs.start as f32 + 0.5 - p[0])
-                                + dy[i] * (y as f32 + 0.5 - p[1])
+                            dx[i] * (xs.start as f32 + 0.5 - p[0]) + dy[i] * (y as f32 + 0.5 - p[1])
                         });
                         let Some((lo, hi)) = clamp_span(e0) else {
                             continue;
@@ -1508,8 +1507,7 @@ impl Surface {
                         let row_base = y * width;
                         let e0: [f32; 3] = core::array::from_fn(|i| {
                             let p = edges[i].0.p;
-                            dx[i] * (xs.start as f32 + 0.5 - p[0])
-                                + dy[i] * (y as f32 + 0.5 - p[1])
+                            dx[i] * (xs.start as f32 + 0.5 - p[0]) + dy[i] * (y as f32 + 0.5 - p[1])
                         });
                         let Some((lo, hi)) = clamp_span(e0) else {
                             continue;
@@ -1553,15 +1551,13 @@ impl Surface {
                                         let pm = pass.movemask();
                                         if pm == 0xf {
                                             if depth_write {
-                                                self.depth[at..at + 4]
-                                                    .copy_from_slice(&d4.array());
+                                                self.depth[at..at + 4].copy_from_slice(&d4.array());
                                             }
                                             self.pixels[at..at + 4].copy_from_slice(&packed4);
                                         } else if pm != 0 {
                                             if depth_write {
                                                 let nz = F4::blend_mask(pass, d4, old_z);
-                                                self.depth[at..at + 4]
-                                                    .copy_from_slice(&nz.array());
+                                                self.depth[at..at + 4].copy_from_slice(&nz.array());
                                             }
                                             let old_px = [
                                                 self.pixels[at],

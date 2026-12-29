@@ -515,6 +515,9 @@ pub const LAB_PROJECT_TRUNC_SCENE: u32 = 16;
 /// 16 by 16 words with a row pitch of 64 words.
 pub const LAB_WORDS_TAG: u64 = 11 << 48;
 pub const LAB_WORDS_SCENE: u32 = 13;
+/// A contiguous prefix may update B in place before A consumes it.
+/// The prefix reads only immediates or the dispatch index as its RHS.
+pub const WORD_WRITE_SECOND: u32 = 1 << 10;
 #[derive(Clone, Copy)]
 #[repr(C)]
 pub struct LabWords {
@@ -524,6 +527,83 @@ pub struct LabWords {
     /// Bit 8 selects dispatch X for integer operations only.
     pub operations: [[u32; 2]; 8],
     pub values: [u32; 256],
+}
+
+impl LabWords {
+    /// Validate the complete instruction stream before either GPU encoder
+    /// uses it. Bits 8 and 9 are mutually exclusive RHS selectors.
+    pub fn program(base: u32, operations: &[[u32; 2]; 8], paired: bool) -> Option<&[[u32; 2]]> {
+        Self::validate_program(base, operations, paired, false)
+    }
+
+    /// VirGL also handles integer extrema, dispatch-index products,
+    /// signed right shifts, variable shifts and integer comparisons.
+    /// Gen6 rejects these.
+    pub fn virgl_program(
+        base: u32,
+        operations: &[[u32; 2]; 8],
+        paired: bool,
+    ) -> Option<&[[u32; 2]]> {
+        Self::validate_program(base, operations, paired, true)
+    }
+
+    fn validate_program(
+        base: u32,
+        operations: &[[u32; 2]; 8],
+        paired: bool,
+        virgl: bool,
+    ) -> Option<&[[u32; 2]]> {
+        let n = operations.iter().position(|v| *v == [0, 0]).unwrap_or(8);
+        if n == 0
+            || operations[n..].iter().any(|v| *v != [0, 0])
+            || base % 256 != 0
+            || base >= 1 << 20
+        {
+            return None;
+        }
+        let ops = &operations[..n];
+        let floating = ops[0][0] & 128;
+        let mut prefix = true;
+        let mut reads_second = false;
+        for &[kind, value] in ops {
+            if kind & WORD_WRITE_SECOND != 0 {
+                if !prefix || !paired || kind & 512 != 0 {
+                    return None;
+                }
+            } else {
+                prefix = false;
+            }
+            reads_second |= kind & 512 != 0;
+            if kind & 128 != floating {
+                return None;
+            }
+            match kind & !WORD_WRITE_SECOND {
+                128 | 184 if Self::float_operand(value) => (),
+                640 | 696 if value == 0 => (),
+                1 | 30 | 60 | 82 | 87 => (),
+                32..=34 | 36 | 37 | 39 | 79 | 80 | 83 | 84 if virgl => (),
+                288..=290 | 295 | 335 | 336 | 544..=546 | 551 | 591 | 592
+                    if virgl && value == 0 =>
+                {
+                    ()
+                }
+                42 if virgl && value < 32 => (),
+                292 | 293 | 297 | 298 | 338..=341 | 548 | 549 | 553 | 554 | 595..=597
+                    if virgl && value == 0 =>
+                {
+                    ()
+                }
+                41 | 85 if value < 32 => (),
+                257 | 286 | 316 | 343 | 513 | 542 | 572 | 594 | 599 if value == 0 => (),
+                _ => return None,
+            }
+        }
+        (reads_second == paired).then_some(ops)
+    }
+
+    pub fn float_operand(bits: u32) -> bool {
+        bits & 0x7fff_ffff == 0 || matches!((bits >> 23) & 255, 1..=254)
+    }
 }
 const _: () = {
     assert!(size_of::<LabWords>() == 1092 && align_of::<LabWords>() == 4);
@@ -1744,10 +1824,81 @@ pub mod graphics {
     // Stage an optional last packet and publish to an unobstructed client.
     pub const PRESENT_TARGET: u64 = 38;
     // Private synchronous word transforms. Query availability with no
-    // arguments. Submit a LabWordPair pointer, output pointer (both as
+    // arguments. [WORD_WRITE_SECOND] queries instruction encoding
+    // support independently of device availability for both backends.
+    // Submit a LabWordPair pointer, output pointer (both as
     // low/high DWORDs), and whether the second input is used. Success
     // writes 256 DWORDs and returns a nonzero completion sequence.
     pub const COMPUTE_WORDS: u64 = 50;
+    /// Immutable process-owned uint streams. Create from a dense upload
+    /// or a previous stream, consume as vertices or read at CPU visibility.
+    pub const WORD_STREAM: u64 = 51;
+    pub const STREAM_WORDS: u32 = 65536;
+    pub const STREAM_VERTICES: u32 = 8192;
+    /// RUN with a resident source and READ accept an optional final
+    /// source word offset. Without it, the full extent must match.
+    /// Instead of that offset, a two-word [start, length] suffix
+    /// transforms a subset of a full resident source. Lane numbers
+    /// start at zero there. Preserve all words outside the subset.
+    /// A three-word RUN suffix [first, second handle, second offset]
+    /// combines two resident ranges of the dispatch length. The
+    /// program uses the same paired instructions as LabWordPair.
+    /// A zero primary handle uses the upload pointer and first=0.
+    /// [first, 0, lo, hi] supplies another upload of count words.
+    /// [0, 1, 0, 0] uses the first upload for both columns.
+    pub const STREAM_RUN: u32 = 1;
+    pub const STREAM_READ: u32 = 2;
+    pub const STREAM_RELEASE: u32 = 3;
+    pub const STREAM_DRAW: u32 = 4;
+    pub const STREAM_WAIT: u32 = 5;
+    /// [source, first word, width, height, destination or zero] ->
+    /// one-level RGBA8 texture. A nonzero destination must be a live
+    /// stream image of exactly the same shape. An optional [x, y]
+    /// suffix updates a contained rectangle in an existing image.
+    /// Optional final layout word gives the row pitch in pixels.
+    /// Its high bit selects BGRA byte order. Omission means tight RGBA.
+    pub const STREAM_IMAGE: u32 = 6;
+    pub const STREAM_BGRA: u32 = 1 << 31;
+    /// Capture the last accepted frame batch. Zero means already complete.
+    pub const STREAM_FENCE: u32 = 7;
+    /// [ticket, timeout_ns_lo, timeout_ns_hi]. Returns 0 on timeout, 1
+    /// for a completed batch or 2 after waking on completion.
+    pub const STREAM_POLL: u32 = 8;
+    /// [source, first, count, destination offset, length, data_lo, data_hi]
+    /// writes a new generation of a word view with a replaced interval.
+    pub const STREAM_PATCH: u32 = 9;
+    /// Like PATCH with a resident donor handle and word offset in place
+    /// of the data pointer. Both source generations remain immutable.
+    /// An optional trailing [ops_lo, ops_hi] applies the RUN program
+    /// to the donor interval with lane zero at the donor offset.
+    /// Following the program pointer, [second handle, second offset]
+    /// supplies a second resident input covering exactly that length.
+    pub const STREAM_COPY: u32 = 10;
+    /// Optional STREAM_DRAW suffix: position handle, first word, mode.
+    /// An indexed draw adds an index handle, first element and byte width.
+    /// An optional final pair bounds indexed fetches by exclusive
+    /// position and varying word ends in the underlying allocations.
+    /// Winding names refer to D3D clip coordinates before viewport inversion.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    #[repr(u32)]
+    pub enum StreamClip {
+        Gl = 0,
+        D3d = 1,
+        D3dCullClockwise = 2,
+        D3dCullCounterclockwise = 3,
+    }
+
+    impl StreamClip {
+        pub fn decode(mode: u32) -> Option<Self> {
+            Some(match mode {
+                0 => Self::Gl,
+                1 => Self::D3d,
+                2 => Self::D3dCullClockwise,
+                3 => Self::D3dCullCounterclockwise,
+                _ => return None,
+            })
+        }
+    }
     pub const TRIANGLE_SIDE: usize = 512;
     pub const TRIANGLE_VERTICES: usize = 3072;
     // Optional lit group table: exclusive vertex end and ten vec4s
@@ -1819,6 +1970,12 @@ pub mod graphics {
         pub const DIRECTIONAL_LIGHTS: u32 = 11;
         /// LIMITS [FLOAT_LIGHTING] adds unquantized TRIANGLES_LIT colors.
         pub const FLOAT_LIGHTING: u32 = 12;
+        /// After CREATE_SURFACE, LIMITS [SURFACE_SAMPLING] allows a draw
+        /// to sample a different live color surface of the same process.
+        pub const SURFACE_SAMPLING: u32 = 13;
+        /// Only in STATE texture fields. The low 31 bits name the source
+        /// surface. This borrow cannot be uploaded to or released as a texture.
+        pub const SURFACE_VIEW: u32 = 1 << 31;
         pub const MIRROR_ONCE: u32 = 1;
         pub const LEGACY_CLAMP: u32 = 2;
         /// ADDRESS_MODES bit for per-unit limits and distinct border
@@ -1902,7 +2059,8 @@ pub mod graphics {
         pub const READ: u64 = 46;
         pub const WRITE: u64 = 47;
         /// [surface, window]. Copies color to the window's unobstructed
-        /// client area, which must have the surface's size. Busy leaves
+        /// client area, which must have the surface's size. STATUS_RETRY
+        /// means a desktop publication must complete first. Busy leaves
         /// the caller to read and present this frame; Unsupported means
         /// the display never presents frames.
         pub const PRESENT: u64 = 48;

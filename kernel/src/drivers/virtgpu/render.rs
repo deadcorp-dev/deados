@@ -148,6 +148,15 @@ impl Renderer {
         })
     }
 
+    pub(super) fn last_handle(&self) -> u32 {
+        self.geometry.last_handle().max(self.images.last_handle())
+    }
+
+    pub(super) fn resume_after(&mut self, serial: u32) {
+        self.geometry.resume_after(serial);
+        self.images.resume_after(serial);
+    }
+
     pub(super) fn release(self, memory: &mut PhysicalMemory<'_>) {
         let before = memory.statistics().free_pages;
         Pool::release(memory, self.geometry.into_storage().0);
@@ -994,6 +1003,10 @@ impl Renderer {
         Ok(())
     }
 
+    pub(super) fn frame_color_ready(&self, dst: Region) -> bool {
+        Snapshot::resource(dst) == SecondColor || self.snapshot.is_some()
+    }
+
     /// Reserve once, on the first frame that cannot use the secondary
     /// draw target. The screen extent is fixed for the device lifetime.
     pub(super) fn reserve_snapshot(
@@ -1002,7 +1015,7 @@ impl Renderer {
         dst: Region,
         screen: Region,
     ) -> Result<Option<(Snapshot, Pages)>, Error> {
-        if Snapshot::resource(dst) == SecondColor || self.snapshot.is_some() {
+        if self.frame_color_ready(dst) {
             return Ok(None);
         }
         let extent = Snapshot::for_screen(screen);
@@ -1038,10 +1051,14 @@ impl Renderer {
         )?;
         queue.profile.record(Stage::SwapBlit, start);
         Self::flush_swap(queue, dst, screen)?;
-        self.front = 1;
-        self.masked += u64::from(mask.is_some());
-        self.presents += 1;
+        self.displayed_frame(mask.is_some());
         Ok(())
+    }
+
+    pub(super) fn displayed_frame(&mut self, masked: bool) {
+        self.front = 1;
+        self.masked += u64::from(masked);
+        self.presents += 1;
     }
 
     fn flush_swap(queue: &mut Queue, dst: Region, screen: Region) -> Result<(), &'static str> {
@@ -1091,6 +1108,10 @@ impl Renderer {
             m.erased += u64::from(motion.erased_pixels());
             Ok(())
         })
+    }
+
+    pub(super) fn idle(&self) -> bool {
+        self.frames.is_empty() && self.motion.queue.is_empty()
     }
 
     pub(super) fn service(&mut self, queue: &mut Queue, drain: bool) -> Result<(), &'static str> {

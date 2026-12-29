@@ -8,7 +8,52 @@ pub(in crate::dxgi) struct Chain {
     factory: This,
     device: *mut Device,
     desc: ChainDesc,
-    back: *mut Resource,
+    buffers: Buffers,
+    presents: u32,
+}
+
+const LIMIT: usize = 3;
+
+// DXGI_SWAP_EFFECT_DISCARD exposes only buffer zero. Keep that resource
+// identity stable for cached RTVs and move the private storage instead.
+struct Buffers {
+    slots: [*mut Resource; LIMIT],
+    next: usize,
+}
+
+impl Drop for Buffers {
+    fn drop(&mut self) {
+        for &buffer in &self.slots {
+            if !buffer.is_null() {
+                // Each successfully allocated slot owns one reference.
+                unsafe { release(buffer) };
+            }
+        }
+    }
+}
+
+impl Buffers {
+    unsafe fn create(device: *mut Device, desc: &mut ChainDesc) -> Result<Self, i32> {
+        let mut buffers = Self {
+            slots: [ptr::null_mut(); LIMIT],
+            next: 1,
+        };
+        for slot in &mut buffers.slots[..desc.count as usize] {
+            *slot = unsafe { back_buffer(device, desc)? };
+        }
+        Ok(buffers)
+    }
+
+    unsafe fn advance(&mut self, count: u32) {
+        if count > 1 {
+            unsafe { Resource::rotate(self.slots[0], self.slots[self.next]) };
+            self.next = if self.next + 1 == count as usize {
+                1
+            } else {
+                self.next + 1
+            };
+        }
+    }
 }
 
 impl Interface for Chain {
@@ -20,7 +65,7 @@ impl Interface for Chain {
     }
     unsafe fn destroy(this: *mut Self) {
         unsafe {
-            release((*this).back);
+            ptr::drop_in_place(&raw mut (*this).buffers);
             super::super::release((*this).factory);
             dealloc(this.cast(), Layout::new::<Self>());
         }
@@ -84,7 +129,7 @@ pub(in crate::dxgi) unsafe fn create_swap(
             || sd.samples != 1
             || sd.quality != 0
             || sd.flags != 0
-            || sd.count != 1
+            || sd.count > LIMIT as u32
             || sd.usage != 0x20
             || !matches!(sd.format, BGRA | RGBA)
             || sd.scan != 0
@@ -92,7 +137,7 @@ pub(in crate::dxgi) unsafe fn create_swap(
         {
             return UNSUPPORTED;
         }
-        let back = match back_buffer(d, &mut sd) {
+        let buffers = match Buffers::create(d, &mut sd) {
             Ok(r) => r,
             Err(hr) => return hr,
         };
@@ -103,10 +148,10 @@ pub(in crate::dxgi) unsafe fn create_swap(
             factory,
             device: d,
             desc: sd,
-            back,
+            buffers,
+            presents: 0,
         });
         if chain.is_null() {
-            release(back);
             return MEMORY;
         }
         super::super::add(factory);
@@ -143,7 +188,7 @@ pub(super) unsafe extern "system" fn get_buffer(
         }
         return INVALID;
     }
-    unsafe { query((*c).back, id, out) }
+    unsafe { query((*c).buffers.slots[0], id, out) }
 }
 pub(super) unsafe extern "system" fn swap_desc(c: *mut Chain, out: *mut ChainDesc) -> i32 {
     if out.is_null() {
@@ -163,11 +208,11 @@ pub(super) unsafe extern "system" fn resize(
     format: u32,
     flags: u32,
 ) -> i32 {
-    if count > 1 || !matches!(format, 0 | BGRA | RGBA) || flags != 0 {
+    if count > LIMIT as u32 || !matches!(format, 0 | BGRA | RGBA) || flags != 0 {
         return UNSUPPORTED;
     }
     unsafe {
-        let old = (*c).back;
+        let old = (*c).buffers.slots[0];
         // An internal copy pin must not look like a live application view.
         // Preserve the old pixels in case allocation of the replacement fails.
         let ctx = &raw mut (*(*c).device).context;
@@ -179,24 +224,35 @@ pub(super) unsafe extern "system" fn resize(
             return INVALID;
         }
         let mut sd = (*c).desc;
+        if count != 0 {
+            sd.count = count;
+        }
         if format != 0 {
             sd.format = format;
         }
         sd.width = width;
         sd.height = height;
-        let new = match back_buffer((*c).device, &mut sd) {
+        let new = match Buffers::create((*c).device, &mut sd) {
             Ok(r) => r,
             Err(hr) => return hr,
         };
         (*c).desc = sd;
-        (*c).back = new;
-        release(old);
+        (*c).buffers = new;
     }
     0
 }
 
+pub(super) unsafe extern "system" fn present_count(c: *mut Chain, out: *mut u32) -> i32 {
+    if out.is_null() {
+        return INVALID;
+    }
+    unsafe { out.write((*c).presents) };
+    0
+}
+
 pub(super) unsafe extern "system" fn present(c: *mut Chain, interval: u32, flags: u32) -> i32 {
-    if interval != 0 || flags != 0 {
+    const TEST: u32 = 1;
+    if interval != 0 || flags & !TEST != 0 {
         return UNSUPPORTED;
     }
     let hr = unsafe { reason((*c).device) };
@@ -210,12 +266,30 @@ pub(super) unsafe extern "system" fn present(c: *mut Chain, interval: u32, flags
     if w == 0 || h == 0 {
         return 0x087a0001;
     } // DXGI_STATUS_OCCLUDED
+    // A status probe must not submit or discard pending draws, even
+    // when an event has already submitted the back buffer to the GPU.
+    if flags & TEST != 0 {
+        return 0;
+    }
     unsafe {
         let ctx = &raw mut (*(*c).device).context;
+        let back = (*c).buffers.slots[0];
         if (w, h) == (sd.width, sd.height)
             && let Ok(window) = u32::try_from(sd.window)
-            && (*ctx).batch.present(&(*ctx).state, (*c).back, window)
+            && (*ctx).batch.present(&(*ctx).state, back, window)
         {
+            if sd.count > 1 {
+                if !(*ctx).batch.discard_presented(&(*ctx).state, back) {
+                    // Depth and stencil may still be observable after discard.
+                    resolve_draws(ctx);
+                    let hr = reason((*c).device);
+                    if hr != 0 {
+                        return hr;
+                    }
+                }
+                (*c).buffers.advance(sd.count);
+            }
+            (*c).presents = (*c).presents.wrapping_add(1);
             return 0;
         }
         resolve_draws(ctx);
@@ -224,11 +298,18 @@ pub(super) unsafe extern "system" fn present(c: *mut Chain, interval: u32, flags
             return hr;
         }
     }
-    present_pixels(
+    let hr = present_pixels(
         sd.window,
         (w, h),
         (sd.width, sd.height),
         sd.format,
-        unsafe { (*(*c).back).pixels() },
-    )
+        unsafe { (*(*c).buffers.slots[0]).pixels() },
+    );
+    if hr == 0 {
+        unsafe {
+            (*c).buffers.advance(sd.count);
+            (*c).presents = (*c).presents.wrapping_add(1);
+        }
+    }
+    hr
 }

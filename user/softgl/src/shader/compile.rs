@@ -69,6 +69,7 @@ fn ty(name: &str, version: u16) -> Option<u32> {
         "usamplerBuffer" if version >= 140 => UTEX_BUFFER,
         "ivec4" => IVEC4,
         "uvec4" if version >= 130 => UVEC4,
+        "sampler2DRect" => TEX_RECT,
         "sampler1D" => TEX_1D,
         "sampler2D" => TEX,
         "sampler2DMS" => TEX_MS,
@@ -168,6 +169,9 @@ impl<'a> Parser<'a> {
         Ok(n)
     }
     fn alloc(&mut self, ty: u32, array: usize) -> Result<Value> {
+        if ty == TEX_RECT && self.version < 140 {
+            return Err("sampler2DRect requires GLSL 1.40");
+        }
         if ty == TEX_MS && !self.texture_multisample {
             return Err("sampler2DMS requires GLSL 1.50 or ARB_texture_multisample");
         }
@@ -1111,6 +1115,8 @@ impl<'a> Parser<'a> {
                         self.emit(Op::SizeBuffer(dst.at, s.at))?;
                         return Ok(dst);
                     }
+                    ("texelFetch", [s, xy]) if s.ty == TEX_RECT && xy.ty == IVEC2 => FetchRect,
+                    ("textureSize", [s]) if s.ty == TEX_RECT => SizeRect,
                     ("texelFetch", [s, x, i]) if s.ty == TEX_1D && x.ty == INT && i.ty == INT => {
                         Fetch1D
                     }
@@ -1135,6 +1141,9 @@ impl<'a> Parser<'a> {
                     scalar: true,
                 }
             }
+            "texture" if self.version >= 140 && args.first().is_some_and(|s| s.ty == TEX_RECT) => {
+                TexRect
+            }
             "texture" if self.version >= 130 && args.first().is_some_and(|s| s.ty == TEX_1D) => {
                 Tex1D
             }
@@ -1151,7 +1160,7 @@ impl<'a> Parser<'a> {
         };
         let count = match f {
             Clamp | Mix | Fetch1D | Fetch { .. } => 3,
-            Size1D | Size { ms: false } => 2,
+            Size1D | Size { ms: false } | TexRect | FetchRect => 2,
             Dot
             | Cross
             | Reflect
@@ -1171,6 +1180,7 @@ impl<'a> Parser<'a> {
             return Err("wrong number of arguments");
         }
         let sampler = match f {
+            TexRect => Some((TEX_RECT, VEC2)),
             Tex1D => Some((TEX_1D, FLOAT)),
             Tex => Some((TEX, VEC2)),
             Shadow { projected, .. } => Some((SHADOW, if projected { VEC4 } else { VEC3 })),
@@ -1196,9 +1206,9 @@ impl<'a> Parser<'a> {
         let n = args[0].width();
         let t = match f {
             Shadow { scalar: true, .. } => FLOAT,
-            Tex | Tex1D | Shadow { .. } | Fetch1D | Fetch { .. } => VEC4,
+            Tex | Tex1D | TexRect | FetchRect | Shadow { .. } | Fetch1D | Fetch { .. } => VEC4,
             Size1D => INT,
-            Size { .. } => IVEC2,
+            SizeRect | Size { .. } => IVEC2,
             Dot | Length => FLOAT,
             Any | All => BOOL,
             Step => args[1].ty,

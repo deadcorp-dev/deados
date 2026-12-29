@@ -2,6 +2,7 @@
 //! and render target. All payload registers and send descriptors are fixed.
 mod float;
 use super::{Batch, Probe, SAMPLER, START, TEXELS, TEXTURE, positions};
+use deados_abi::{LabWords, WORD_WRITE_SECOND};
 
 pub(super) const PROGRAM: u32 = 0x300;
 const _: () = assert!(TEXELS + 16 * 16 * 8 <= 4096);
@@ -37,35 +38,8 @@ impl<'a> Batch<'a> {
         // against the same clamped fetch and discarded on unpack.
         const TRI: [[i32; 2]; 3] = [[0, 0], [32 * 256, 0], [0, 32 * 256]];
         let mut batch = Self::raster(&TRI)?;
-        let n = operations.iter().position(|v| *v == [0, 0]).unwrap_or(8);
-        if n == 0
-            || operations[n..].iter().any(|v| *v != [0, 0])
-            || base % 256 != 0
-            || base >= 1 << 20
-        {
-            return None;
-        }
-        let ops = &operations[..n];
-        if ops.iter().any(|op| op[0] & 512 != 0) != second.is_some() {
-            return None;
-        }
-        // Bit 7 distinguishes float ADD from the zero terminator.
-        // Never allow an integer step to forge a floating-point operand.
+        let ops = LabWords::program(base, operations, second.is_some())?;
         let floating = ops[0][0] & 128 != 0;
-        for &[kind, value] in ops {
-            if floating != (kind & 128 != 0) {
-                return None;
-            }
-            match kind {
-                128 | 184 => (),
-                640 | 696 if value == 0 => (),
-                1 | 30 | 60 | 82 | 87 => (),
-                41 | 85 if value < 32 => (),
-                257 | 286 | 316 | 343 if value == 0 => (),
-                513 | 542 | 572 | 594 | 599 if value == 0 => (),
-                _ => return None,
-            }
-        }
         batch.texels = Some((values, false));
         let map = Map {
             base,
@@ -97,16 +71,23 @@ impl Map<'_> {
     }
 
     fn evaluate(self, index: usize, thread: u32) -> Option<u32> {
-        let mut v = self.values[index];
+        let mut value = self.values[index];
+        let mut second = self.second.map_or(0, |v| v[index]);
         for &[kind, k] in self.ops {
             let rhs = if kind & 512 != 0 {
-                self.second.unwrap()[index]
+                second
             } else if kind & 256 != 0 {
                 self.base + thread
             } else {
                 k
             };
-            v = match kind & 255 {
+            let dst = if kind & WORD_WRITE_SECOND != 0 {
+                &mut second
+            } else {
+                &mut value
+            };
+            let v = *dst;
+            *dst = match kind & 255 {
                 1 => v & rhs,
                 30 => v.wrapping_add(rhs),
                 41 => v << rhs,
@@ -118,7 +99,7 @@ impl Map<'_> {
                 _ => unreachable!(),
             };
         }
-        Some(v)
+        Some(value)
     }
 
     pub(super) fn emit(self, probe: &mut Probe) {
@@ -154,6 +135,13 @@ impl Map<'_> {
         instruction([0x00800040, 0x20807fbe, 0x008d00c0, 0x3d000000]);
         instruction([0x02800031, 0x21800cdd, 0x40, 0x08820001]);
         for &[kind, k] in self.ops {
+            // Align1 GRF numbers in Dst.RegNum and Src0.RegNum. The
+            // sampler returns SIMD16 columns in g12:g13 and g14:g15.
+            let (reg, lhs) = if kind & WORD_WRITE_SECOND != 0 {
+                (0x21c00000, 0x008d01c0)
+            } else {
+                (0x21800000, 0x008d0180)
+            };
             if kind & 128 != 0 {
                 // SNB PRM vol. 4 part 2. Interpret the sampled dwords
                 // as F without converting them. Keep even register pairs
@@ -164,20 +152,20 @@ impl Map<'_> {
                     0x00800041
                 };
                 let (dest, src) = if kind & 512 != 0 {
-                    (0x218077bd, 0x008d01c0)
+                    (reg | 0x77bd, 0x008d01c0)
                 } else {
-                    (0x21807fbd, k)
+                    (reg | 0x7fbd, k)
                 };
-                instruction([opcode, dest, 0x008d0180, src]);
+                instruction([opcode, dest, lhs, src]);
                 continue;
             }
-            let (field, src) = match kind >> 8 {
+            let (field, src) = match (kind >> 8) & 3 {
                 0 => (0x0c21, k),
                 1 => (0x0421, 0x008d0100),
                 2 => (0x0421, 0x008d01c0),
                 _ => unreachable!(),
             };
-            let dest = 0x21800000 | field;
+            let dest = reg | field;
             let opcode = match kind & 255 {
                 1 => 5,
                 30 => 64,
@@ -188,16 +176,16 @@ impl Map<'_> {
                 82 => {
                     // SNB PRM vol. 4 part 2, 8.3.31. UD MUL uses only the low
                     // half of src0. Restore the upper partial product modulo 2^32.
-                    instruction([0x00800008, 0x22800c21, 0x008d0180, 16]);
+                    instruction([0x00800008, 0x22800c21, lhs, 16]);
                     instruction([0x00800041, 0x22800000 | field, 0x008d0280, src]);
                     instruction([0x00800009, 0x22800c21, 0x008d0280, 16]);
-                    instruction([0x00800041, dest, 0x008d0180, src]);
-                    instruction([0x00800040, 0x21800421, 0x008d0180, 0x008d0280]);
+                    instruction([0x00800041, dest, lhs, src]);
+                    instruction([0x00800040, reg | 0x0421, lhs, 0x008d0280]);
                     continue;
                 }
                 _ => unreachable!(),
             };
-            instruction([0x00800000 | opcode, dest, 0x008d0180, src]);
+            instruction([0x00800000 | opcode, dest, lhs, src]);
         }
         // Only R is stored. Initialize the other message components too.
         instruction([0x00800001, 0x20400022, 0x008d0180, 0]);

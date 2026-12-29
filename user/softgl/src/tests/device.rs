@@ -46,6 +46,7 @@ fn next() -> Option<u32> {
 }
 
 static API: FrameApi = FrameApi {
+    surface_sampling: || false,
     color_border: || true,
     color_product: || true,
     texture_pair: || true,
@@ -262,6 +263,39 @@ fn fence_submits_before_publication_and_keeps_device_planes() {
     c.delete_sync(third);
     assert!(c.fences.is_empty());
     assert!(take().is_empty());
+}
+
+#[test]
+fn asynchronous_fences_poll_timeout_retire_and_fail_closed() {
+    use crate::stream::Fence;
+    use deados_abi::graphics as op;
+    let _serial = begin();
+    fn driver(words: &[u32]) -> Option<u32> {
+        match *words {
+            [op::STREAM_FENCE] => Some(91),
+            [op::STREAM_POLL, 91, 0, 0] => Some(0),
+            [op::STREAM_POLL, 91, 3, 1] => Some(2),
+            [op::STREAM_POLL, 91, 10, 0] => None,
+            _ => panic!("unexpected fence request"),
+        }
+    }
+    let (mut c, _) = target();
+    let a = c.fence_sync_with(0x9117, 0, || Fence::capture(driver));
+    assert_ne!(a, 0);
+    assert_eq!(c.sync_value(a, 0x9114, 1), Some(0x9118));
+    c.wait_sync(a, 0, u64::MAX);
+    assert_eq!(c.client_wait_sync(a, 0, 0), 0x911b);
+    assert_eq!(c.client_wait_sync(a, 1, (1 << 32) + 3), 0x911c);
+    assert_eq!(c.sync_value(a, 0x9114, 1), Some(0x9119));
+    assert_eq!(c.client_wait_sync(a, 0, 0), 0x911a);
+    let b = c.fence_sync_with(0x9117, 0, || Fence::capture(driver));
+    assert_eq!(c.client_wait_sync(b, 1, 10), 0x911d);
+    assert_eq!(c.take_error(), crate::INVALID_OPERATION);
+    c.delete_sync(b);
+    assert_eq!(c.fence_sync_with(0x9117, 0, || Err(())), 0);
+    assert_eq!(c.take_error(), crate::INVALID_OPERATION);
+    c.delete_sync(a);
+    assert!(c.fences.is_empty());
 }
 
 #[test]
@@ -2432,4 +2466,40 @@ fn unavailable_snapshot_uses_the_captured_color_once() {
         take()[..],
         [Call::Submit(_, _), Call::ReleaseTexture(_)]
     ));
+}
+
+#[test]
+fn conditional_pixel_commands_preserve_the_queued_device_frame() {
+    let _serial = begin();
+    let (mut c, mut s) = target();
+    s.enable_device(&API);
+    c.begin_query(0x8914, 1);
+    c.end_query(0x8914);
+    c.submit(&mut s, Clear(0x4100));
+    triangle(&mut c, &mut s, 0., [1., 0., 0.]);
+    c.submit(&mut s, BeginConditionalRender(1, 0x8e13));
+    c.submit(&mut s, Clear(0x4100));
+    c.submit(&mut s, ClearBuffer(0x1800, 0, [1.; 4]));
+    c.submit(&mut s, CopyPixels([0, 0, 4, 4], 0x1800));
+    c.blit_framebuffer(&mut s, [0, 0, 4, 4], [4, 4, 8, 8], 0x4000, 0x2600);
+    c.bind_buffer(0x88ec, 7);
+    c.buffer_data(0x88ec, 1, 0x88e4, |b| b[0] = 255);
+    let p = c.raster.vertex.p;
+    // SAFETY: both offsets are checked against the one-byte unpack buffer.
+    unsafe {
+        c.bitmap(&mut s, [8, 1], [0.; 2], [1., 2.], core::ptr::null());
+        assert_eq!(c.take_error(), 0);
+        c.bitmap(&mut s, [8, 1], [0.; 2], [1., 2.], 1 as *const u8);
+        assert_eq!(c.take_error(), crate::INVALID_OPERATION);
+    }
+    assert_eq!(c.raster.vertex.p, p);
+    c.submit(&mut s, EndConditionalRender);
+    assert_eq!(c.take_error(), 0);
+    assert!(s.device_active());
+    assert!(s.present_device(7));
+    let calls = take();
+    assert!(
+        matches!(calls.as_slice(), [Call::CreateSurface(16, 16), Call::Submit(_, words), Call::Present(_, 7)] if commands(words).len() == 3),
+        "{calls:?}"
+    );
 }

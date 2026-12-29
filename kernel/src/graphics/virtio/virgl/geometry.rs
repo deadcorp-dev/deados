@@ -132,6 +132,15 @@ impl<B: AsMut<[u32]>> Geometry<B> {
         }
     }
 
+    /// Rebuilt devices must never recycle a name from a lost context.
+    pub fn last_handle(&self) -> u32 {
+        self.serial
+    }
+
+    pub fn resume_after(&mut self, serial: u32) {
+        self.serial = self.serial.max(serial);
+    }
+
     pub fn into_storage(self) -> B {
         self.storage
     }

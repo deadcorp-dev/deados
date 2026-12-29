@@ -5,8 +5,48 @@ pub const BAR_BYTES: u64 = 16 * 1024;
 pub mod cadence;
 mod control;
 pub mod frames;
+mod scene;
 pub use control::{CHAINS, Control, Request};
+pub use scene::Transfers;
 pub mod virgl;
+
+/// Version 3 of the private graphics log. Keep each event independent so
+/// host measurements can still refer to exact serial byte offsets. The
+/// matching reader is packed_fields in scripts/verify_compositor.py.
+pub struct TraceFields<'a>(pub &'a [u64]);
+
+impl core::fmt::Display for TraceFields<'_> {
+    fn fmt(&self, out: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        // Five payload bits and a continuation bit, low group first.
+        // Reserve room for a full u64 (13 characters) per iteration.
+        let mut buf = [0; 96];
+        let mut n = 0;
+        let mut sum = 0u64;
+        for &word in self.0 {
+            if n + 13 > buf.len() {
+                out.write_str(core::str::from_utf8(&buf[..n]).map_err(|_| core::fmt::Error)?)?;
+                n = 0;
+            }
+            let mut value = word;
+            loop {
+                let mut digit = (value & 31) as u8;
+                value >>= 5;
+                if value != 0 {
+                    digit |= 32;
+                }
+                buf[n] = b'0' + digit;
+                n += 1;
+                sum += u64::from(digit) + 1;
+                if value == 0 {
+                    break;
+                }
+            }
+        }
+        out.write_str(core::str::from_utf8(&buf[..n]).map_err(|_| core::fmt::Error)?)?;
+        // A single lost or altered digit changes the check character.
+        write!(out, "{}!", char::from(34 + (sum % 89) as u8))
+    }
+}
 
 #[derive(Debug, PartialEq)]
 pub struct Registers {

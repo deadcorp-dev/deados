@@ -54,6 +54,18 @@ pub(crate) struct Format {
 }
 
 impl Format {
+    pub fn float2(self) -> bool {
+        matches!(self.encoding, Encoding::Float) && self.bytes == 8
+    }
+
+    pub fn float4(self) -> bool {
+        matches!(self.encoding, Encoding::Float) && self.bytes == 16
+    }
+
+    pub fn packed_rgba(self) -> bool {
+        matches!(self.encoding, Encoding::Unorm8) && self.bytes == 4
+    }
+
     pub fn from_dxgi(format: u32) -> Option<Self> {
         use Encoding::*;
         let (encoding, bytes) = match format {

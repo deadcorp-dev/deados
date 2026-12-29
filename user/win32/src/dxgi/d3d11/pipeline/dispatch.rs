@@ -205,11 +205,12 @@ pub(super) fn try_words(
         let mut attempted = false;
         let mut paired = false;
         let mut floating = false;
-        let mapped = program.map_words(
+        let mapped = program.map_word_stages(
             groups,
             constants,
             inputs,
             output,
+            device.accepts_word_prefix(),
             |base, ops, values, second, result| {
                 paired |= second.is_some();
                 floating |= ops[0][0] & 128 != 0;
@@ -230,6 +231,7 @@ pub(super) fn try_words(
                         program.output == Some(0),
                         paired,
                         floating,
+                        device.fused_tiles() != 0,
                     );
                 }
                 return mapped;
@@ -277,6 +279,37 @@ unsafe fn run(
                 .any(|slot| same_buffer(slot.0, dst))
         {
             return None;
+        }
+        if !device.accepts_words()
+            && !state
+                .cs_srv
+                .slots
+                .iter()
+                .any(|slot| same_buffer(slot.0, dst))
+            && let Some(job) = program.dense_stream(groups, &constants)
+            && let Some((src, first)) = state.cs_srv.slots[job.first]
+                .0
+                .as_ref()
+                .and_then(|v| v.stream_buffer(job.count, program.inputs[job.first]?))
+            && let Some((out, at)) = dst
+                .as_ref()
+                .and_then(|v| v.stream_buffer(job.count, program.output?))
+            && crate::graphics_api::coverage::compute_words().is_some()
+            && match job.second {
+                None => src
+                    .dispatch_stream(first, out, at, job.count, &job.ops)
+                    .is_some(),
+                Some(slot) => state.cs_srv.slots[slot]
+                    .0
+                    .as_ref()
+                    .and_then(|v| v.stream_buffer(job.count, program.inputs[slot]?))
+                    .and_then(|right| {
+                        out.combine_streams((src, first), right, at, job.count, &job.ops)
+                    })
+                    .is_some(),
+            }
+        {
+            return Some(());
         }
         // Inputs can share one allocation. The output must be disjoint
         // from all bound inputs, including slots unused by the shader.

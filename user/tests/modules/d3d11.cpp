@@ -60,6 +60,18 @@ static bool present_frame(IDXGISwapChain *chain) {
     return false;
 }
 
+static bool present_count(IDXGISwapChain *chain, UINT expected) {
+    UINT n = ~0u;
+    return chain->GetLastPresentCount(&n) == S_OK && n == expected;
+}
+
+static bool test_present(IDXGISwapChain *chain, UINT expected) {
+    bool ok = present_count(chain, expected);
+    ok &= chain->Present(0, DXGI_PRESENT_TEST) == S_OK;
+    ok &= present_count(chain, expected);
+    return ok;
+}
+
 static void indirect_buffers(ID3D11Device *d) {
     const bool ten = d->GetFeatureLevel() == D3D_FEATURE_LEVEL_10_0;
     D3D11_BUFFER_DESC b = {16, D3D11_USAGE_DEFAULT, 0, 0, D3D11_RESOURCE_MISC_DRAWINDIRECT_ARGS};
@@ -1148,7 +1160,7 @@ extern "C" void start() {
         sd.BufferDesc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
         sd.SampleDesc.Count = 1;
         sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
-        sd.BufferCount = 1;
+        sd.BufferCount = 2;
         sd.OutputWindow = w;
         sd.Windowed = TRUE;
         IDXGISwapChain *chain = nullptr;
@@ -1156,9 +1168,27 @@ extern "C" void start() {
             parent = nullptr;
             check("swap_owner", chain->GetDevice(IID_PPV_ARGS(&parent)) == S_OK && parent == d);
             if (parent) parent->Release();
+            DXGI_SWAP_CHAIN_DESC actual = {};
+            check("discard_two", chain->GetDesc(&actual)==S_OK && actual.BufferCount==2);
+            ID3D11Texture2D *hidden = nullptr;
+            check("discard_hidden", chain->GetBuffer(1,IID_PPV_ARGS(&hidden))==DXGI_ERROR_INVALID_CALL && !hidden);
+            if (hidden) hidden->Release();
+            check("discard_test", test_present(chain, 0));
+            packed_draw(d, c, chain, false);
+            check("discard_count", present_count(chain, 4));
+            check("discard_three", chain->ResizeBuffers(3,64,48,DXGI_FORMAT_UNKNOWN,0)==S_OK &&
+                  chain->GetDesc(&actual)==S_OK && actual.BufferCount==3);
+            check("discard_keep", chain->ResizeBuffers(0,64,48,DXGI_FORMAT_UNKNOWN,0)==S_OK &&
+                  chain->GetDesc(&actual)==S_OK && actual.BufferCount==3);
+            check("discard_one", chain->ResizeBuffers(1,64,48,DXGI_FORMAT_UNKNOWN,0)==S_OK &&
+                  chain->GetDesc(&actual)==S_OK && actual.BufferCount==1);
+            check("discard_resize_count", present_count(chain, 4));
+            packed_draw(d, c, chain, true);
+            check("discard_single_count", present_count(chain, 5));
             surface(d, c, chain);
             check("release_swap", chain->Release() == 0);
         }
+        sd.BufferCount = 1;
         creation::run(sd,flags);
         threading::run(sd,f);
         ten::run(sd);

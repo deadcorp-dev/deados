@@ -239,6 +239,41 @@ const MRT_PIXEL: &[u8] = include_bytes!(env!("DEADOS_MRT_PIXEL"));
 const MRT_LAST: &[u8] = include_bytes!(env!("DEADOS_MRT_LAST"));
 const R32_VERTEX: &[u8] = include_bytes!(env!("DEADOS_R32_VERTEX"));
 const R32_COLOR: &[u8] = include_bytes!(env!("DEADOS_R32_COLOR"));
+
+#[test]
+fn packed_programs_use_the_resident_layout() {
+    assert!(vertex::Format::from_dxgi(2).unwrap().float4());
+    assert!(!vertex::Format::from_dxgi(3).unwrap().float4());
+    assert!(!vertex::Format::from_dxgi(6).unwrap().float4());
+    assert!(vertex::Format::from_dxgi(28).unwrap().packed_rgba());
+    for format in [30, 49, 61, 87] {
+        assert!(!vertex::Format::from_dxgi(format).unwrap().packed_rgba());
+    }
+    let ps = Program::parse(R32_COLOR, 0).unwrap();
+    let vs = Program::parse(include_bytes!(env!("DEADOS_PACKED_VERTEX")), 1).unwrap();
+    assert_eq!(vs.stream_inputs(&ps), Some((0, 1)));
+    let sample = Program::parse(RGB_SAMPLE, 0).unwrap();
+    assert_eq!(vs.stream_inputs(&sample), Some((0, 1)));
+    assert!(
+        vs.stream_inputs(&Program::parse(RGB_READ, 0).unwrap())
+            .is_none()
+    );
+    assert!(
+        Program::parse(RGB_UV, 1)
+            .unwrap()
+            .stream_inputs(&sample)
+            .is_none()
+    );
+    assert!(vertex::Format::from_dxgi(16).unwrap().float2());
+    for format in [2, 6, 28, 41] {
+        assert!(!vertex::Format::from_dxgi(format).unwrap().float2());
+    }
+    let cs = Compute::parse(include_bytes!(env!("DEADOS_PACKED_RAW"))).unwrap();
+    let run = cs.dense_stream([256, 1], &[]).unwrap();
+    assert!(run.second.is_none());
+    let (slot, n, ops) = (run.first, run.count, run.ops);
+    assert_eq!((slot, n, ops[0]), (0, 16384, [30, 1]));
+}
 const R32_READ: &[u8] = include_bytes!(env!("DEADOS_R32_READ"));
 const RGB_VERTEX: &[u8] = include_bytes!(env!("DEADOS_RGB_VERTEX"));
 const RGB_UV: &[u8] = include_bytes!(env!("DEADOS_RGB_UV"));
@@ -6052,6 +6087,180 @@ fn reject_incompatible_multisample_declarations() {
 }
 
 #[test]
+fn dense_unsigned_minimum_and_maximum_keep_the_high_bit() {
+    let source = include_bytes!(env!("DEADOS_PACKED_RAW"));
+    let add = [0x0700001e, 0x100022, 0, 0x10001a, 0, 0x4001, 1];
+    let input = change_word(source, &add, 6, 0x80000000);
+    for code in [83, 84] {
+        let bytes = change_word(&input, &add[..6], 0, 0x07000000 | code);
+        let cs = Compute::parse(&bytes).unwrap();
+        let run = cs.dense_stream([256, 1], &[]).unwrap();
+        assert!(run.second.is_none());
+        let (slot, n, ops) = (run.first, run.count, run.ops);
+        assert_eq!((slot, n, ops[0]), (0, 16384, [code, 0x80000000]));
+        assert_eq!(ops[1], [0, 0]);
+    }
+}
+
+#[test]
+fn dense_unsigned_compute_stream() {
+    for code in [CS, COMPUTE40] {
+        let p = Compute::parse(code).unwrap();
+        let cb: &[&[u32]] = &[&[17, 91, 0, 0]];
+        let run = p.dense_stream([66, 1], cb).unwrap();
+        assert!(run.second.is_none());
+        let (slot, n, ops) = (run.first, run.count, run.ops);
+        assert_eq!((slot, n), (0, 528));
+        assert_eq!(&ops[..3], &[[82, 17], [30, 91], [343, 0]]);
+        assert!(p.dense_stream([66, 2], cb).is_none());
+        assert!(p.dense_stream([8193, 1], cb).is_none());
+    }
+}
+
+#[test]
+fn conditional_move_reuses_the_transformed_input_on_false() {
+    let code = include_bytes!(env!("DEADOS_CHOOSE_INPUT"));
+    let p = Compute::parse(code).unwrap();
+    let run = p.dense_stream([63, 1], &[]).unwrap();
+    assert_eq!((run.first, run.second, run.count), (0, Some(1), 504));
+    let mask = !0x1234aaaau32;
+    assert_eq!(
+        &run.ops[..6],
+        &[
+            [30 | 1024, 17],
+            [87 | 1024, mask],
+            [79, 0x91234567],
+            [60 | 512, 0],
+            [87, mask],
+            [0, 0]
+        ]
+    );
+}
+
+#[test]
+fn conditional_move_selects_all_bits_after_an_unsigned_comparison() {
+    let code = include_bytes!(env!("DEADOS_SELECT_WORDS"));
+    let p = Compute::parse(code).unwrap();
+    let run = p.dense_stream([63, 1], &[]).unwrap();
+    assert_eq!((run.first, run.second, run.count), (0, Some(1), 504));
+    assert_eq!(
+        &run.ops[..5],
+        &[
+            [82 | 1024, 1234567],
+            [79 | 512, 0],
+            [1, 0x5555aaaa ^ 0x10203040],
+            [87, 0x10203040],
+            [0, 0]
+        ]
+    );
+}
+
+#[test]
+fn complement_before_a_variable_shift_keeps_two_resident_views() {
+    let code = include_bytes!(env!("DEADOS_INVERT_WORDS"));
+    let p = Compute::parse(code).unwrap();
+    let run = p.dense_stream([63, 1], &[]).unwrap();
+    assert_eq!((run.first, run.second, run.count), (0, Some(1), 504));
+    assert_eq!(&run.ops[..3], &[[87, u32::MAX], [85 | 512, 0], [0, 0]]);
+}
+
+#[test]
+fn ordered_integer_comparisons_keep_a_transformed_right_input_on_the_right() {
+    for (code, kind) in [
+        (include_bytes!(env!("DEADOS_LESS_WORDS")).as_slice(), 79),
+        (include_bytes!(env!("DEADOS_GE_WORDS")).as_slice(), 33),
+    ] {
+        let p = Compute::parse(code).unwrap();
+        let run = p.dense_stream([63, 1], &[]).unwrap();
+        assert_eq!((run.first, run.second, run.count), (0, Some(1), 504));
+        assert_eq!(
+            &run.ops[..4],
+            &[
+                [82 | 1024, 1234567],
+                [kind | 512, 0],
+                [1, 0xffaabbcc],
+                [0, 0]
+            ]
+        );
+    }
+}
+
+#[test]
+fn subtraction_of_structured_views_stays_in_a_single_program() {
+    let code = include_bytes!(env!("DEADOS_SUBTRACT_WORDS"));
+    let p = Compute::parse(code).unwrap();
+    let run = p.dense_stream([63, 1], &[]).unwrap();
+    // FXC emits iadd r0.x, -r0.y, r0.x. The accumulator is t1.
+    assert_eq!((run.first, run.second, run.count), (1, Some(0), 504));
+    assert_eq!(
+        &run.ops[..4],
+        &[[82, u32::MAX], [30 | 512, 0], [87, 0x80000007], [0, 0]]
+    );
+    assert!(p.dense_stream([63, 2], &[]).is_none());
+}
+
+#[test]
+fn signed_shift_and_clamp_stay_in_one_stream_program() {
+    let code = include_bytes!(env!("DEADOS_SIGNED_WORDS"));
+    let p = Compute::parse(code).unwrap();
+    let run = p.dense_stream([63, 1], &[]).unwrap();
+    assert_eq!((run.first, run.second, run.count), (0, Some(1), 504));
+    assert_eq!(
+        &run.ops[..4],
+        &[
+            [42 | 512, 0],
+            [36, -617283i32 as u32],
+            [37, 1234567],
+            [0, 0]
+        ]
+    );
+    assert!(p.dense_stream([63, 2], &[]).is_none());
+}
+
+#[test]
+fn shift_counts_can_use_a_second_view_and_the_thread_index() {
+    let code = include_bytes!(env!("DEADOS_SHIFT_WORDS"));
+    let p = Compute::parse(code).unwrap();
+    let run = p.dense_stream([63, 1], &[]).unwrap();
+    assert_eq!((run.first, run.second, run.count), (0, Some(1), 504));
+    assert_eq!(&run.ops[..3], &[[41 | 512, 0], [85 | 256, 0], [0, 0]]);
+    assert!(p.dense_stream([63, 2], &[]).is_none());
+}
+
+#[test]
+fn paired_stream_keeps_the_secondary_prefix_on_the_device() {
+    let code = include_bytes!(env!("DEADOS_COMBINE_WORDS"));
+    let p = Compute::parse(code).unwrap();
+    let run = p.dense_stream([63, 1], &[]).unwrap();
+    // FXC emits xor r0.x, r0.y, r0.x with t1 in r0.y.
+    assert_eq!((run.first, run.second, run.count), (1, Some(0), 504));
+    assert_eq!(
+        &run.ops[..4],
+        &[[30 | 1024, 17], [82, 3], [87 | 512, 0], [0, 0]]
+    );
+    assert!(p.dense_stream([63, 2], &[]).is_none());
+}
+
+#[test]
+fn guarded_stream_uses_the_active_row_pitch() {
+    let code = include_bytes!(env!("DEADOS_GUARDED"));
+    let p = Compute::parse(code).unwrap();
+    let cb: &[&[u32]] = &[&[37, 13, 0x81000011, 0]];
+    let run = p.dense_stream([5, 4], cb).unwrap();
+    assert!(run.second.is_none());
+    let (slot, n, ops) = (run.first, run.count, run.ops);
+    assert_eq!((slot, n), (0, 481));
+    assert_eq!(&ops[..3], &[[87, 0x81000011], [338, 0], [0, 0]]);
+    // Width greater than dispatched X leaves holes between rows.
+    assert!(p.dense_stream([4, 4], cb).is_none());
+    assert!(p.dense_stream([5, 4], &[&[37, 0, 1, 0]]).is_none());
+    // SV_DispatchThreadID.x restarts on every row.
+    let p = Compute::parse(include_bytes!(env!("DEADOS_CLIP_ROWS"))).unwrap();
+    assert!(p.dense_stream([5, 4], cb).is_none());
+    assert_eq!(p.dense_stream([5, 4], &[&[37, 1, 9, 0]]).unwrap().count, 37);
+}
+
+#[test]
 fn compute_model_40() {
     assert!(Compute::parse(COMPUTE40).is_ok());
     assert!(Compute::parse_for_level(COMPUTE40, 0xa000).is_ok());
@@ -7047,6 +7256,7 @@ fn return_guards_require_a_rectangle_and_no_later_barrier() {
         change_word(code, &[0x0304001f], 0, 0x0300001f),
     ] {
         let p = Compute::parse(&blob).unwrap();
+        assert!(p.dense_stream([3, 4], &[&[21, 1, 9, 0]]).is_none());
         let mut output = [52; 512];
         assert!(
             p.map_words(
@@ -7110,8 +7320,8 @@ fn word_tiles_match_interpreter_and_discard_failed_prefixes() {
                             343 => value ^ (base + i as u32),
                             1 => value & rhs,
                             60 => value | rhs,
-                            41 => value << rhs,
-                            85 => value >> rhs,
+                            41 => value.wrapping_shl(rhs),
+                            85 => value.wrapping_shr(rhs),
                             286 => value.wrapping_add(base + i as u32),
                             _ => panic!("op {op}"),
                         };

@@ -117,7 +117,15 @@ impl World {
         }
     }
 
+    #[track_caller]
     pub(crate) fn present_desktop(&mut self) {
+        // Retain a direct front while the service collects unrelated
+        // damage. The exported scene must protect the whole client.
+        if self.retained_region().is_some()
+            && self.compositor.channel.request(self.compositor_time())
+        {
+            return;
+        }
         self.restore_scanout();
         if !self.compositor.channel.request(self.compositor_time()) {
             self.gui.present(&mut self.display, &mut self.cursor);
@@ -159,7 +167,7 @@ impl World {
                 Ok(None)
             }
             ACQUIRE => self.acquire_scene(slot, address, arg).map(Some),
-            PRESENT => self.submit_scene(slot, address, arg).map(Some),
+            PRESENT => self.submit_scene(slot, address, arg),
             _ => Err(()),
         }
     }
@@ -194,6 +202,7 @@ impl World {
         // this wakeup locally without exporting a frame the service cannot
         // return. Keep the channel available for a later smaller mode.
         if !self.display.buffered() {
+            self.restore_scanout();
             self.compositor.channel.begin().ok_or(())?;
             self.gui.present(&mut self.display, &mut self.cursor);
             return Ok(0);
@@ -201,6 +210,14 @@ impl World {
         let mut scene = Scene::default();
         self.gui
             .prepare_scene(&self.display, &self.cursor, &mut scene);
+        // Restore before export on overlap, stack changes or full redraw.
+        // Otherwise preserve disjointness through the display transfer.
+        if !self
+            .retained_region()
+            .is_some_and(|region| scene.protect(region))
+        {
+            self.restore_scanout();
+        }
         let output = scene.frame().output_words();
         let words = scene.input_words();
         if output != 0 && words <= INPUT_WORDS && words as u64 > capacity {
@@ -256,14 +273,39 @@ impl World {
         }
     }
 
-    fn submit_scene(&mut self, slot: usize, address: u64, fence: u64) -> Result<u64, ()> {
+    pub(super) fn poll_scene(&mut self, slot: usize, fence: u64) -> Option<u64> {
+        if !self.compositor.channel.owns(self.pids[slot]) {
+            return Some(u64::MAX);
+        }
         let Some(frame) = self.compositor.channel.lookup(fence) else {
-            return Ok(0);
+            return Some(0);
+        };
+        match self
+            .display
+            .gpu
+            .as_ref()
+            .and_then(|gpu| gpu.scene_pending().ok())
+        {
+            Some(true) => return None,
+            Some(false) => {}
+            None => {
+                self.compositor.channel.retire(false);
+                self.gui.invalidate_frame();
+                return Some(0);
+            }
+        }
+        let words = frame.output_words();
+        Some(self.complete_scene(slot, fence, words))
+    }
+
+    fn submit_scene(&mut self, slot: usize, address: u64, fence: u64) -> Result<Option<u64>, ()> {
+        let Some(frame) = self.compositor.channel.lookup(fence) else {
+            return Ok(Some(0));
         };
         if !self.gui.frame_live(frame) {
             self.invalidate_desktop();
             self.present_desktop();
-            return Ok(0);
+            return Ok(Some(0));
         }
         let words = frame.output_words();
         self.compositor_buffer(slot, address, words)?;
@@ -274,6 +316,9 @@ impl World {
             .space
             .as_ref()
             .unwrap();
+        if let Some(gpu) = self.display.gpu.as_mut() {
+            gpu.begin_scene();
+        }
         let mut at = address;
         let result = self
             .gui
@@ -290,12 +335,28 @@ impl World {
                 at += bytes.len() as u64;
                 Ok(())
             });
-        if result.is_err() {
+        let pending = match self.display.gpu.as_mut() {
+            Some(gpu) => gpu.end_scene(result.is_ok()),
+            None => result.map(|()| false),
+        };
+        let Ok(pending) = pending else {
             self.display.abort_frame();
             self.invalidate_desktop();
             self.present_desktop();
-            return Ok(0);
+            return Ok(Some(0));
+        };
+        if pending {
+            // The rows have already been copied. Keep only the fence,
+            // never a process mapping, until the final FLUSH retires.
+            let tid = self.scheduler.current().unwrap();
+            self.scheduler.current_context_mut().unwrap().pending = Some(Pending::Scene { fence });
+            self.scheduler.wait_current(u64::from(tid.raw())).unwrap();
+            return Ok(None);
         }
+        Ok(Some(self.complete_scene(slot, fence, words)))
+    }
+
+    fn complete_scene(&mut self, slot: usize, fence: u64, words: usize) -> u64 {
         self.compositor.channel.retire(true);
         if core::mem::take(&mut self.compositor.first) {
             let _ = writeln!(
@@ -304,6 +365,6 @@ impl World {
                 self.pids[slot]
             );
         }
-        Ok(fence)
+        fence
     }
 }

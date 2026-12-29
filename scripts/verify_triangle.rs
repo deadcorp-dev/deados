@@ -54,7 +54,7 @@ use graphics::window::*;
 mod graphics_api {
     #[allow(unused_imports)]
     pub(crate) mod coverage;
-    mod frame;
+    pub(crate) mod frame;
 }
 #[cfg(all(window, any(feature = "gen6-coverage", feature = "exports")))]
 use graphics_api::coverage as provider;
@@ -65,12 +65,21 @@ use graphics_api::coverage as provider;
 #[path = "../kernel/src/graphics/tile.rs"]
 mod tile;
 #[cfg(all(window, any(feature = "gen6-coverage", feature = "exports")))]
+#[allow(non_snake_case)]
+unsafe fn Sleep(ms: u32) {
+    assert_eq!(ms, 1);
+    d3dkmt::YIELDS.set(d3dkmt::YIELDS.get() + 1);
+}
+
+#[cfg(all(window, any(feature = "gen6-coverage", feature = "exports")))]
 mod d3dkmt {
     use std::cell::Cell;
     thread_local! {
         static VERSION: Cell<Result<u32, i32>> = const { Cell::new(Ok(1)) };
         static COUNT: Cell<usize> = const { Cell::new(0) };
         static WINDOW: Cell<Option<[u32;256]>> = const { Cell::new(None) };
+        pub(super) static YIELDS: Cell<u32> = const { Cell::new(0) };
+        static RETRIES: Cell<u32> = const { Cell::new(0) };
         static STORED: Cell<usize> = const { Cell::new(0) };
     }
 
@@ -123,6 +132,37 @@ mod d3dkmt {
         assert_eq!(COUNT.get(), 3);
     }
 
+    #[test]
+    fn presentation_yields_only_for_pending_composition_and_has_a_bound() {
+        use deados_softgl::Present;
+        let present = crate::graphics_api::frame::API.present;
+        YIELDS.set(0);
+        RETRIES.set(2);
+        assert_eq!(present(7, 8), Present::Shown);
+        assert_eq!(YIELDS.get(), 2);
+        assert_eq!(present(7, 9), Present::Busy);
+        assert_eq!(present(7, 10), Present::Unsupported);
+        assert_eq!(present(7, 11), Present::Busy);
+        assert_eq!(YIELDS.get(), 2);
+        RETRIES.set(12);
+        assert_eq!(present(7, 8), Present::Busy);
+        assert_eq!(YIELDS.get(), 10);
+        assert_eq!(RETRIES.get(), 3);
+    }
+
+    std::thread_local!(static FINISH: core::cell::Cell<u32> = const { core::cell::Cell::new(0) });
+
+    #[test]
+    fn frame_fence_includes_ordinary_draws_and_retries_failed_completion() {
+        use crate::graphics_api::{coverage::finish_streams, frame::API};
+        FINISH.set(0);
+        assert!((API.submit)(7, &[42]));
+        assert!(!finish_streams());
+        assert!(finish_streams());
+        assert!(finish_streams());
+        assert_eq!(FINISH.get(), 2);
+    }
+
     pub(crate) fn call(code: u64, words: &[u32]) -> Result<u32, i32> {
         use deados_abi as abi;
         if code == abi::graphics::TILE_VERSION {
@@ -130,6 +170,23 @@ mod d3dkmt {
             return VERSION.get();
         }
         let words = match (code, words) {
+            (abi::graphics::frame::SUBMIT, [7, _, _, 1]) => return Ok(0),
+            (abi::graphics::WORD_STREAM, [abi::graphics::STREAM_WAIT]) => {
+                let n = FINISH.get();
+                FINISH.set(n + 1);
+                return if n == 0 { Err(-1) } else { Ok(1) };
+            }
+            (abi::graphics::frame::PRESENT, [7, 8]) => {
+                if RETRIES.get() == 0 {
+                    return Ok(0);
+                }
+                RETRIES.set(RETRIES.get() - 1);
+                return Err(0xc000022du32 as i32);
+            }
+            (abi::graphics::frame::PRESENT, [7, 9]) => return Err(0x80000011u32 as i32),
+            (abi::graphics::frame::PRESENT, [7, 10]) => return Err(0xc00000bbu32 as i32),
+            (abi::graphics::frame::PRESENT, [7, 11]) => return Err(0xc00002b6u32 as i32),
+            (abi::graphics::COMPUTE_WORDS, [abi::WORD_WRITE_SECOND]) => return Ok(1),
             (abi::graphics::CREATE_TEXTURE_WINDOW, [lo, hi]) => {
                 let address = u64::from(*lo) | (u64::from(*hi) << 32);
                 // SAFETY: the provider lends the complete source array for this call.

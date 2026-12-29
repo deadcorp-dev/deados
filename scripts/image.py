@@ -34,6 +34,8 @@ parser.add_argument('--provider-fixture', type=Path,
 for option in ("--intel-graphics", "--intel-blt", "--intel-rcs"):
     parser.add_argument(option, action="store_true", help=argparse.SUPPRESS)
 parser.add_argument('--dev-lab', action='store_true', help='Enable private development diagnostics')
+parser.add_argument('--virgl-kernel', choices=('virgl-profile','virgl-reset-test','virgl-reference'),
+    help='Select a separately built VirGL test kernel for a private fixture ISO')
 parser.add_argument('--d3d11-lab-runtime', type=Path,
     help='Use instrumented coverage callbacks for a private verification fixture')
 parser.add_argument('--qemu-s3', action='store_true',
@@ -64,6 +66,8 @@ if (args.wifi_profile_key or args.wifi_profile_drive) and not args.iwl6300_wifi:
     parser.error('Wi-Fi profile options require --iwl6300-wifi')
 verify_controller = args.verify_hda or args.verify_xhci or args.verify_ehci
 writable = set(args.fixture_writable)
+if args.virgl_kernel and not args.dev_lab:
+    parser.error('--virgl-kernel requires --dev-lab')
 if args.d3d11_lab_runtime and not args.dev_lab:
     parser.error('--d3d11-lab-runtime requires --dev-lab')
 if args.dev_lab and not args.fixture_tree:
@@ -108,7 +112,10 @@ if args.legacy_grub:
 notices=(root/'target'/json.loads((root/'target/rust-notices.json').read_text(encoding='utf-8'))['directory']).resolve()
 if notices.parent!=(root/'target').resolve() or not notices.name.startswith('rust-notices-'):raise SystemExit('Invalid toolchain notice directory')
 shutil.copytree(notices,licenses/'rust')
-shutil.copyfile(root/'target/x86_64-unknown-none/release/deados-kernel',image/'boot/deados-kernel')
+kernel_dir = root/'target'
+if args.virgl_kernel:
+    kernel_dir = kernel_dir/args.virgl_kernel
+shutil.copyfile(kernel_dir/'x86_64-unknown-none/release/deados-kernel',image/'boot/deados-kernel')
 modules=[]
 if args.wlan_firmware:
     import hashlib, re, struct

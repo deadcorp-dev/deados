@@ -4073,13 +4073,16 @@ triangles, and the kernel rejects a malformed stream as a whole.
 
 WGL exposes [OpenGL fence sync objects](../docs/audits/ioquake3.md#fences-and-device-submission)
 through wglGetProcAddress. glFlush, glFinish and glFenceSync resolve
-pending display lists and submit any retained frame commands. The
-transport waits for completion without transferring color or depth.
-A failed device submission raises INVALID_OPERATION and the fence call
+pending display lists and submit any retained frame commands.
+glFinish waits for completion without transferring color or depth.
+A failed submission raises INVALID_OPERATION and fence creation
 returns null. Fences belong to the creating context's share group.
-Every successfully created fence is already signaled.
-Client waits validate flags and return ALREADY_SIGNALED, including
-zero-timeout polls. Server waits require zero flags and TIMEOUT_IGNORED.
+VirGL fences can remain unsignaled until the recorded batch completes.
+Client waits support zero-timeout polling and nanosecond deadlines
+with scheduler wakeup granularity. A completed fence stays signaled.
+Server waits require zero flags and TIMEOUT_IGNORED. The same ordered
+queue executes the commands that follow. Gen6 waits for the current
+ring sequence when creating a fence.
 The maximum server wait is the largest signed 64-bit nanosecond value.
 glGetInteger64v also widens the supported integer state queries.
 
@@ -4571,11 +4574,12 @@ incompatible masked writes use the interpreter.
 A multiply-add costs two separately rounded operations. Constants
 are resolved from the current draw.
 
-The renderer packs covered samples into 256-lane blocks and submits
-one word request per channel and stage. A separate transform of
-the second input takes four additional requests per block before
-the two results can be combined. Both stages count toward the
-4,096 arithmetic requests per triangle. Results stay in binary32
+The renderer packs covered samples into 256-lane blocks. When the
+Gen6 transport supports a second writable register, each channel uses
+one request per block, even with separate weights on both samples.
+Older transports and diagnostic builds use four additional requests
+per block when they must transform the second input first. Every
+request counts toward the limit of 4,096 per triangle. Results stay in binary32
 until the ordinary output merger.
 If a request fails, the whole expression runs in the interpreter
 using the completed texture reads. Other programs, including dependent
@@ -4794,9 +4798,13 @@ With a current context, `wglGetProcAddress` resolves the OpenGL 1.3
 multitexture commands and ARB aliases, selected OpenGL 2.0 commands and later
 buffer, vertex array and framebuffer commands. The version strings report
 OpenGL 2.1 and GLSL 1.20, both labelled experimental. The GL extension string
-lists `GL_ARB_multitexture` and `GL_ARB_transpose_matrix`. WGL reports its
-own extensions separately.
+lists `GL_ARB_multitexture` and `GL_ARB_transpose_matrix`.
+`GL_NUM_EXTENSIONS` and `glGetStringi(GL_EXTENSIONS, index)` enumerate
+the same set. WGL reports its own extensions separately.
 A linked program retains its compiled stages across shader deletion.
+`glGetAttachedShaders` returns up to the requested number of currently
+attached names, including shaders marked for deletion. Detachment
+changes this list without changing the linked executable.
 Deletion of a current program takes effect after the last context unbinds
 the program or is destroyed.
 Array pointers capture the array buffer binding. An element buffer makes
@@ -4903,8 +4911,14 @@ component to 32 bits and fill missing components from (0, 0, 0, 1).
 Long attribute descriptors and queries do not imply double-precision
 GLSL support.
 
-`glVertexAttrib1f` through `glVertexAttrib4f` and their vector forms
-supply context-wide floating-point values for disabled inputs.
+[Floating attribute setters](../docs/audits/ioquake3.md#current-attributes-and-attached-shaders)
+supply context-wide values for disabled inputs. One through four
+components accept short, float or double inputs in scalar and vector
+forms. Four-component vectors also accept signed bytes and integers
+and unsigned bytes, shorts and integers. The N forms normalize by
+the positive maximum and clamp the signed minimum to -1, matching
+current Windows drivers. This differs from the older signed mapping
+in OpenGL 3.1. All forms store single-precision components.
 [Pure integer inputs](../docs/audits/ioquake3.md#integer-vertex-inputs)
 accept `glVertexAttribI1i` through `glVertexAttribI4i`, unsigned forms,
 their vector forms and four-component byte and short vectors.
@@ -4938,11 +4952,91 @@ up to 1,024 by 1,024 by 64, at most 1,024 invocations per group and
 1,048,576 total invocations. The indirect buffer supplies three packed
 32-bit counts at a nonnegative four-byte-aligned offset.
 
-Execution is synchronous. Reads use the original stores until every
+On VirGL2, unmapped uint buffers of up to 65,536 words can stay
+on the GPU across consecutive dispatches. The load and store each
+traverse a contiguous, word-aligned range in linear global invocation
+order with X varying fastest. The ranges may have constant offsets.
+A linear uint expression can combine two independently offset ranges
+in one dispatch. For a complete write, each source can be a resident
+generation or host data. Both inputs may share the same generation or
+use a single upload for the same host range. A [partial two-input
+write](../docs/audits/d3d11.md#partial-writes-from-two-resident-views)
+requires both input ranges and the destination to be resident.
+Variable shifts may use the second input as the count. The GLSL
+caller must keep counts below the word width. The original operands
+and operations remain available for bounded device-loss replay.
+Each generation permits 256 steps, eight nested loads in total and
+up to 262,144 bytes of local replacement data. Each input view
+retains only steps that intersect it. An edit drops steps with no
+surviving words in the destination. Copies retain their own source
+history, including copies within one buffer. Partly visible operations
+keep their original lane indices. See [repeated range edits](../docs/audits/d3d11.md#repeated-range-edits).
+A dispatch on disjoint ranges of one retained buffer can transform
+the original words into the new range in a single submission.
+Overlapping ranges in one buffer must coincide. An early unsigned
+upper-bound check may discard a suffix of the grid if no load precedes
+the check. A partial destination requires a retained generation so
+inactive words can keep their previous values. The supported arithmetic
+includes unsigned min and max, subtraction of a second uint expression
+or a dispatch constant and multiplication by the flattened invocation
+index. An explicit uint conversion of a comparison between two uint
+expressions yields zero or one. VirGL lowers all six relations using
+a mask and a low-bit extraction when the expression fits the existing
+word program. Unsigned scalar plus, negation and bitwise complement
+are supported. The planner folds dispatch constants, including
+uniforms and group counts, on each dispatch. An unsigned comparison
+can select between two uint expressions. Conditional storage reads
+are unsupported. Either choice may refer to a value loaded before
+the test. A following fixed-function triangle list can fetch tightly packed
+RGBA8 colors from that result with a separate position array, identity
+matrices, a full window viewport and simple raster state. A tightly
+packed float4 position array in a second resident buffer also stays
+on the GPU through clipping and perspective division. When the host
+supports vertex shader storage, an element array in a third resident
+buffer can supply aligned unsigned short or unsigned int indices.
+This path requires a nonnegative base vertex and disabled restart.
+With resident positions, a tightly packed float2 coordinate array can
+replace the color array for one 2D texture on unit zero. This requires
+an identity texture matrix, no generated coordinates and a complete
+sampler whose environment replaces the entire fragment color.
+This includes a complete RGBA level populated by a GPU window copy.
+The copy path reverses framebuffer rows on a private surface before
+sampling. CPU access can still require a later transfer.
+Word-aligned subdata edits and eligible buffer copies can fork a new
+GPU version while preserving bytes outside the destination range.
+Releasing a name leaves other views of the original version valid.
+Explicit CPU reads can suspend the caller while VirGL transfers only
+the requested words. The driver checks the generation, destination
+mapping and completion stamps before returning those words. After
+device loss, a bounded history can reconstruct eligible buffer results
+on the CPU. This recovery work is excluded from acceleration counts.
+
+A resident pixel unpack buffer can also supply a whole level-zero
+RGBA8 2D image on VirGL2 with compute image stores. The transfer
+accepts unsigned RGBA or BGRA bytes with four-byte aligned offsets
+after pixel skips. Rows can have padding when the stride is a whole
+number of pixels and the selected rectangle fits the buffer. A full subimage update can
+reuse the allocation. The driver also accepts up to 32 contained
+rectangular updates per definition or whole-image replacement from
+[successive resident sources](../docs/audits/d3d11.md#texture-updates-across-buffer-generations).
+The base image has its own replay history. Additional donors share a
+budget of eight source histories, counting nested loads. Fully covered
+updates release their budget once the replacement succeeds. GPU barriers
+order storage writes and texture sampling. The image keeps the original
+input, operations and ordered rectangles for CPU access after the
+buffer changes or disappears. Other pixel layouts, ineligible partial
+updates and unsupported devices use the existing transfer path. This does not
+expose GLSL image load/store.
+See [resident buffer limits](../docs/audits/d3d11.md#resident-uint-buffers).
+
+Other dispatches are synchronous. Reads use the original stores until every
 address and result is ready. Missing storage, out-of-range accesses
 and nonpersistent mappings fail without partial writes. The runtime
-can offload eligible arithmetic to the graphics word provider. A device
-failure replays the dispatch on the CPU. Shared work group memory,
+can offload eligible arithmetic to the graphics word provider, including
+independent chains with literal or uniform operands on both inputs.
+Both chains and their combination share an eight-operation limit.
+Addressing and guards stay on the CPU. A device failure replays the
+dispatch on the CPU. Shared work group memory,
 shader barriers, general control flow, vector storage, graphics-stage
 storage blocks and image load/store remain unsupported.
 
@@ -4978,6 +5072,15 @@ The three occlusion targets share one active slot. `GL_SAMPLES_PASSED`
 counts samples surviving coverage, discard, alpha and depth tests even
 with color and depth writes disabled. The two `ANY_SAMPLES_PASSED` modes
 return zero or one. Occlusion queries require software rasterization.
+
+[Conditional rendering](../docs/audits/d3d11.md#conditional-rendering-and-queued-frames)
+uses the completed occlusion or feedback overflow result in the current
+context. Wait, no-wait, regional and inverted modes use the whole result.
+A discarded draw skips rendering, including clears, pixel rectangles,
+framebuffer blits and compute dispatches. Ordinary state changes still
+take effect. Display lists record the conditional commands and resolve
+the query name at execution. The decision lasts until the matching end
+even if the query name is deleted.
 
 [Indexed primitive queries](../docs/audits/ioquake3.md#indexed-queries-and-compatibility-capture)
 track generated primitives, complete primitives written and overflow
@@ -5147,9 +5250,20 @@ the same textures and final color and depth operations.
 
 Surfaces and ordinary texture images are limited to 4096 per dimension.
 Each of the 16 programmable units has independent bindings for
-TEXTURE_1D, TEXTURE_2D, TEXTURE_2D_MULTISAMPLE and TEXTURE_BUFFER.
+TEXTURE_1D, TEXTURE_2D, TEXTURE_RECTANGLE, TEXTURE_2D_MULTISAMPLE
+and TEXTURE_BUFFER.
 On each of eight fixed-function units, enabling 2D takes priority over
 1D. Disabling 2D restores an enabled 1D target on that unit.
+
+[Rectangle textures](../docs/audits/ioquake3.md#rectangle-textures)
+have a separate binding, a single level and default linear filtering
+with clamp-to-edge addressing. GLSL 1.40 sampler2DRect accepts pixel
+coordinates for texture and level-free textureSize and texelFetch.
+Eligible draws use the same normalized 2D device sampling path after
+coordinate conversion. A resident RGBA8 unpack buffer can define or
+update an image, including a subrectangle. Fixed-function rectangle
+texturing, integer and shadow rectangle samplers and projected or
+explicit gradient overloads remain unsupported.
 
 [Buffer textures](../docs/audits/ioquake3.md#buffer-textures) expose a
 whole buffer through `glTexBuffer` or `glTextureBuffer`. The `Range`
@@ -5204,7 +5318,12 @@ and stencil from a single-sample source.
 VirGL can keep an in-bounds window copy on the device when it
 defines or replaces a whole linear RGB or RGBA level. Further window
 copies can update rectangles in that level while it stays resident.
-A single-level sampler can use the result without a CPU transfer.
+With BGRA sampling, a draw reads the window rectangle directly and
+reverses its rows into a private color surface. Single-level samplers
+can read that surface directly. A patch follows all earlier users of
+the old contents. Deletion submits pending readers before releasing
+the surface. Overlapping copies within the window still require an
+independent snapshot.
 CPU access, mip generation and framebuffer use resolve the captured
 bytes. Other formats, framebuffer sources and unsupported devices
 use the ordinary read path.
@@ -5976,13 +6095,16 @@ can upload the original color and depth. Above 512 pixels on either
 axis, [eligible opaque draws](../docs/audits/d3d11.md#large-retained-windows)
 also use ordered frames up to 2,048 pixels per side, with or without a
 depth buffer. The window must be visible, top-level, wholly on screen,
-unobstructed and outside a paint transaction. The compositor must be
-idle. If any desktop drawing is pending, every damage rectangle must
-miss the client and the last published scene must also show the whole
-client at the same origin with no layer above it covering any part.
-Touching edges do not overlap. Pending drawing stays queued. Before
-the next desktop publication the kernel restores the direct color
-into the window and the display backing. Other swaps resolve to the
+unobstructed and outside a paint transaction. If desktop drawing
+is pending, every damage rectangle must miss the client and the last
+published scene must show the whole client at the same origin with
+no layer above it covering any part. Touching edges do not overlap.
+Pending drawing stays queued. During a compositor publication VirGL
+can replace the same retained client if the acquired scene protects
+its exact region. Before acquisition this requires unchanged visible
+layer footprints and retained display contents. The kernel rechecks
+coverage on acquisition and restores the direct color before exporting
+an overlapping scene. Other swaps resolve to the
 CPU image and use GDI. A direct present retains replay data and depth.
 For the opaque batch a subsequent matching color clear followed by a
 full depth clear can replace both planes without fetching them. A read or binding change
@@ -6012,13 +6134,26 @@ R16_FLOAT, R16G16_UNORM, R16G16_FLOAT, R16G16B16A16_UNORM,
 R16G16B16A16_FLOAT and R32_FLOAT.
 These textures support initial data, staging maps, dynamic discard
 writes, copies, default-resource updates and render-target clears.
-Resource transfers complete synchronously.
+CPU access resolves outstanding device work on the requested resource.
 
-A windowed DXGI discard chain owns one RGBA8 or BGRA8 render-target buffer.
-The base D3D10 creation path rejects a BGRA8 chain. `Present(0, 0)` copies
-it to the window through GDI. Resizing requires release of both the buffer
-and its views. The immediate context, resources, views and swap chain keep
-their owners alive.
+A windowed DXGI discard chain supports one to three RGBA8 or BGRA8
+render-target buffers. The base D3D10 creation path rejects a BGRA8
+chain. Only buffer zero is accessible. Successful `Present(0, 0)` rotates
+the private storage on a multi-buffer chain while keeping existing views
+of buffer zero usable. [Status-only presentation](../docs/audits/d3d11.md#discard-chain-status-and-presentation-counts)
+with interval zero and DXGI_PRESENT_TEST checks the device and client
+without submitting or rotating buffers. GetLastPresentCount starts
+at zero, advances on successful real presents and survives resize.
+Eligible depthless streamed draws can reuse
+the corresponding VirGL surfaces. When an outstanding desktop
+publication holds the shared triangle renderer, its client can
+wait up to 64 guest milliseconds before revalidation and capture.
+The renderer still requires the draw and final flush to retire. The provider can still present
+through GDI when direct presentation is unavailable. Resize requires
+release of the buffer and its views. A count of zero preserves the
+current buffer count. Replacement allocation must succeed before the
+old set is released. Flip effects and synchronized intervals remain
+unsupported on this path.
 
 Direct3D 10, 10.1 and 11 support [multisampled targets](../docs/audits/d3d11.md#multisampling-and-line-antialiasing)
 with 2, 4, 8 or 16 samples per pixel. CheckMultisampleQualityLevels
@@ -6419,7 +6554,9 @@ blobs and multiple geometry streams are unsupported.
 The Direct3D 10, 10.1 and 11 devices support event queries,
 occlusion counts and predicates, stream-output statistics and overflow
 predicates. The 10.x methods live on the asynchronous object. The
-11 methods use the immediate context. End completes synchronously.
+11 methods use the immediate context. On VirGL an event can remain
+pending after End. GetData returns S_FALSE until the recorded batch
+retires. Other queries still complete synchronously at End.
 GetData accepts the exact result size or a zero-byte status poll.
 Predicate hints are valid only on occlusion predicates and prohibit
 GetData. Timestamp and timestamp-disjoint queries return a tick
@@ -7138,12 +7275,22 @@ component from the same or another input view. Both components can
 undergo independent operations with constants or supported thread ID
 operands before they are combined. Both branches and the operations
 that follow share the eight-operation limit. The second branch, if
-needed, runs first on the same thread IDs. Repeated reads of the second
+needed, runs first on the same thread IDs. The standard provider
+queries support for a writable second register separately from device
+availability. On supporting kernels both branches execute in a single
+submission. Older kernels and diagnostic transports retain the split
+path. Repeated reads of the second
 component must use the same source, modifier and operations. The
 provider handles component reordering, masked register updates and
 stores to a subset of a record. It resolves literal and constant-buffer
 operands at dispatch time. Signed and
-unsigned low products wrap modulo 2^32. The floating-point path
+unsigned low products wrap modulo 2^32. On VirGL, ISHL and USHR
+can take a literal, a thread index or a second data operand.
+The device and recovery replay use the low five count bits.
+VirGL also accepts IEQ, INE, ILT, IGE, ULT and UGE, preserving the
+operand order and the full 32-bit mask. These comparisons remain
+outside the Gen6 word program.
+The floating-point path
 accepts ADD, MUL and MAD on normal values and signed zero. MAD
 uses a separately rounded multiply followed by an add. The CPU applies
 a supported source modifier to each direct input during gathering or
@@ -7153,6 +7300,94 @@ Modifiers on intermediate results, mixed integer and floating-point
 steps in a single component and saturation stay on the interpreter.
 Scalar and paired float requests retire independently of the integer paths.
 The output view must be disjoint from all input buffers.
+Direct3D 11 can queue [resident uint buffers](../docs/audits/d3d11.md#resident-uint-buffers)
+on VirGL2. A dense grid reads one or two raw or structured uint views
+and writes a disjoint view, up to 65,536 words. Each input may start
+at a nonzero element and may be larger than the dispatch. For a whole
+output each input can be a retained view or a contiguous host range.
+Only host inputs require an upload. Both single-input and two-input
+dispatches accept a nonzero output offset into a retained destination.
+A [partial two-input write](../docs/audits/d3d11.md#partial-writes-from-two-resident-views)
+requires both inputs to be resident. One dispatch transforms the source
+ranges into a new destination generation, keeping all words outside
+the written interval. The inputs can include an integer negation
+when the extra multiply fits the eight-operation limit. Bitwise NOT
+and [conditional MOVC](../docs/audits/d3d11.md#resident-conditional-selection)
+can also fit the same limit. The resident MOVC path requires a
+data-dependent condition and at least one constant choice. Other
+programs still require separate eligibility checks. Index
+operands are relative to the dispatch even when the underlying view
+has a nonzero offset. A leading bounds check can clip the dispatch
+to a rectangle anchored at the origin if both word addresses are
+dense in active row order. The original grid still bounds the work.
+The device index can serve as an unsigned multiplier.
+A later dispatch can consume that immutable result directly. Compatible
+CopyResource calls and four-byte-aligned CopySubresourceRegion calls
+that fill a destination buffer retain the source generation and offset.
+A narrower compute input reads the range directly, with invocation
+indices starting at zero. A staging map transfers only its view.
+Replacing the source leaves copies valid. A word-aligned partial
+destination write can use a compute pass to merge replacement bytes
+or a resident source with the old result. Ineligible copies, exhausted
+device slots or an exhausted replay budget can require CPU resolution.
+Indexed vertex fetch checks the logical bounds of each position,
+varying and index view even when several views share a generation.
+
+A D3D11 triangle list can consume resident RGBA8 UNORM colors
+with a four-byte stride and a separate position stream. With a full
+target viewport a resident R32G32B32A32_FLOAT stream with a 16-byte
+stride uses device clipping, face selection and perspective division.
+CPU positions must be unclipped with W equal to one. The color paths
+require pass-through vertex and pixel shaders. With vertex shader
+storage and resident positions, a tightly packed R32G32_FLOAT stream
+can instead supply [texture coordinates](../docs/audits/d3d11.md#resident-texture-coordinates)
+through a pass-through vertex shader. The pixel shader must sample
+one 2D texture at the unmodified XY coordinates and return the full
+sample. All paths require one single-sample RGBA8 or BGRA8 target and
+no depth, geometry shader or active measurement.
+[Indexed draws](../docs/audits/d3d11.md#indexed-vertex-fetch) require
+vertex shader storage, a nonnegative base vertex, resident positions,
+resident colors or coordinates, and a resident R16_UINT or R32_UINT
+index buffer. The starting offset must
+be aligned to the element size. The limit is 8,192 submitted vertices
+or indices. Adjacent compatible draws share the target until a state
+change, CPU access or incompatible draw requires resolution.
+A full clear of the same view discards the previous contents without
+a color readback. A direct
+DXGI present can display the frame before any CPU read of the result.
+Failure to recover a streamed frame reports device loss.
+
+A retained color draw can feed [subresource copies](../docs/audits/d3d11.md#resident-color-subresources)
+on VirGL. Default-usage, single-sample 2D textures can retain
+separate levels and array slices for subsequent copies when their
+formats match exactly and are RGBA8 or BGRA8 UNORM. The first
+partial overwrite of a CPU-owned level requires its prior pixels.
+Whole-resource copies between matching mip chains or arrays can share
+the retained levels. A later partial write to a shared level preserves
+its border on the GPU. Levels that are already in host storage use a
+memory copy. Staging and incompatible operations resolve the chain.
+
+On VirGL2, switching to a disjoint render target without depth can keep
+one streamed output available for [sampling by the next pass](../docs/audits/d3d11.md#sampling-a-rendered-surface).
+The source must be a default-usage RGBA8 or BGRA8 texture with one
+sample, mip and slice, bound for rendering and shader access. The
+views must agree with the resource format. The context pins the original
+color surface and the pixel shader samples it directly. The driver
+requires BGRA sampling and rejects reads from the active target.
+A full clear can replace the source. CPU
+access, incompatible work and further target changes can require a
+readback. This path does not support arbitrary texture UAV writes.
+
+On eligible resident DXBC streams, [signed right shifts and integer
+clamps](../docs/audits/d3d11.md#signed-shift-and-clamp) also run on
+VirGL2. These operations remain outside the Gen6 word encoder.
+
+The [tiled VirGL2 word path](../docs/audits/d3d11.md#paired-registers-and-resident-compute-results)
+reads back only the 256 results and their completion stamps. If an
+input column exactly matches the immediately preceding completed
+output of the same live process, the shader reads that result in place.
+The comparison includes padding. The CPU still gathers the inputs and
+the runtime still waits for each tile.
 The provider stages all components and tiles before updating the UAV.
 A failed tile discards the pending output and reruns the dispatch on
 the CPU. Other shader stages and more complex compute kernels,

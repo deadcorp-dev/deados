@@ -38,7 +38,12 @@ def reports(disk):
             yield row
 
 
-def check(log, disk):
+def require_direct_trial(i, presents, transfers):
+    if presents != 60 or transfers != 0:
+        raise RuntimeError(f"Trial {i} required 60 direct presents, got {presents} and {transfers} timed reads")
+
+
+def check(log, disk, *, require_direct=False):
     if ("shutdown processes retired" not in log or "VirGL client restore failed" in log
             or "VirtIO-GPU detached=true reset, backing released" not in log):
         raise RuntimeError("DXGI guest failed to restore or shut down")
@@ -55,6 +60,8 @@ def check(log, disk):
                 or int(row["gpu_presents"]) != presents
                 or int(row["gpu_readbacks"]) - transfers not in (2, 3)):
             raise RuntimeError(f"Unexpected D3D11 report {row}")
+        if require_direct:
+            require_direct_trial(i, presents, transfers)
         direct += presents
         reads += int(row["gpu_readbacks"])
         print(f"Trial {i} {presents=} readbacks={transfers} median_us={row['median_us']} "
@@ -87,6 +94,13 @@ def check_profile(log, direct, reads, restores):
     if n != direct or restored != restores or n + window + compositor + busy != 60 * TRIALS:
         raise RuntimeError(f"Invalid presentation counters: {swaps[0]}")
     print(swaps[0])
+    waits = re.search(r"VirGL target waits=(\d+) resumed=(\d+) expired=(\d+)", log)
+    if waits:
+        parked, resumed, expired = map(int, waits.groups())
+        if (resumed > direct or expired > compositor or resumed + expired > parked
+                or parked - resumed > window + compositor + busy):
+            raise RuntimeError(f"Inconsistent presentation waits: {waits[0]}")
+        print(waits[0])
     disjoint = re.search(r"VirGL swap disjoint=(\d+)", log)
     if not disjoint or int(disjoint[1]) > direct:
         raise RuntimeError("Invalid disjoint swap count")

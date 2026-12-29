@@ -62,9 +62,8 @@ impl Session<'_> {
         self.publication.initialized && self.publication.pending.rectangles().is_empty()
     }
 
-    /// The caller also checks the live stack and requires an idle compositor.
-    /// Pending GDI drawing elsewhere stays queued. present_desktop restores
-    /// the direct color before collecting or transferring any of that damage.
+    /// The caller also checks the live stack and any publication in
+    /// progress. Pending GDI drawing elsewhere stays queued.
     pub(super) fn check_swap_frame(&self, w: Window, client: Rect) -> Result<(), SwapBlock> {
         let p = &self.publication;
         if !p.initialized {
@@ -769,8 +768,7 @@ impl Session<'_> {
         window: Window,
         clip: Rect,
         children: &[u16],
-        layers: &mut [Option<SceneLayer>],
-        count: &mut usize,
+        visit: &mut impl FnMut(SceneLayer),
     ) {
         if !window.visible || window.minimized {
             return;
@@ -786,7 +784,7 @@ impl Session<'_> {
         // descendants. Once drawn, the child publishes its retained surface.
         if !window.paint_snapshot.map_or(window.unpainted, |p| p.unpainted) {
             // Each visible window is enumerated at most once via its parent.
-            layers[*count] = Some(SceneLayer {
+            visit(SceneLayer {
                 id: window.id,
                 owner: window.owner,
                 width: window.width,
@@ -797,7 +795,6 @@ impl Session<'_> {
                 visible,
                 client,
             });
-            *count += 1;
         }
         if children.is_empty() {
             return;
@@ -820,7 +817,7 @@ impl Session<'_> {
             let Some(child) = next else {
                 break;
             };
-            self.collect_scene(child, child_clip, children, layers, count);
+            self.collect_scene(child, child_clip, children, visit);
             previous = child.z;
         }
     }
@@ -857,6 +854,53 @@ impl Session<'_> {
         (root_count, child_count)
     }
 
+    fn visit_layers(
+        &self,
+        roots: &[((bool, u64), u16)],
+        children: &[u16],
+        mut visit: impl FnMut(SceneLayer),
+    ) {
+        let screen = Rect {
+            left: 0,
+            top: 0,
+            right: self.width as i32,
+            bottom: self.height as i32,
+        };
+        for &(_, slot) in roots {
+            if let Some(window) = self.windows[usize::from(slot)] {
+                self.collect_scene(window, screen, children, &mut visit);
+            }
+        }
+    }
+
+    /// A compositor wake without an exported scene has no transfer list.
+    /// Recheck the exact client and all pending rectangles. Require an
+    /// unchanged stack so collection cannot introduce additional damage
+    /// from old or new layer footprints. Do not consume the damage here.
+    #[inline(never)]
+    pub fn pending_swap(
+        &self,
+        display: &impl Pixels,
+        cursor: &Cursor,
+        client: DirectClient,
+    ) -> bool {
+        if !display.retains_frame()
+            || self.swap_client(client.owner, client.window, cursor) != Ok(client)
+        {
+            return false;
+        }
+        let mut roots = [((false, 0u64), 0u16); WINDOWS];
+        let mut children = [0u16; WINDOWS];
+        let (rc, cc) = self.scan_visible(&mut roots, &mut children);
+        let mut count = 0;
+        let mut same = true;
+        self.visit_layers(&roots[..rc], &children[..cc], |layer| {
+            same &= self.publication.previous[count] == Some(Footprint::from(&layer));
+            count += 1;
+        });
+        same && count == usize::from(self.publication.previous_count)
+    }
+
     fn finish_collect(
         &mut self,
         display: &impl Pixels,
@@ -874,11 +918,10 @@ impl Session<'_> {
         };
         layers[..prev_scene_count].fill(None);
         let mut count = 0;
-        for &(_, slot) in roots {
-            if let Some(window) = self.windows[usize::from(slot)] {
-                self.collect_scene(window, screen, children, layers, &mut count);
-            }
-        }
+        self.visit_layers(roots, children, |layer| {
+            layers[count] = Some(layer);
+            count += 1;
+        });
         let shape = self.cursor_shape();
         let full = !display.retains_frame()
             || !self.publication.initialized

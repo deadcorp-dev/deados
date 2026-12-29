@@ -47,6 +47,9 @@ pub(super) enum Builtin {
     Less,
     Greater,
     Tex,
+    TexRect,
+    SizeRect,
+    FetchRect,
     Tex1D,
     Fetch1D,
     Size1D,
@@ -244,7 +247,18 @@ pub(super) fn math(op: Builtin, a: V, b: V, c: V, n: usize) -> V {
                 [0.; 4]
             }
         }
-        Dx | Dy | Tex | Tex1D | Size1D | Fetch1D | Shadow { .. } | Size { .. } | Fetch { .. } => {
+        Dx
+        | Dy
+        | Tex
+        | Tex1D
+        | TexRect
+        | SizeRect
+        | FetchRect
+        | Size1D
+        | Fetch1D
+        | Shadow { .. }
+        | Size { .. }
+        | Fetch { .. } => {
             unreachable!("the caller reads textures and gradients")
         }
     }
@@ -490,11 +504,19 @@ impl Machine {
                     r[d] = match op {
                         Dx => g[ia].x,
                         Dy => g[ia].y,
+                        SizeRect | FetchRect => {
+                            let binding = TextureUnit::rectangle(a[0] as usize);
+                            if op == SizeRect {
+                                let [w, h] = textures.explicit_size(binding, 0);
+                                [w as f32, h as f32, 0., 0.]
+                            } else {
+                                textures
+                                    .fetch_level(binding, [b[0] as i32, b[1] as i32], 0)
+                                    .unwrap_or([0., 0., 0., 1.])
+                            }
+                        }
                         Size1D | Fetch1D => {
-                            let binding = TextureUnit {
-                                unit: a[0] as usize,
-                                line: true,
-                            };
+                            let binding = TextureUnit::ordinary(a[0] as usize, true);
                             if op == Size1D {
                                 [textures.explicit_size(binding, b[0] as i32)[0] as f32; 4]
                             } else {
@@ -525,19 +547,21 @@ impl Machine {
                             }
                             .unwrap_or([0., 0., 0., 1.])
                         }
-                        Tex | Tex1D | Shadow { .. } => {
+                        Tex | Tex1D | TexRect | Shadow { .. } => {
                             let line = op == Tex1D;
-                            if (op == Tex || line)
+                            if matches!(op, Tex | Tex1D | TexRect)
                                 && let Some((tiles, x, y)) = samples
                                 && let Some(value) = tiles.color(pc - 1, x, y)
                             {
                                 r[d] = value;
                                 continue;
                             }
-                            let Some(tex) = textures.sampler_at(TextureUnit {
-                                unit: a[0] as usize,
-                                line,
-                            }) else {
+                            let binding = if op == TexRect {
+                                TextureUnit::rectangle(a[0] as usize)
+                            } else {
+                                TextureUnit::ordinary(a[0] as usize, line)
+                            };
+                            let Some(tex) = textures.sampler_at(binding) else {
                                 r[d] = [0., 0., 0., 1.];
                                 continue;
                             };
@@ -557,7 +581,13 @@ impl Machine {
                                 r[d] = tex.compare_point(value[0], b[2] / q, scalar);
                                 continue;
                             }
-                            let uv = [b[0] / q, if line { 0.5 } else { b[1] / q }];
+                            let uv = if op == TexRect {
+                                [b[0] / w, b[1] / h]
+                            } else {
+                                [b[0] / q, if line { 0.5 } else { b[1] / q }]
+                            };
+                            // Rectangle gradients already count texels.
+                            let [w, h] = if op == TexRect { [1.; 2] } else { [w, h] };
                             let rho = if tex.needs_footprint() {
                                 let footprint = |v: V| {
                                     let dq = if projected { v[3] } else { 0. };

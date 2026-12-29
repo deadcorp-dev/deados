@@ -47,6 +47,12 @@ pub(crate) enum Stage {
     SwapFlush,
     RestoreRead,
     RestoreCopy,
+    BlitToFlush,
+    FrameFlush,
+    StreamCall,
+    StreamTrace,
+    StreamPoll,
+    DisplayTrace,
 }
 
 #[cfg(feature = "virgl-profile")]
@@ -62,7 +68,13 @@ pub(super) struct Profile {
     #[cfg(feature = "virgl-profile")]
     pub(super) cadence: Cadence,
     #[cfg(feature = "virgl-profile")]
-    samples: [Sample; Stage::RestoreCopy as usize + 1],
+    pub(super) waiter_checks: u64,
+    #[cfg(feature = "virgl-profile")]
+    pub(super) late_replies: u64,
+    #[cfg(feature = "virgl-profile")]
+    pub(super) blocked_reads: u64,
+    #[cfg(feature = "virgl-profile")]
+    samples: [Sample; Stage::DisplayTrace as usize + 1],
     flushes: [Start; deados_kernel::graphics::virtio::CHAINS],
     frames: [Start; deados_kernel::graphics::virtio::CHAINS],
 }
@@ -99,6 +111,39 @@ impl Profile {
         self.record(Stage::DirectLatency, self.frames[slot]);
         if masked {
             self.record(Stage::MaskedLatency, self.frames[slot]);
+        }
+    }
+
+    /// Device totals, including other clients. Sample only at pool
+    /// reclamation so reporting does not add work to the frame loop.
+    #[cfg(feature = "virgl-profile")]
+    pub(super) fn report_streams(&self, hz: u64, owner: u32) {
+        use Stage::*;
+        use core::fmt::Write;
+        let _ = writeln!(
+            super::Serial::emergency(),
+            "deados: VirGL waiters pid={owner} checks={} visible={} pending_reads={}",
+            self.waiter_checks,
+            self.late_replies,
+            self.blocked_reads
+        );
+        for stage in [
+            BlitToFlush,
+            FrameFlush,
+            StreamCall,
+            StreamTrace,
+            StreamPoll,
+            DisplayTrace,
+        ] {
+            let s = &self.samples[stage as usize];
+            let _ = writeln!(
+                super::Serial::emergency(),
+                "deados: VirGL timing pid={owner} {stage:?} count={} ticks={} peak={} hz={hz} gpu_bytes={}",
+                s.count,
+                s.total,
+                s.peak,
+                core::mem::size_of::<super::Gpu>()
+            );
         }
     }
 

@@ -590,6 +590,51 @@ fn gl_texture_channel_selection_and_subtraction() {
 
 #[cfg(feature = "gen6-coverage")]
 #[test]
+fn weighted_pixels_use_four_fused_requests_and_discard_a_late_alpha_failure() {
+    use crate::provider::{GL, provider};
+    use deados_softgl::{PixelExpr, PixelOp};
+    let tri = [[0., 0.], [24., 0.], [0., 24.]];
+    let weighted = |i, weight| {
+        PixelExpr::sample(i)
+            .binary(PixelOp::Mul, PixelExpr::constant([weight; 4]))
+            .unwrap()
+    };
+    for fail in [false, true] {
+        let mut device = provider::<GL>().with_word_prefix(true);
+        let samples = device
+            .sample_inputs(
+                [(1, 0xffff0000), (2, 0xff00ff00)].into_iter(),
+                |src, color| src.sample(tri, [[0.; 2]; 3], |_, _| color),
+            )
+            .unwrap();
+        let start = SEQUENCE.get();
+        // 276 covered pixels. Reject the fourth channel of the short tile.
+        FAIL_WORD.set(fail.then_some(start + 8));
+        let result = device.pixel_colors(Some(&samples), || {
+            weighted(1, 0.25).binary(PixelOp::Add, weighted(2, 0.5))
+        });
+        assert_eq!(FAIL_WORD.get(), None);
+        if fail {
+            assert!(result.is_none());
+            assert_eq!(device.fused_tiles(), 7);
+        } else {
+            let colors = result.unwrap();
+            assert_eq!(device.fused_tiles(), 8);
+            assert_eq!(SEQUENCE.get() - start, 8);
+            for y in 0..24 {
+                for x in 0..24 {
+                    assert_eq!(
+                        colors.color(x, y),
+                        (x + y < 23).then_some([0.25, 0.5, 0., 0.75])
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[cfg(feature = "gen6-coverage")]
+#[test]
 fn weighted_color_checks_the_entire_request_budget_before_starting() {
     use crate::provider::{GL, provider};
     use deados_softgl::{PixelExpr, PixelOp};
@@ -597,8 +642,12 @@ fn weighted_color_checks_the_entire_request_budget_before_starting() {
     let side = |i| PixelExpr::sample(i).binary(PixelOp::Mul, k).unwrap();
     // 512*511/2 pixels fit. 513*512/2 would take 513 blocks at
     // eight requests each, exceeding the limit before a single word.
-    for (width, fits) in [(512., true), (513., false)] {
-        let mut device = provider::<GL>();
+    for (width, fuse, fits) in [
+        (512., false, true),
+        (513., false, false),
+        (513., true, true),
+    ] {
+        let mut device = provider::<GL>().with_word_prefix(fuse);
         let tri = [[0., 0.], [width, 0.], [0., width]];
         let samples = device
             .sample_inputs([(1, ()), (2, ())].into_iter(), |src, _| {
@@ -1240,8 +1289,8 @@ fn nine_masked_mad_swizzles_and_negates_samples() {
             .map(|w| u32::from_le_bytes(w.try_into().unwrap())),
     )
     .unwrap();
-    let mut constants = [[0.; 4]; 32];
-    constants[3] = [0.5, 0.25, 1., 2.];
+    let mut constants = crate::nine::PixelConstants::default();
+    constants.float[3] = [0.5, 0.25, 1., 2.];
     assert!(ps.pixel_expression(&constants).is_some());
 }
 
@@ -1668,6 +1717,8 @@ fn float_compute_replays_across_tiles_and_swapped_inputs() {
             (18, &a[4..], &[][..]),
         ] {
             let views = [left, right, &[], &[]];
+            expected.fill(0x12345678);
+            actual.fill(0x12345678);
             p.dispatch([groups, 1], &[&cb], views, &mut expected[16..1100])
                 .unwrap();
             let start = SEQUENCE.get();
@@ -1696,6 +1747,27 @@ fn float_compute_replays_across_tiles_and_swapped_inputs() {
                 blocks * if weighted { 2 } else { 1 }
             );
             assert_eq!(actual, expected, "{}", case.name());
+            if weighted {
+                actual.fill(0x12345678);
+                let start = SEQUENCE.get();
+                p.map_word_stages(
+                    [groups, 1],
+                    &[&cb],
+                    views,
+                    &mut actual[16..1100],
+                    true,
+                    |base, ops, values, second, result| {
+                        assert!(second.is_some());
+                        assert_eq!(ops[0][0], 184 | deados_abi::WORD_WRITE_SECOND);
+                        assert_eq!(ops[1][0], 184);
+                        assert_eq!(ops[2], [640, 0]);
+                        device.words(base, ops, values, second, result)
+                    },
+                )
+                .unwrap();
+                assert_eq!(SEQUENCE.get() - start, blocks);
+                assert_eq!(actual, expected, "fused {}", case.name());
+            }
         }
     }
 }

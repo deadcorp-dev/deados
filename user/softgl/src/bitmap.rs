@@ -182,7 +182,7 @@ impl Context {
                 };
                 return self.error(error);
             };
-            let Some(p) = self.pixel_address(false, data.cast_mut(), extent, 1, None) else {
+            let Some(p) = self.draw_pixel_address(data, extent, 1) else {
                 return;
             };
             if p.is_null() {

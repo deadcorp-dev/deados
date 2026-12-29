@@ -12,6 +12,7 @@ pub use block::BlockFormat;
 mod coverage;
 mod display_list;
 mod frame;
+pub mod stream;
 pub use frame::{FrameApi, FrameStats, Present, flush_device, frame_stats};
 /// The process-wide frame stream, for providers that rasterize outside
 /// a softgl drawable.
@@ -48,6 +49,7 @@ pub use texture::{Texture, TextureRead};
 mod raster;
 pub use coverage::{
     Coverage, CoverageSource, MipFilter, PixelColors, PixelExpr, PixelOp, SampleTiles, Shaded,
+    WordStages,
 };
 use math::{ID, Matrix, mul, transform, unit};
 pub use raster::Surface;
@@ -120,6 +122,8 @@ pub enum Command {
     Color([f32; 3]),
     Normal([f32; 3]),
     Begin(u32),
+    BeginConditionalRender(u32, u32),
+    EndConditionalRender,
     Vertex([f32; 3]),
     End,
     Mode(u32),
@@ -156,7 +160,7 @@ pub struct Context {
     // use raw register bits, interpreted by the shader's declared type.
     generic: [[f32; 4]; 16],
     queries: query::Queries,
-    fences: Vec<usize>,
+    fences: Vec<(usize, Option<stream::Fence>)>,
     textures: Textures,
     targets: framebuffer::Targets,
     pub programs: Programs,
@@ -618,6 +622,16 @@ impl Context {
                 self.used = 0
             }
             _ if self.primitive != 0 => self.error(INVALID_OPERATION),
+            BeginConditionalRender(id, mode) => {
+                if let Err(e) = self.queries.begin_conditional(id, mode) {
+                    self.error(e)
+                }
+            }
+            EndConditionalRender => {
+                if let Err(e) = self.queries.end_conditional() {
+                    self.error(e)
+                }
+            }
             Rect([x1, y1, x2, y2]) => {
                 // Keep Rect atomic in display lists. Replaying a list
                 // inside Begin must not append to or end the outer primitive.
@@ -634,12 +648,14 @@ impl Context {
                     return self.error(INVALID_OPERATION);
                 }
                 if let Some(exe) = self.programs.active()
-                    && (!exe.valid() || exe.load_blocks(&self.buffers).is_none())
+                    && (!exe.valid()
+                        || !self.queries.discard_render()
+                            && exe.load_blocks(&self.buffers).is_none())
                 {
                     return self.error(INVALID_OPERATION);
                 }
                 self.primitive = if mode == 0 { 10 } else { mode };
-                if mode >= 4 {
+                if mode >= 4 && !self.queries.discard_render() {
                     self.directional = self.directional_rows(s);
                 }
                 self.odd = false
@@ -826,6 +842,9 @@ impl Context {
     }
 
     fn vertex(&mut self, s: &mut Surface, position: [f32; 4]) {
+        if self.queries.discard_render() {
+            return;
+        }
         // Compatibility immediate mode uses attribute zero as the vertex
         // command. It consumes current values, never enabled array pointers.
         if let Some(exe) = self.programs.active() {

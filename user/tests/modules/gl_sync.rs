@@ -81,6 +81,12 @@ pub extern "system" fn start() -> ! {
                 let $name=core::mem::transmute::<usize,unsafe extern "system" fn $($sig)+>(address);
             }
         }
+        proc!(glGenQueries, (i32, *mut u32));
+        proc!(glBeginQuery, (u32, u32));
+        proc!(glEndQuery, (u32));
+        proc!(glDeleteQueries, (i32, *const u32));
+        proc!(glBeginConditionalRender, (u32, u32));
+        proc!(glEndConditionalRender, ());
         proc!(glFenceSync, (u32, u32) -> Handle);
         proc!(glIsSync, (Handle) -> u8);
         proc!(glDeleteSync, (Handle));
@@ -105,6 +111,20 @@ pub extern "system" fn start() -> ! {
         glGetInteger64v(0xba2, viewport.as_mut_ptr());
         check("wide", viewport == [0, 0, 64, 64, -1] && glGetError() == 0);
 
+        let mut query = 0;
+        glGenQueries(1, &mut query);
+        glEndConditionalRender();
+        check("unmatched", glGetError() == 0x502);
+        glBeginConditionalRender(0, 0x8e13);
+        check("missing", glGetError() == 0x501);
+        glBeginQuery(0x8914, query);
+        glBeginConditionalRender(query, 0x8e13);
+        check("active", glGetError() == 0x502);
+        glEndQuery(0x8914);
+        glBeginConditionalRender(query, 0);
+        check("bad_mode", glGetError() == 0x500);
+        glBeginConditionalRender(query, 0x8e17);
+        check("inverted", glGetError() == 0);
         glEnable(0xb71);
         glClearColor(0., 0., 0., 1.);
         glClear(0x4100);
@@ -116,6 +136,7 @@ pub extern "system" fn start() -> ! {
         glVertex3f(1., -1., 0.5);
         glVertex3f(-1., 1., 0.5);
         glEnd();
+        glEndConditionalRender();
         glFlush();
         check("flush", glGetError() == 0);
         let list = glGenLists(1);
@@ -151,6 +172,22 @@ pub extern "system" fn start() -> ! {
         );
         glWaitSync(fence, 0, u64::MAX);
         check("server", glGetError() == 0);
+        glBeginConditionalRender(query, 0x8e13);
+        check("predicate", glGetError() == 0);
+        glBeginConditionalRender(query, 0x8e17);
+        check("nested", glGetError() == 0x502);
+        glClearColor(0., 0., 1., 1.);
+        glClear(0x4100);
+        glCallList(list);
+        glBegin(4);
+        glColor3f(0., 0., 1.);
+        glVertex3f(-1., -1., -0.5);
+        glVertex3f(1., -1., -0.5);
+        glVertex3f(-1., 1., -0.5);
+        glEnd();
+        glEndConditionalRender();
+        glDeleteQueries(1, &query);
+        check("discard", glGetError() == 0);
         // Keep the queued color intact. On VirGL the two draws and two
         // depth clears must reach four separate submissions.
         glClear(0x100);

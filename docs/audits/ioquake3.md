@@ -1147,6 +1147,26 @@ python scripts/verify_gl.py pixels packed --reuse-build --arch x64
 python scripts/verify_gl.py pixels --reuse-build --arch x64 --virgl --qemu $qemu
 ```
 
+### Indexed extension discovery
+
+[OpenGL 3.1 section 6.1.5](https://registry.khronos.org/OpenGL/specs/gl/glspec31.pdf#page=240)
+defines indexed extension discovery. The [state queries](../../user/softgl/src/state.rs)
+return the number of GL extension names and expose each one through
+`glGetStringi` on a current WGL context. This leaves the reported version
+and extension set unchanged. The [context probe](../../user/tests/modules/gl_context.rs)
+checks each indexed name against the compatibility string, the first index
+past the end and an invalid name. The provider tests also cover the largest
+unsigned index and a query between Begin and End.
+
+On 2026-12-26 each of the x64 and x86 context guests matched 72 checks
+from the corresponding executable on Windows 10.0.26300.10251 AMD64 at
+medium integrity with Intel Iris Xe Graphics 32.0.101.7088. Each VirGL
+report included one direct presentation and two texture uploads. The
+verifier checked process cleanup. The probe SHA-256 digests were
+`4a807336683b116054d67746feccd990e141a13effbfdc8eec869b3fc69f4966`
+for x64 and `0ee0adb177514de0236e645a31c6c9e5894c9917651e80ae4524c56151ed1921`
+for x86.
+
 ### OpenGL compute dispatch
 
 The [WGL provider](../../user/win32/src/graphics_api/programmable.rs)
@@ -1170,10 +1190,20 @@ The subset leaves the reported context version and extension list unchanged.
   indexed ranges. An empty grid performs no shader accesses. Access
   failures leave the destination unchanged. These are implementation
   safeguards, including for shaders with undefined out-of-range reads.
-* [Expression evaluation](../../user/softgl/src/shader/compute/execute.rs)
+* [Dense uint dispatches](d3d11.md#larger-grids-and-adjacent-draws)
+  can keep full buffers on VirGL2 across dispatches and a draw with
+  [resident positions and colors](d3d11.md#resident-vertex-positions),
+  [texture coordinates](d3d11.md#resident-texture-coordinates) and
+  [16-bit or 32-bit indices](d3d11.md#indexed-vertex-fetch).
+  The compiler checks the address coefficients once for the grid. The
+  GPU computes the flattened index for each invocation.
+* For tiled work, [expression evaluation](../../user/softgl/src/shader/compute/execute.rs)
   handles addresses, guards and grid inputs on the CPU. Up to eight
   final operations with constants, scalar uniforms and a second input
   can use the [VirGL2 word transport](d3d11.md#virgl2-compute-dispatch).
+  [Paired registers](d3d11.md#paired-registers-and-resident-compute-results)
+  let the compiler remove arithmetic on the second input from the CPU
+  evaluation graph unless another address, guard or input also needs it.
   This includes unsigned sums, products, masks, shifts and binary32
   sums and products. Rejected tiles or stale completions discard all
   staged results before software replay. The stores remain CPU-owned.
@@ -1437,14 +1467,15 @@ fence remains usable after switching back.
 
 The original glFlush and glFinish resolved display lists but could
 leave frame commands in the [recorder](../../user/softgl/src/frame.rs).
-Both calls and glFenceSync now submit that stream. The kernel
-[submits each packet](../../kernel/src/drivers/virtgpu/frame.rs)
-through [render_words](../../kernel/src/drivers/virtgpu/queue.rs),
-which waits for the response. The provider publishes a fence name
-only after successful completion. The [recording transport tests](../../user/softgl/src/tests/device.rs)
-check the submission precedes the first poll, leaves the planes
-on the device, skips empty submissions and returns no name after
-an injected failure.
+Both calls and glFenceSync now submit that stream. The original
+implementation waited before publishing each fence. The
+[shared queue](d3d11.md#frame-queue-and-reuse) now allows a VirGL
+fence to refer to an outstanding batch. A zero-timeout client wait
+polls it. A positive timeout can suspend the caller. The
+[recording transport tests](../../user/softgl/src/tests/device.rs)
+check that submission precedes the first poll and leaves the planes
+on the device. They also cover expiration, wakeup, repeated queries,
+deletion while pending and failed capture or completion.
 
 The probe clears the window, draws a green background triangle
 and flushes. It draws a red rectangle from a display list, inserts
@@ -3032,6 +3063,59 @@ existing high-bit compute query and range detachment checks.
 Both images contain kernel
 `47f0aeed07fda25aad02e29a7571301e9a254cbc9651c9e625d24ac2c83be4b5`.
 
+### Current attributes and attached shaders
+
+OpenGL [3.1 section 2.7](https://registry.khronos.org/OpenGL/specs/gl/glspec31.pdf#page=36)
+defines the component counts, types and default values. All 28 missing
+short, double, integer vector and normalized forms now use the same
+floating current attribute state. The I forms retain their separate
+integer path. The current context uses the signed normalization
+rule in [OpenGL 4.6 section 2.3.5](https://registry.khronos.org/OpenGL/specs/gl/glspec46.core.pdf#page=47)
+and the existing vertex array decoder, matching this Windows driver.
+Zero stays zero. The older GL 3.1 equation 2.2 for current attributes
+would give a positive offset at zero. There is no separate legacy
+conversion mode.
+
+[GetAttachedShaders](https://registry.khronos.org/OpenGL/specs/gl/glspec31.pdf#page=246)
+reads the live attachment list. The probe checks empty and truncated
+results, optional count, negative capacity, shader and invalid names,
+untouched outputs on errors, pending deletion and detachment from
+a current program marked for deletion. A separate unit test deletes
+a shader held by two programs and verifies final collection.
+
+On Windows 10.0.26300.10251 at medium integrity, Intel Iris Xe
+32.0.101.7088, the first shader probe failed the normalized uint
+vector check. Reading the four components on both architectures
+for 0, 858993459, 2576980377 and UINT_MAX gave 0, 0.2000001072883606,
+0.6000003218650818 and 1.0000004768371582 with no error. The probe
+retains that exact observation as a separate marker. DeadOS must
+return the binary32 representations of 0, 0.2, 0.6 and 1.
+The comparator excludes the separate marker from the match count.
+
+The same x64 probe e24f471e6ba2b0cd failed on the previous runtime
+a26581ee754c5b83 at glGetAttachedShaders, exit 253, trace u996hbow.
+It then passed with runtime 1bf5533c92ea1017, trace 5c8mquuh.
+The x86 probe e9b79fb4d91e5a1a passed with runtime 705a229d728c63d2,
+trace 0qc9ygn7. Each checked 129 matching results, the separate
+uint endpoint and process cleanup on kernel ff7636db64dcbbef.
+These are API and pixel checks without VirGL attribution.
+
+```powershell
+foreach ($arch in @('x64','x86')) {
+    py -3 -B scripts/verify_gl.py shader --arch $arch --reuse-build --qemu $qemu --trace-dir target/gpu-evidence
+    py -3 -B scripts/verify_gl.py locations intattrib --arch $arch --reuse-build --virgl --qemu $qemu --trace-dir target/gpu-evidence
+}
+```
+
+The [VirGL regression traces](d3d11.md#resident-conditional-selection)
+also exercise current values in a shader drawing two adjacent quads.
+One translation uses double input and two color slots use normalized
+unsigned bytes and direct shorts. All 4,096 pixels and both selected
+front-buffer colors matched. The locations probes matched 39 checks
+each, with five submissions, 12 triangles, six explicit reads and
+one direct presentation. The integer input controls matched 62 each
+plus two separately checked unsigned uniform differences.
+
 ### Integer vertex inputs
 
 The [integer entry points](../../user/win32/src/graphics_api/programmable/vertex.rs)
@@ -3251,6 +3335,63 @@ Debian VirGL the x86 1D texture, x64 buffer storage and x86 feedback
 replay probes matched 34 of 36, 74 of 78 and 68 of 73 Windows results
 respectively. They passed their existing separate specification checks
 and full window comparisons.
+
+### Rectangle textures
+
+The mutable image and parameter checks follow
+[OpenGL 3.1 section 3.8](https://registry.khronos.org/OpenGL/specs/gl/glspec31.pdf).
+The sampler signatures follow
+[GLSL 1.40 section 8.7](https://registry.khronos.org/OpenGL/specs/gl/GLSLangSpec.1.40.pdf).
+[ARB_texture_storage](https://registry.khronos.org/OpenGL/extensions/ARB/ARB_texture_storage.txt)
+limits immutable rectangle textures to one level. A rectangle has its
+own generation on each of 16 programmable units. A rebind preserves
+filters. The sampler uses normalized coordinates on the device and
+texel units for incoming derivatives. No new extension is reported.
+
+Run `scripts/verify_gl.py recttex rectstream --arch x64 --virgl
+--qemu PATH --trace-dir target/gpu-evidence`, then repeat on x86.
+The [two probes](../../user/tests/modules/gl_recttex.rs) use Windows
+10.0.26300.10251 at medium integrity with the Intel Iris Xe driver
+32.0.101.7088. Windows accepted level one for a rectangle definition
+and two levels for immutable storage. Separate x64 checks observed
+zero error and an immutable level count of two. DeadOS must return
+INVALID_VALUE and INVALID_OPERATION respectively. The verifier
+excludes these differences from its match count.
+
+The original guest failed eleven rectangle checks in trace
+`y3cfat0k` and thirteen compute rectangle checks in
+`mw3cc1sw`. The latter used the same executable as below.
+With kernel `4b37d4c97381f71c` and the updated runtime, all
+four runs drew four triangles in two submissions and presented once
+directly. The x64 images used a private copy of the runtime. No
+snapshot or demotion was recorded. The counts below are positive
+QEMU 3D samples across each VM lifetime on the Intel ICD. Other
+guests and builds could be active during these correctness checks.
+
+| Probe | EXE SHA-256 prefix | Windows matches | Trace | QEMU PID | 3D samples |
+|---|---|---:|---|---:|---:|
+| recttex x64 | ee6858f0c326982d | 16/17 | vn4guqty | 53300 | 8 |
+| recttex x86 | 6a8d2f88ae396d3d | 16/17 | _viol_2r | 14160 | 7 |
+| rectstream x64 | bfb16592ed854e4f | 17/19 | 7bdh8swr | 2080 | 6 |
+| rectstream x86 | af12895dd7b4646f | 17/19 | 2fpf6oe0 | 48924 | 6 |
+
+The host-data case read back the 4 by 2 image and checked two full
+64 by 64 draws, including the row change. The stream case used a
+512-word uint dispatch, the first eight texels at word 257 and a
+four-texel replacement at word 13. Both writes named the same texture.
+Each was deferred with zero prior surface reads. Separate scissors
+kept the lower half of the first draw and the upper half of the
+second. The buffer name was deleted before the second draw. Only
+the final frame was read. The stream itself was never read back.
+The frame counters recorded zero ordinary texture uploads and one
+surface read. The programmable vertex setup still runs on the CPU.
+
+The four standard VGA controls verified all 4,096 displayed pixels
+each. The host-data traces were `qze9vrhi` and `at3638ti`.
+The compute traces were `bcp40it9` and `4qtx_3pu`.
+The latter had no VirGL stream or image markers. These controls
+establish software behavior and visible pixels only. The VirGL runs
+checked front-buffer pixels and a fenced presentation.
 
 ### One-dimensional textures
 

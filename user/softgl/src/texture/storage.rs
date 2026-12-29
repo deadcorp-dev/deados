@@ -83,7 +83,7 @@ impl Context {
         internal: u32,
         extent: [i32; 2],
     ) {
-        let Some(slot) = self.texture_slot(texture.into(), Some(TEXTURE_2D)) else {
+        let Some(slot) = self.plane_slot(texture.into()) else {
             return;
         };
         self.allocate_levels(slot, levels, internal, extent, 0, true, true);
@@ -165,7 +165,10 @@ impl Context {
         {
             return self.error(INVALID_ENUM);
         }
-        if immutable && levels as u32 > size[0].max(size[1]).ilog2() + 1 {
+        if immutable
+            && (levels as u32 > size[0].max(size[1]).ilog2() + 1
+                || slot.target == TEXTURE_RECTANGLE && levels > 1)
+        {
             return self.error(INVALID_OPERATION);
         }
         let mut chain = Vec::new();

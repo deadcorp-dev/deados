@@ -138,10 +138,7 @@ fn fixed_textures(c: &Context, tri: &[Vertex; 3], source: Vertex) -> Option<Shad
     let coords = |i| {
         tri.iter().all(|v| v.coordinate(i)[3] == 1.).then(|| {
             (
-                crate::texture::TextureUnit {
-                    unit: i,
-                    line: c.textures.fixed_line(i),
-                },
+                crate::texture::TextureUnit::ordinary(i, c.textures.fixed_line(i)),
                 tri.map(|v| {
                     let [s, t, _, _] = v.coordinate(i);
                     [s, t]
@@ -739,7 +736,9 @@ impl Surface {
         let Some((state, triangles)) = self.pixel_packet(c, size, true) else {
             return Ok(false);
         };
-        let Some((_, image)) = self.window_snapshot(origin, size)? else {
+        let Some((_, frame::WindowSource::Snapshot(image))) =
+            self.window_source(origin, size, false)?
+        else {
             return Ok(false);
         };
         self.record_pixels(state, &triangles, image.handle)
@@ -748,11 +747,12 @@ impl Surface {
     }
 
     /// The caller has selected the default framebuffer's color buffer.
-    pub(crate) fn window_snapshot(
+    pub(crate) fn window_source(
         &mut self,
         [x, y]: [i32; 2],
         [w, h]: [usize; 2],
-    ) -> Result<Option<(&'static FrameApi, frame::DeviceTexture)>, ()> {
+        distinct_target: bool,
+    ) -> Result<Option<(&'static FrameApi, frame::WindowSource)>, ()> {
         if !self.device.active
             || x < 0
             || y < 0
@@ -766,11 +766,82 @@ impl Surface {
         let top = self.height - y as usize - h;
         let rect = [x as u32, top as u32, w as u32, h as u32];
         let api = self.device.api.ok_or(())?;
+        if distinct_target && (api.surface_sampling)() {
+            return Ok(Some((
+                api,
+                frame::WindowSource::Surface {
+                    handle: self.device.handle,
+                    rect,
+                    extent: [self.width as u32, self.height as u32],
+                },
+            )));
+        }
         let source = frame::snapshot(api, self.device.handle, rect).inspect_err(|_| {
             frame::count(|s| s.failed = true);
             self.device_lost();
         })?;
-        Ok(source.map(|texture| (api, texture)))
+        Ok(source.map(|texture| (api, frame::WindowSource::Snapshot(texture))))
+    }
+
+    /// Fetch packed colors and optionally clip coordinates from immutable
+    /// compute results. Only inline positions need CPU projection.
+    pub(crate) fn stream_triangles(
+        &mut self,
+        c: &Context,
+        stream: &crate::stream::Stream,
+        first: u32,
+        count: usize,
+        positions: Option<crate::stream::PositionStream<'_>>,
+        vertex: impl Fn(usize) -> Option<[f32; 4]>,
+    ) -> bool {
+        if self.offscreen()
+            || self.list_pending()
+            || !self.device.ready()
+            || c.viewport != [0, 0, self.width as i32, self.height as i32]
+        {
+            return false;
+        }
+        let Some(api) = self.device.api else {
+            return false;
+        };
+        let slot = c.state.draw.iter().position(|&mode| mode != 0);
+        let Some(state) = self.device_state(api, c, None, slot) else {
+            return false;
+        };
+        let payload = frame::state_payload(&state);
+        let header = 1 + payload.len();
+        let mut packet = alloc::vec::Vec::new();
+        let inline = if positions.is_none() { count } else { 0 };
+        if packet.try_reserve_exact(header + inline * 4).is_err() {
+            return false;
+        }
+        packet.push(f::STATE | ((payload.len() as u32) << 8));
+        packet.extend_from_slice(payload);
+        for i in 0..inline {
+            let Some([x, y, z, w]) = vertex(i) else {
+                return false;
+            };
+            if w != 1. || ![x, y, z].iter().all(|v| (-1.0..=1.0).contains(v)) {
+                return false;
+            }
+            packet.extend([x, -y, z, w].map(f32::to_bits));
+        }
+        if !self.device_promote(true) || !frame::flush_device() {
+            return false;
+        }
+        let submitted = match positions {
+            Some(p) => stream.draw_resident(self.device.handle, first, count as u32, &packet, p),
+            None => stream.draw(self.device.handle, first, header, &packet),
+        };
+        if !submitted {
+            return false;
+        }
+        self.device.stale = [true; 2];
+        frame::count(|s| {
+            s.triangles += count as u64 / 3;
+            s.submits += 1;
+        });
+        true
     }
 
     /// Record a projected filled triangle. False leaves it to the CPU.

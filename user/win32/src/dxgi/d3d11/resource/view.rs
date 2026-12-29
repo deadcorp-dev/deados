@@ -530,12 +530,17 @@ pub(in crate::dxgi::d3d11) unsafe extern "system" fn clear_view(
             view.pack(color.read())
         } else {
             let word = pack(color.read(), (*v).format);
-            if (*ctx).batch.defer_color(&(*ctx).state, v, word) {
+            let single = (*r).copy_target().is_some_and(|desc| {
+                desc.bind == 0x20 && matches!(desc.format, 28 | BGRA) && desc.format == (*v).format
+            });
+            if (*ctx).batch.defer_color(&(*ctx).state, v, word, single) {
                 return;
             }
             [word, 0]
         };
-        resolve_draws(ctx);
+        if !(*ctx).batch.clear_detached(r) {
+            resolve_draws(ctx);
+        }
         if (*v).clear(pixel, u32::MAX).is_none() {
             return fault(ctx);
         }
@@ -679,6 +684,23 @@ impl View {
         ShaderBuffer::new(self.format, bytes, self.first, self.count)
     }
 
+    pub(in crate::dxgi::d3d11) fn stream_buffer(
+        &self,
+        n: usize,
+        stride: u8,
+    ) -> Option<(&Resource, usize)> {
+        let r = unsafe { &*self.resource };
+        let Desc::Buffer(b) = r.desc else { return None };
+        (!r.mapped
+            && stride <= 1
+            && b.stride == 4 * u32::from(stride)
+            && self.raw() == (stride == 0)
+            && b.bytes % 4 == 0
+            && n <= self.count as usize
+            && self.first.checked_add(self.count)? <= b.bytes / 4)
+            .then_some((r, self.first as usize))
+    }
+
     // A raw declaration has stride zero. Its view counts individual
     // words. Structured views count whole records of the declared stride.
     pub(in crate::dxgi::d3d11) fn words(&self, stride: u8) -> Option<(*mut u32, usize)> {
@@ -695,6 +717,7 @@ impl View {
         if first + len > r.layout.size() / 4 {
             return None;
         }
+        r.resolve_stream();
         // The view pins the aligned allocation. Dispatch verifies disjointness.
         Some((unsafe { r.bytes.cast::<u32>().add(first) }, len))
     }

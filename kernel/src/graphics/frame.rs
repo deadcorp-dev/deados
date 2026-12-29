@@ -13,6 +13,52 @@ pub fn copy_fits([w, h]: [u32; 2], [x, y, width, height]: [u32; 4]) -> bool {
         && y.checked_add(height).is_some_and(|bottom| bottom <= h)
 }
 
+/// Byte budget for backend objects, including inactive objects waiting
+/// for reuse or for a destruction fence. The backend decides what to
+/// charge. Failed insertions never consume credit.
+pub struct Budget {
+    limit: usize,
+    current: usize,
+    peak: usize,
+}
+
+impl Budget {
+    pub fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            current: 0,
+            peak: 0,
+        }
+    }
+
+    pub fn usage(&self) -> (usize, usize) {
+        (self.current, self.peak)
+    }
+
+    /// Idle objects are expendable. Cap retention by both logical
+    /// headroom and guest free RAM. This is not a host VRAM estimate.
+    pub fn cache_target(&self, ceiling: usize, free_pages: usize) -> usize {
+        ceiling
+            .min((self.limit - self.current) / 4)
+            .min(free_pages.saturating_mul(4096) / 16)
+    }
+
+    pub fn reserve<T>(&mut self, bytes: usize, insert: impl FnOnce() -> Option<T>) -> Option<T> {
+        let next = self.current.checked_add(bytes)?;
+        if next > self.limit {
+            return None;
+        }
+        let value = insert()?;
+        self.current = next;
+        self.peak = self.peak.max(next);
+        Some(value)
+    }
+
+    pub fn release(&mut self, bytes: usize) {
+        self.current -= bytes;
+    }
+}
+
 /// One validated STATE payload. The texture handle is unresolved.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct State {
@@ -266,6 +312,21 @@ impl<'a> Decoder<'a> {
         self
     }
 
+    /// Recognize an entire one-triangle pass, never a prefix of a batch.
+    pub fn surface_triangle(mut self) -> Option<(State, &'a [u32])> {
+        let Command::State(s) = self.next()?.ok()? else {
+            return None;
+        };
+        let Command::Triangles(f::VertexColor::Unorm8, vertices) = self.next()?.ok()? else {
+            return None;
+        };
+        (self.words.is_empty()
+            && vertices.len() == 3 * f::VERTEX_WORDS
+            && s.combine() == f::COMBINE_REPLACE
+            && s.texture & f::SURFACE_VIEW != 0)
+            .then_some((s, vertices))
+    }
+
     pub fn for_surface(words: &'a [u32], width: u32, height: u32, kind: f::DepthFormat) -> Self {
         Self {
             stencil: kind == f::DepthFormat::Unorm24Stencil8,
@@ -353,6 +414,15 @@ pub struct Table<T, S> {
     _value: core::marker::PhantomData<T>,
 }
 
+/// Only a retired slot can relieve a quota or table shortage. A parked
+/// object still owns its device names until destruction has completed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Admission {
+    Vacant(usize),
+    Evict(usize),
+    Blocked,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(C)]
 pub struct Slot<T> {
@@ -371,26 +441,81 @@ impl<T: Copy + Default, S: AsMut<[Slot<T>]> + AsRef<[Slot<T>]>> Table<T, S> {
         }
     }
 
+    /// Rebuilt devices must never recycle a name from a lost context.
+    pub fn last_handle(&self) -> u32 {
+        self.serial
+    }
+
+    pub fn resume_after(&mut self, serial: u32) {
+        self.serial = self.serial.max(serial);
+    }
+
     pub fn into_slots(self) -> S {
         self.slots
     }
 
-    /// Returns the new handle and its slot. Each owner keeps one slot free
-    /// for others when it would otherwise take the last one.
-    pub fn insert(&mut self, owner: u32, value: T, quota: usize) -> Option<(u32, usize)> {
-        let slots = self.slots.as_mut();
-        let used = slots.iter().filter(|s| s.owner == owner).count();
-        if owner == 0 || used >= quota || self.serial >= 0x7fff_ffff {
-            return None;
+    /// A process at quota can only benefit from retiring its own
+    /// storage. Prefer its own cache even on global slot exhaustion.
+    pub fn admission(&self, owner: u32, quota: usize) -> Admission {
+        if owner == 0 || quota == 0 || self.serial >= 0x7fff_ffff {
+            return Admission::Blocked;
         }
-        let index = slots.iter().position(|s| s.owner == 0)?;
+        let slots = self.slots.as_ref();
+        let used = slots.iter().filter(|s| s.owner == owner).count();
+        if used < quota
+            && let Some(i) = slots.iter().position(|s| s.owner == 0)
+        {
+            return Admission::Vacant(i);
+        }
+        if let Some((i, ..)) = self.parked(Some(owner)) {
+            return Admission::Evict(i);
+        }
+        if used < quota
+            && let Some((i, ..)) = self.parked(None)
+        {
+            return Admission::Evict(i);
+        }
+        Admission::Blocked
+    }
+
+    pub fn insert(&mut self, owner: u32, value: T, quota: usize) -> Option<(u32, usize)> {
+        let Admission::Vacant(index) = self.admission(owner, quota) else {
+            return None;
+        };
+        Some(self.assign(index, owner, value))
+    }
+
+    /// The backend may rank free storage by reuse cost. It cannot
+    /// override ownership, quota or generation checks.
+    pub fn insert_ranked<K: Ord>(
+        &mut self,
+        owner: u32,
+        value: T,
+        quota: usize,
+        mut cost: impl FnMut(usize) -> K,
+    ) -> Option<(u32, usize)> {
+        let Admission::Vacant(_) = self.admission(owner, quota) else {
+            return None;
+        };
+        let index = self
+            .slots
+            .as_ref()
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.owner == 0)
+            .min_by_key(|(i, _)| cost(*i))?
+            .0;
+        Some(self.assign(index, owner, value))
+    }
+
+    fn assign(&mut self, index: usize, owner: u32, value: T) -> (u32, usize) {
         self.serial += 1;
-        slots[index] = Slot {
+        self.slots.as_mut()[index] = Slot {
             owner,
             id: self.serial,
             value,
         };
-        Some((self.serial, index))
+        (self.serial, index)
     }
 
     pub fn find(&self, owner: u32, id: u32) -> Option<(usize, T)> {
@@ -404,6 +529,66 @@ impl<T: Copy + Default, S: AsMut<[Slot<T>]> + AsRef<[Slot<T>]>> Table<T, S> {
             .map(|i| (i, self.slots.as_ref()[i].value))
     }
 
+    /// Drop the public name but keep the device slot charged to its owner.
+    /// No client lookup can address id zero. Only the same owner may revive
+    /// an exact match, with a new generation and ordered device access.
+    pub fn park(&mut self, owner: u32, id: u32) -> Option<usize> {
+        let (index, _) = self.find(owner, id)?;
+        self.slots.as_mut()[index].id = 0;
+        Some(index)
+    }
+
+    pub fn parked(&self, owner: Option<u32>) -> Option<(usize, u32, T)> {
+        self.slots
+            .as_ref()
+            .iter()
+            .enumerate()
+            .find(|(_, s)| s.owner != 0 && s.id == 0 && owner.is_none_or(|pid| s.owner == pid))
+            .map(|(i, s)| (i, s.owner, s.value))
+    }
+
+    pub fn revive(&mut self, owner: u32, value: T) -> Option<(u32, usize)>
+    where
+        T: Eq,
+    {
+        if owner == 0 || self.serial >= 0x7fff_ffff {
+            return None;
+        }
+        let index = self
+            .slots
+            .as_ref()
+            .iter()
+            .position(|s| s.owner == owner && s.id == 0 && s.value == value)?;
+        self.serial += 1;
+        self.slots.as_mut()[index].id = self.serial;
+        Some((self.serial, index))
+    }
+
+    pub fn discard_parked(&mut self, index: usize) -> Option<T> {
+        let s = self.slots.as_mut().get_mut(index)?;
+        if s.owner == 0 || s.id != 0 {
+            return None;
+        }
+        Some(core::mem::take(s).value)
+    }
+
+    /// Resolve a texture operand without allowing a live surface view
+    /// to alias the current output, another owner or a retired handle.
+    pub fn sampled_slot<U: Copy + Default, R: AsMut<[Slot<U>]> + AsRef<[Slot<U>]>>(
+        &self,
+        owner: u32,
+        handle: u32,
+        surfaces: &Table<U, R>,
+        target: usize,
+        surface_sampling: bool,
+    ) -> Option<usize> {
+        if handle & f::SURFACE_VIEW == 0 {
+            return self.find(owner, handle).map(|(slot, _)| slot);
+        }
+        let (slot, _) = surfaces.find(owner, handle ^ f::SURFACE_VIEW)?;
+        (surface_sampling && slot != target).then(|| self.slots.as_ref().len() + slot)
+    }
+
     pub fn set(&mut self, index: usize, value: T) {
         self.slots.as_mut()[index].value = value;
     }
@@ -414,13 +599,18 @@ impl<T: Copy + Default, S: AsMut<[Slot<T>]> + AsRef<[Slot<T>]>> Table<T, S> {
         Some((index, value))
     }
 
+    /// Parked slots have no public name, but still require device teardown.
+    pub fn owns_storage(&self, owner: u32) -> bool {
+        owner != 0 && self.slots.as_ref().iter().any(|s| s.owner == owner)
+    }
+
     /// The next slot held by the owner, for teardown one at a time.
     pub fn first(&self, owner: u32) -> Option<(usize, u32, T)> {
         if owner == 0 {
             return None;
         }
         let slots = self.slots.as_ref();
-        let i = slots.iter().position(|s| s.owner == owner)?;
+        let i = slots.iter().position(|s| s.owner == owner && s.id != 0)?;
         Some((i, slots[i].id, slots[i].value))
     }
 
@@ -945,6 +1135,56 @@ mod tests {
     }
 
     #[test]
+    fn surface_views_are_scoped_to_owner_and_exclude_the_draw_target() {
+        let mut textures = Table::new([Slot::default(); 4]);
+        let mut surfaces = Table::new([Slot::default(); 2]);
+        let texture = textures.insert(1, (), 4).unwrap().0;
+        let (source, slot) = surfaces.insert(1, (), 2).unwrap();
+        let (_, target) = surfaces.insert(1, (), 2).unwrap();
+        assert_eq!(texture, source);
+        let view = source | f::SURFACE_VIEW;
+        assert_eq!(
+            textures.sampled_slot(1, texture, &surfaces, slot, false),
+            Some(0)
+        );
+        assert_eq!(
+            textures.sampled_slot(1, view, &surfaces, target, true),
+            Some(4 + slot)
+        );
+        for (owner, output, enabled) in [(2, target, true), (1, slot, true), (1, target, false)] {
+            assert_eq!(
+                textures.sampled_slot(owner, view, &surfaces, output, enabled),
+                None
+            );
+        }
+        assert!(textures.remove(1, view).is_none());
+        surfaces.remove(1, source).unwrap();
+        assert_eq!(surfaces.insert(1, (), 2).unwrap().1, slot);
+        assert_eq!(
+            textures.sampled_slot(1, view, &surfaces, target, true),
+            None
+        );
+    }
+
+    #[test]
+    fn queued_surface_triangle_requires_the_whole_pass() {
+        let mut words = state(f::COMBINE_REPLACE << f::COMBINE_SHIFT, f::SURFACE_VIEW | 2);
+        let n = 3 * f::VERTEX_WORDS;
+        words.push(f::TRIANGLES | (n as u32) << 8);
+        words.resize(words.len() + n, 0);
+        let eligible = |w: &[u32]| Decoder::new(w, 64, 48).surface_triangle().is_some();
+        assert!(eligible(&words));
+        words[8] = 2;
+        assert!(!eligible(&words));
+        words[8] |= f::SURFACE_VIEW;
+        words.push(0);
+        assert!(!eligible(&words));
+        words.pop();
+        words.extend_from_within(..);
+        assert!(!eligible(&words));
+    }
+
+    #[test]
     fn table_handles_are_owned_and_never_reused() {
         let mut t = Table::new([Slot::<u32>::default(); 3]);
         let (a, ia) = t.insert(5, 10, 2).unwrap();
@@ -957,6 +1197,109 @@ mod tests {
         assert!(c != a && c != b);
         assert_eq!(t.find(5, a), None);
         assert_eq!(t.first(5).map(|s| s.2), Some(13));
+    }
+
+    #[test]
+    fn retention_tracks_free_pages_and_respects_live_charges() {
+        let mut budget = Budget::new(1 << 30);
+        let limit = 16 << 20;
+        assert_eq!(budget.cache_target(limit, usize::MAX), limit);
+        assert_eq!(budget.cache_target(limit, 4096), 1 << 20);
+        assert_eq!(budget.cache_target(limit, 0), 0);
+        budget.reserve((1 << 30) - 4096, || Some(())).unwrap();
+        assert_eq!(budget.cache_target(limit, 4096), 1024);
+        budget.release((1 << 30) - 4096);
+        assert_eq!(budget.cache_target(limit, 65536), limit);
+    }
+
+    #[test]
+    fn budget_only_charges_successful_insertions_until_final_release() {
+        let mut budget = Budget::new(1024);
+        assert_eq!(budget.reserve(800, || Some(1)), Some(1));
+        assert_eq!(budget.reserve(225, || panic!()), None::<u8>);
+        assert_eq!(budget.reserve(usize::MAX, || panic!()), None::<u8>);
+        assert_eq!(budget.reserve(224, || None::<u8>), None);
+        assert_eq!(budget.usage(), (800, 800));
+        assert!(budget.reserve(224, || Some(())).is_some());
+        budget.release(800);
+        assert_eq!(budget.usage(), (224, 1024));
+        budget.release(224);
+        assert_eq!(budget.usage(), (0, 1024));
+    }
+
+    #[test]
+    fn rebuilt_table_rejects_live_and_parked_names_from_lost_device() {
+        let mut old = Table::new([Slot::default(); 2]);
+        let (a, _) = old.insert(1, 42u32, 2).unwrap();
+        let (b, _) = old.insert(1, 43u32, 2).unwrap();
+        old.park(1, b).unwrap();
+        let mut rebuilt = Table::new([Slot::default(); 2]);
+        rebuilt.resume_after(old.last_handle());
+        let (c, _) = rebuilt.insert(1, 44u32, 2).unwrap();
+        assert!(c > b);
+        rebuilt.resume_after(a);
+        assert!(rebuilt.find(1, a).is_none() && rebuilt.find(1, b).is_none());
+        assert_eq!(rebuilt.last_handle(), c);
+        rebuilt.resume_after(0x7fff_ffff);
+        assert!(rebuilt.insert(1, 44, 2).is_none());
+    }
+
+    #[test]
+    fn quota_pressure_never_trims_an_unrelated_cache() {
+        let mut t = Table::new([Slot::<u32>::default(); 4]);
+        let (other, a) = t.insert(2, 7, 2).unwrap();
+        t.park(2, other).unwrap();
+        let (live, _) = t.insert(1, 8, 2).unwrap();
+        let (mine, b) = t.insert(1, 9, 2).unwrap();
+        assert_eq!(t.admission(1, 2), Admission::Blocked);
+        assert!(t.insert(1, 10, 2).is_none());
+        t.park(1, mine).unwrap();
+        assert_eq!(t.admission(1, 2), Admission::Evict(b));
+        assert_eq!(t.admission(3, 2), Admission::Vacant(3));
+        t.insert(3, 11, 2).unwrap();
+        assert_eq!(t.admission(1, 3), Admission::Evict(b));
+        assert_eq!(t.admission(3, 2), Admission::Evict(a));
+        assert_eq!(t.discard_parked(b), Some(9));
+        let (next, slot) = t.insert(1, 12, 2).unwrap();
+        assert_eq!(slot, b);
+        assert!(next > mine);
+        assert!(t.find(1, mine).is_none());
+        assert_eq!(t.find(1, live).unwrap().1, 8);
+        assert_eq!(t.revive(2, 7).unwrap().1, a);
+        assert_eq!(t.admission(0, 2), Admission::Blocked);
+        assert_eq!(t.admission(3, 0), Admission::Blocked);
+        t.park(1, next).unwrap();
+        t.resume_after(0x7fff_ffff);
+        assert_eq!(t.admission(1, 2), Admission::Blocked);
+    }
+
+    #[test]
+    fn parked_storage_is_charged_and_reused_only_for_exact_private_matches() {
+        let mut t = Table::new([Slot::<u32>::default(); 2]);
+        let (id, slot) = t.insert(7, 42, 1).unwrap();
+        assert!(t.owns_storage(7));
+        assert!(!t.owns_storage(0));
+        assert_eq!(t.park(8, id), None);
+        assert_eq!(t.park(7, id), Some(slot));
+        assert_eq!(t.find(7, id), None);
+        assert_eq!(t.find(7, 0), None);
+        assert_eq!(t.first(7), None);
+        assert!(t.owns_storage(7));
+        assert!(!t.owns_storage(8));
+        assert_eq!(t.insert(7, 42, 1), None);
+        assert_eq!(t.revive(0, 0), None);
+        assert_eq!(t.revive(8, 42), None);
+        assert_eq!(t.revive(7, 41), None);
+        let (next, reused) = t.revive(7, 42).unwrap();
+        assert_eq!(slot, reused);
+        assert_ne!(id, next);
+        assert_eq!(t.discard_parked(slot), None);
+        assert_eq!(t.park(7, next), Some(slot));
+        assert_eq!(t.parked(Some(8)), None);
+        assert_eq!(t.parked(Some(7)), Some((slot, 7, 42)));
+        assert_eq!(t.discard_parked(slot), Some(42));
+        assert!(!t.owns_storage(7));
+        assert_eq!(t.used(), 0);
     }
 
     #[test]

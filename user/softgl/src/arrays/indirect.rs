@@ -72,15 +72,26 @@ impl Context {
             return self.error(INVALID_OPERATION);
         };
         let slot = self.buffers.indirect;
-        let commands = if slot == 0 {
-            if indirect.is_null() {
+        if slot == 0 && indirect.is_null()
+            || slot != 0
+                && self.programs.capturing.is_some()
+                && self.buffers.capture.bound.references(slot)
+        {
+            return self.error(INVALID_OPERATION);
+        }
+        if self.queries.discard_render() && self.recording.is_none() {
+            if !self.draw_sources_available(kind.is_some())
+                || !self.feedback_draw(mode)
+                || self.programs.active().is_some_and(|exe| !exe.valid())
+                || slot != 0 && !self.buffers.covers(slot, indirect as usize, len)
+            {
                 return self.error(INVALID_OPERATION);
             }
+            return;
+        }
+        let commands = if slot == 0 {
             indirect
         } else {
-            if self.programs.capturing.is_some() && self.buffers.capture.bound.references(slot) {
-                return self.error(INVALID_OPERATION);
-            }
             let Some(p) = self.buffers.range(slot, indirect as usize, len) else {
                 return self.error(INVALID_OPERATION);
             };

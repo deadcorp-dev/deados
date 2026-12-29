@@ -216,6 +216,9 @@ impl Context {
             if depth && read.depth_format != draw.depth_format {
                 return Err(INVALID_OPERATION);
             }
+            if c.queries.discard_render() {
+                return Ok(());
+            }
             if read.window && !window.device_read([color, depth || stencil])
                 || draw.window && !window.device_demote()
             {

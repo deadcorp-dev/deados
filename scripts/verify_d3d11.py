@@ -238,6 +238,7 @@ def compile_probe(tree, *, modern_only=False, arch="x64"):
                                ("mrtVertex40", "vs_4_0"), ("mrtPixel40", "ps_4_0"),
                                ("mrtLast40", "ps_4_0"),
                                ("r32Vertex40", "vs_4_0"), ("r32Color40", "ps_4_0"),
+                               ("packedVertex", "vs_4_1"), ("packedRaw", "cs_4_1"),
                                ("r32Read40", "ps_4_0"),
                                ("rgbVertex40", "vs_4_0"), ("rgbUV40", "vs_4_0"),
                                ("rgbSample40", "ps_4_0"), ("rgbRead40", "ps_4_0"),
@@ -277,7 +278,11 @@ def compile_probe(tree, *, modern_only=False, arch="x64"):
                                ("mixbits", "cs_4_1"), ("rawmix", "cs_4_1"),
                                ("matrixTile40", "cs_4_0"), ("matrixTile", "cs_4_1"),
                                ("rawTile", "cs_4_1"), ("rowId", "cs_4_1"),
-                               ("clipRows", "cs_4_1"), ("insideRows40", "cs_4_0"),
+                               ("chooseInput", "cs_4_1"),
+                               ("selectWords", "cs_4_1"),
+                               ("invertWords", "cs_4_1"), ("subtractWords", "cs_4_1"), ("lessWords", "cs_4_1"), ("geWords", "cs_4_1"),
+                               ("combineWords", "cs_4_1"), ("shiftWords", "cs_4_1"), ("signedWords", "cs_4_1"),
+                               ("guarded", "cs_4_1"), ("clipRows", "cs_4_1"), ("insideRows40", "cs_4_0"),
                                ("packTiles40", "cs_4_0"), ("packTiles", "cs_4_1"),
                                ("unpackTiles", "cs_4_1"), ("groupColor", "cs_4_1"), ("groupRow", "cs_4_1"),
                                ("sharedTile", "cs_4_1"), ("broadcast", "cs_4_1"), ("sharedRow40", "cs_4_0"),
@@ -578,6 +583,8 @@ def compile_probe(tree, *, modern_only=False, arch="x64"):
                DEADOS_MRT_LAST=str(tree.parent / "mrtLast40.dxbc"),
                DEADOS_R32_VERTEX=str(tree.parent / "r32Vertex40.dxbc"),
                DEADOS_R32_COLOR=str(tree.parent / "r32Color40.dxbc"),
+               DEADOS_PACKED_RAW=str(tree.parent / "packedRaw.dxbc"),
+               DEADOS_PACKED_VERTEX=str(tree.parent / "packedVertex.dxbc"),
                DEADOS_R32_READ=str(tree.parent / "r32Read40.dxbc"),
                DEADOS_RGB_VERTEX=str(tree.parent / "rgbVertex40.dxbc"),
                DEADOS_RGB_UV=str(tree.parent / "rgbUV40.dxbc"),
@@ -608,6 +615,16 @@ def compile_probe(tree, *, modern_only=False, arch="x64"):
                DEADOS_CS=str(tree.parent / "compute.dxbc"), DEADOS_BITS=str(tree.parent / "bits.dxbc"),
                DEADOS_IMAGES=str(tree.parent / "images.dxbc"), DEADOS_IMAGES40=str(tree.parent / "images40.dxbc"),
                DEADOS_RAWMAP=str(tree.parent / "rawmap.dxbc"),
+               DEADOS_CHOOSE_INPUT=str(tree.parent / "chooseInput.dxbc"),
+               DEADOS_SELECT_WORDS=str(tree.parent / "selectWords.dxbc"),
+               DEADOS_INVERT_WORDS=str(tree.parent / "invertWords.dxbc"),
+               DEADOS_SUBTRACT_WORDS=str(tree.parent / "subtractWords.dxbc"),
+               DEADOS_LESS_WORDS=str(tree.parent / "lessWords.dxbc"),
+               DEADOS_GE_WORDS=str(tree.parent / "geWords.dxbc"),
+               DEADOS_SHIFT_WORDS=str(tree.parent / "shiftWords.dxbc"),
+               DEADOS_SIGNED_WORDS=str(tree.parent / "signedWords.dxbc"),
+               DEADOS_COMBINE_WORDS=str(tree.parent / "combineWords.dxbc"),
+               DEADOS_GUARDED=str(tree.parent / "guarded.dxbc"),
                DEADOS_CLIP_ROWS=str(tree.parent / "clipRows.dxbc"),
                DEADOS_FLOATS=str(tree.parent / "floats.dxbc"), DEADOS_FLOATS40=str(tree.parent / "floats40.dxbc"),
                DEADOS_PAIR=str(tree.parent / "pair.dxbc"), DEADOS_EXCHANGE=str(tree.parent / "exchange.dxbc"),
@@ -651,6 +668,8 @@ def main():
     parser.add_argument("--require-compute", action="store_true",
                         help="Require committed compute results from the VirGL2 device")
     parser.add_argument("--virgl", action="store_true", help="Check VirGL execution and visible presentation in QEMU")
+    parser.add_argument("--trace-dir", type=Path,
+                        help="Save a private serial trace per VM and sample Windows VirGL host counters")
     parser.add_argument("--readback-only", action="store_true",
                         help="Compare VirGL results without checking the SDL window on a local emulator")
     parser.add_argument("--arch", choices=("x86", "x64"), default="x64", help="SDK application architecture")
@@ -708,6 +727,7 @@ def main():
         verifier = verify_compositor.verifier(distro, args.qemu, args.virgl)
         subprocess.run([*verifier, relative(iso),
                         "--d3d-reference", relative(reference),
+                        *(["--trace-dir", args.trace_dir] if args.trace_dir else []),
                         *(["--readback-only"] if args.readback_only else []),
                         *(["--require-compute"] if args.require_compute else []),
                         *(["--coverage", args.coverage] if args.coverage else []),

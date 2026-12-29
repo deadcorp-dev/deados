@@ -68,8 +68,8 @@ pub(crate) fn call(world: &mut World, slot: usize, frame: &Context) -> Result<Op
         return Err(());
     }
     let a = frame.arg(1);
-    world.scanout_barrier(op, a);
     let b = frame.arg(2);
+    world.scanout_barrier(owner, op, a, b);
     let c = frame.arg(3);
     if matches!(
         op,
@@ -1309,7 +1309,7 @@ pub(crate) fn call(world: &mut World, slot: usize, frame: &Context) -> Result<Op
             _ => return Err(()),
         },
         abi::COMPOSITOR => return world.compositor_call(slot, a, b, c),
-        abi::GRAPHICS => world.graphics_call(slot, a, b, c),
+        abi::GRAPHICS => return Ok(world.graphics_call(slot, a, b, c)),
         abi::AUDIO_RENDER => {
             let input = a & abi::AUDIO_INPUT != 0;
             let action = a & !abi::AUDIO_INPUT;

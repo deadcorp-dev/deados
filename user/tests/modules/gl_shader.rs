@@ -158,12 +158,57 @@ pub extern "system" fn start() -> ! {
         );
         check("vertex",compile(vs,c"#version 110\nattribute vec2 pos; attribute vec2 scale; varying vec2 uv; void main(){ uv=pos; gl_Position=vec4(pos*scale,0.0,1.0); }"));
         check("fragment",compile(fs,c"#version 110\nuniform vec4 tint; varying vec2 uv; void main(){ if(uv.x<0.0) discard; gl_FragColor=tint; }"));
+        proc!(glGetAttachedShaders, (u32, i32, *mut i32, *mut u32));
+        proc!(glDetachShader, (u32, u32));
+        let mut names = [0; 3];
+        let mut count = -1;
+        glGetAttachedShaders(program, 3, &mut count, names.as_mut_ptr());
+        check(
+            "attached_empty",
+            count == 0 && names == [0; 3] && glGetError() == 0,
+        );
         glAttachShader(program, vs);
         glAttachShader(program, fs);
         glDeleteShader(fs);
         glDeleteShader(vs);
         check("attached", glIsShader(fs) != 0 && glIsShader(vs) != 0);
         glBindAttribLocation(program, 0, c"pos".as_ptr().cast());
+        glGetAttachedShaders(program, 3, &mut count, names.as_mut_ptr());
+        let attached = |v: [u32; 3]| v == [vs, fs, 0] || v == [fs, vs, 0];
+        check(
+            "attached_pending",
+            count == 2 && attached(names) && glGetError() == 0,
+        );
+        names = [0; 3];
+        glGetAttachedShaders(program, 1, &mut count, names.as_mut_ptr());
+        check(
+            "attached_one",
+            count == 1
+                && (names[0] == vs || names[0] == fs)
+                && names[1..] == [0; 2]
+                && glGetError() == 0,
+        );
+        names = [0; 3];
+        glGetAttachedShaders(program, 0, &mut count, names.as_mut_ptr());
+        check(
+            "attached_zero",
+            count == 0 && names == [0; 3] && glGetError() == 0,
+        );
+        glGetAttachedShaders(program, 2, null_mut(), names.as_mut_ptr());
+        check("attached_optional", attached(names) && glGetError() == 0);
+        for (label, id, limit, error) in [
+            ("attached_limit", program, -1, 0x501),
+            ("attached_bad", u32::MAX, 2, 0x501),
+            ("attached_stage", vs, 2, 0x502),
+        ] {
+            names = [0; 3];
+            count = -1;
+            glGetAttachedShaders(id, limit, &mut count, names.as_mut_ptr());
+            check(
+                label,
+                glGetError() == error && count == -1 && names == [0; 3],
+            );
+        }
         // Avoid generic slots aliased to legacy normal, color or weight state
         // by some compatibility drivers.
         const SCALE: u32 = 15;
@@ -207,6 +252,163 @@ pub extern "system" fn start() -> ! {
         check("attrib_vec3", current_scale() == [0.5, 0.25, 0., 1.]);
         glVertexAttrib1fv(SCALE, vec.as_ptr());
         check("attrib_vec1", current_scale() == [0.5, 0., 0., 1.]);
+        macro_rules! typed {
+            ($name:ident, $ty:ty, $values:expr, $expected:expr) => {{
+                proc!($name, (u32, *const $ty));
+                $name(SCALE, $values.as_ptr());
+                let expected: [f32; 4] = $expected;
+                check(
+                    stringify!($name),
+                    current_scale()
+                        .iter()
+                        .zip(expected)
+                        .all(|(&x, y)| (x - y).abs() <= 0.00000012)
+                        && glGetError() == 0,
+                );
+            }};
+        }
+        macro_rules! direct {
+            ($ty:ty, $a:ident, $b:ident, $c:ident, $d:ident,
+             $av:ident, $bv:ident, $cv:ident, $dv:ident) => {
+                proc!($a, (u32, $ty));
+                proc!($b, (u32, $ty, $ty));
+                proc!($c, (u32, $ty, $ty, $ty));
+                proc!($d, (u32, $ty, $ty, $ty, $ty));
+                let [x, y, z, w] = [-12 as $ty, 3 as $ty, 32767 as $ty, -8 as $ty];
+                $a(SCALE, x);
+                check(
+                    stringify!($a),
+                    current_scale() == [-12., 0., 0., 1.] && glGetError() == 0,
+                );
+                $b(SCALE, x, y);
+                check(
+                    stringify!($b),
+                    current_scale() == [-12., 3., 0., 1.] && glGetError() == 0,
+                );
+                $c(SCALE, x, y, z);
+                check(
+                    stringify!($c),
+                    current_scale() == [-12., 3., 32767., 1.] && glGetError() == 0,
+                );
+                $d(SCALE, x, y, z, w);
+                check(
+                    stringify!($d),
+                    current_scale() == [-12., 3., 32767., -8.] && glGetError() == 0,
+                );
+                typed!($av, $ty, [w], [-8., 0., 0., 1.]);
+                typed!($bv, $ty, [w, z], [-8., 32767., 0., 1.]);
+                typed!($cv, $ty, [w, z, y], [-8., 32767., 3., 1.]);
+                typed!($dv, $ty, [w, z, y, x], [-8., 32767., 3., -12.]);
+            };
+        }
+        direct!(
+            f64,
+            glVertexAttrib1d,
+            glVertexAttrib2d,
+            glVertexAttrib3d,
+            glVertexAttrib4d,
+            glVertexAttrib1dv,
+            glVertexAttrib2dv,
+            glVertexAttrib3dv,
+            glVertexAttrib4dv
+        );
+        direct!(
+            i16,
+            glVertexAttrib1s,
+            glVertexAttrib2s,
+            glVertexAttrib3s,
+            glVertexAttrib4s,
+            glVertexAttrib1sv,
+            glVertexAttrib2sv,
+            glVertexAttrib3sv,
+            glVertexAttrib4sv
+        );
+        typed!(
+            glVertexAttrib4bv,
+            i8,
+            [-128, -2, 3, 127],
+            [-128., -2., 3., 127.]
+        );
+        typed!(
+            glVertexAttrib4iv,
+            i32,
+            [-2, 1, -77777, 65536],
+            [-2., 1., -77777., 65536.]
+        );
+        typed!(glVertexAttrib4ubv, u8, [0, 1, 7, 255], [0., 1., 7., 255.]);
+        typed!(
+            glVertexAttrib4usv,
+            u16,
+            [3, 7, 81, 65535],
+            [3., 7., 81., 65535.]
+        );
+        typed!(
+            glVertexAttrib4uiv,
+            u32,
+            [1, 7, 81, 1234567],
+            [1., 7., 81., 1234567.]
+        );
+        typed!(
+            glVertexAttrib4Nubv,
+            u8,
+            [0, 51, 153, 255],
+            [0., 0.2, 0.6, 1.]
+        );
+        typed!(
+            glVertexAttrib4Nusv,
+            u16,
+            [0, 13107, 39321, 65535],
+            [0., 0.2, 0.6, 1.]
+        );
+        proc!(glVertexAttrib4Nuiv, (u32, *const u32));
+        glVertexAttrib4Nuiv(SCALE, [0, 858993459, 2576980377, u32::MAX].as_ptr());
+        let normalized = current_scale();
+        // Preserve the exact Intel Windows observation, including the
+        // overshoot at UINT_MAX. The guest must return the unit endpoint.
+        if normalized
+            == [
+                0.,
+                0.2000001072883606,
+                0.6000003218650818,
+                1.0000004768371582,
+            ]
+        {
+            check("attrib_uint_overshoot", glGetError() == 0);
+        } else {
+            check(
+                "attrib_uint_normalized",
+                normalized == [0., 0.2, 0.6, 1.] && glGetError() == 0,
+            );
+        }
+        typed!(
+            glVertexAttrib4Nbv,
+            i8,
+            [-128, -64, 0, 127],
+            [-1., -64. / 127., 0., 1.]
+        );
+        typed!(
+            glVertexAttrib4Nsv,
+            i16,
+            [-32768, -16384, 0, 32767],
+            [-1., -16384. / 32767., 0., 1.]
+        );
+        typed!(
+            glVertexAttrib4Niv,
+            i32,
+            [i32::MIN, -1073741824, 0, i32::MAX],
+            [-1., -0.5, 0., 1.]
+        );
+        proc!(glVertexAttrib4Nub, (u32, u8, u8, u8, u8));
+        glVertexAttrib4Nub(SCALE, 255, 0, 255, 0);
+        check(
+            "glVertexAttrib4Nub",
+            current_scale() == [1., 0., 1., 0.] && glGetError() == 0,
+        );
+        glVertexAttrib2s(max_attributes as u32, 1, 1);
+        check(
+            "attrib_bad_set",
+            glGetError() == 0x501 && current_scale() == [1., 0., 1., 0.],
+        );
         glVertexAttrib2f(SCALE, 1., 1.);
         check(
             "attrib_scale",
@@ -527,6 +729,10 @@ pub extern "system" fn start() -> ! {
                 && glGetError() == 0,
         );
         glVertexAttrib2fv(SCALE, [0.5f32, 0.5].as_ptr());
+        check("attrib_vec2", current_scale() == [0.5, 0.5, 0., 1.]);
+        glVertexAttrib2d(SCALE, 0.25, 0.75);
+        check("attrib_fraction", current_scale() == [0.25, 0.75, 0., 1.]);
+        glVertexAttrib2d(SCALE, 0.5, 0.5);
         glBindVertexArray(b);
         check("attrib_shared", current_scale() == [0.5, 0.5, 0., 1.]);
         glClear(0x4000);
@@ -595,6 +801,19 @@ pub extern "system" fn start() -> ! {
         check("copy_deleted", value == 0 && glGetError() == 0);
         glDeleteProgram(program);
         check("still_current", glIsProgram(program) != 0);
+        names = [0; 3];
+        glGetAttachedShaders(program, 3, &mut count, names.as_mut_ptr());
+        check(
+            "attached_current",
+            count == 2 && attached(names) && glGetError() == 0,
+        );
+        glDetachShader(program, vs);
+        names = [0; 3];
+        glGetAttachedShaders(program, 3, &mut count, names.as_mut_ptr());
+        check(
+            "attached_removed",
+            count == 1 && names == [fs, 0, 0] && glIsShader(vs) == 0 && glGetError() == 0,
+        );
         glUseProgram(0);
         check(
             "deleted",

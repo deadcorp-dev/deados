@@ -276,6 +276,19 @@ impl Context {
             )
         }
     }
+    // Reject mapped inputs and live transform feedback aliases even if the
+    // draw is discarded before reading any vertex or index data.
+    fn draw_sources_available(&self, indexed: bool) -> bool {
+        let input = |slot: usize| {
+            slot == 0
+                || !self.buffers.objects[slot - 1].busy()
+                    && !(self.programs.capturing.is_some()
+                        && self.buffers.capture.bound.references(slot))
+        };
+        self.buffers.active.enabled_sources().all(input)
+            && (!indexed || input(self.buffers.active.element))
+    }
+
     /// # Safety
     /// All enabled client arrays must be readable at every supplied index.
     /// Indexed draws require count indices of the indicated unsigned type.
@@ -353,29 +366,150 @@ impl Context {
         if instances == 0 || count == 0 {
             return;
         }
-        // Reject the entire draw before fetching the first vertex.
-        if self
-            .buffers
-            .active
-            .enabled_sources()
-            .any(|slot| slot != 0 && self.buffers.objects[slot - 1].busy())
+        let discard = self.queries.discard_render() && self.recording.is_none();
+        if !self.draw_sources_available(indices.is_some())
+            || discard
+                && (!self.feedback_draw(mode)
+                    || self.programs.active().is_some_and(|exe| !exe.valid()))
         {
             return self.error(INVALID_OPERATION);
         }
-        if self.programs.capturing.is_some()
-            && (self
-                .buffers
-                .active
-                .enabled_sources()
-                .any(|slot| self.buffers.capture.bound.references(slot))
-                || indices.is_some()
-                    && self
-                        .buffers
-                        .capture
-                        .bound
-                        .references(self.buffers.active.element))
+        let programmed = self.programs.active().is_some();
+        if !discard
+            && !programmed
+            && mode == 4
+            && count % 3 == 0
+            && count as u32 <= deados_abi::graphics::STREAM_VERTICES
+            && instances == 1
+            && self.recording.is_none()
+            && self.flags & !(crate::DITHER | crate::state::MULTISAMPLE) == 0
+            && !self.flat
+            && self.matrices[0] == crate::ID
+            && self.matrices[1] == crate::ID
+            && self.textures.fixed_mask() <= 1
+            && self.state.polygon == [0x1b02; 2]
+            && self.state.range == [0., 1.]
+            && self.programs.capturing.is_none()
         {
-            return self.error(INVALID_OPERATION);
+            // A CPU range lookup resolves a pending element buffer. Try
+            // all resident inputs before taking any ordinary byte slices.
+            let textured = self.textures.fixed_mask() == 1;
+            let slot = if textured { COORD } else { 1 };
+            let (position, varying) = (
+                self.buffers.active.fixed[0],
+                self.buffers.active.fixed[slot],
+            );
+            let mut draw = || -> Option<bool> {
+                let stride = if textured {
+                    if self.textures.fixed_line(0)
+                        || self.legacy.generate[0] != 0
+                        || self.matrices[2] != crate::ID
+                        || self.textures.fixed_sampler(0)?.device_combine()?
+                            != deados_abi::graphics::frame::COMBINE_REPLACE
+                        || varying.count != 2
+                        || varying.kind != 0x1406
+                    {
+                        return None;
+                    }
+                    2
+                } else {
+                    if varying.count != 4 || varying.kind != 0x1401 {
+                        return None;
+                    }
+                    1
+                };
+                if !position.enabled
+                    || !varying.enabled
+                    || position.buffer == varying.buffer
+                    || varying.buffer == 0
+                    || varying.step() != stride * 4
+                    || varying.ptr as usize % 4 != 0
+                    || self
+                        .buffers
+                        .active
+                        .fixed
+                        .iter()
+                        .enumerate()
+                        .any(|(i, a)| i != 0 && i != slot && a.enabled)
+                {
+                    return None;
+                }
+                let objects = &self.buffers.objects;
+                let index = if let Some((kind, ptr)) = indices {
+                    let slot = self.buffers.active.element;
+                    let width = width(kind);
+                    if slot == 0
+                        || slot == varying.buffer
+                        || slot == position.buffer
+                        || !matches!(width, 2 | 4)
+                        || ptr as usize % width != 0
+                        || objects[slot - 1].busy()
+                        || params.base_vertex < 0
+                    {
+                        return None;
+                    }
+                    let offset = u32::try_from(ptr as usize / width).ok()?;
+                    Some((&objects[slot - 1].bytes.pending, offset, width as u32))
+                } else {
+                    None
+                };
+                let base = if index.is_some() {
+                    params.base_vertex
+                } else {
+                    first
+                } as usize;
+                let start = u32::try_from(
+                    (varying.ptr as usize / 4).checked_add(base.checked_mul(stride)?)?,
+                )
+                .ok()?;
+                let store = &objects[varying.buffer - 1].bytes;
+                let word = position.ptr as u64 / 4 + base as u64 * 4;
+                let position_store = (word <= u32::MAX as u64
+                    && position.buffer != 0
+                    && position.count == 4
+                    && position.kind == 0x1406
+                    && position.step() == 16
+                    && position.ptr as usize % 4 == 0)
+                    .then(|| &objects[position.buffer - 1].bytes.pending);
+                let colors = store.pending.take()?;
+                let resident = position_store.and_then(|cell| cell.take().map(|job| (cell, job)));
+                let elements = index.and_then(|(cell, first, width)| {
+                    cell.take().map(|job| (cell, job, first, width))
+                });
+                let positions =
+                    resident
+                        .as_ref()
+                        .map(|(_, buffer)| crate::stream::PositionStream {
+                            buffer,
+                            first_word: word as u32,
+                            clip: deados_abi::graphics::StreamClip::Gl,
+                            indices: elements.as_ref().map(|(_, buffer, first, width)| {
+                                crate::stream::IndexStream {
+                                    buffer,
+                                    first: *first,
+                                    width: *width,
+                                }
+                            }),
+                        });
+                let done = (!textured || positions.is_some())
+                    && (index.is_none() || (positions.is_some() && elements.is_some()))
+                    && s.stream_triangles(self, &colors, start, count as usize, positions, |i| {
+                        // SAFETY: only nonindexed draws with inline positions
+                        // reach this closure, with the original array range.
+                        unsafe { self.buffers.read(position, base + i, false) }
+                    });
+                if let Some((cell, job, _, _)) = elements {
+                    cell.set(Some(job));
+                }
+                if let Some((cell, job)) = resident {
+                    cell.set(Some(job));
+                }
+                store.pending.set(Some(colors));
+                Some(done)
+            };
+            if draw() == Some(true) {
+                return;
+            }
         }
         let mut indices = indices;
         if let Some((kind, ptr)) = indices {
@@ -383,6 +517,16 @@ impl Context {
                 return self.error(INVALID_VALUE);
             }
             if self.buffers.active.element != 0 {
+                if discard {
+                    if !self.buffers.covers(
+                        self.buffers.active.element,
+                        ptr as usize,
+                        count as usize * width(kind),
+                    ) {
+                        self.error(INVALID_OPERATION);
+                    }
+                    return;
+                }
                 let Some(p) = self.buffers.range(
                     self.buffers.active.element,
                     ptr as usize,
@@ -395,7 +539,9 @@ impl Context {
                 return self.error(INVALID_VALUE);
             }
         }
-        let programmed = self.programs.active().is_some();
+        if discard {
+            return;
+        }
         if programmed && self.recording.is_some() {
             return self.error(INVALID_OPERATION);
         }
@@ -695,6 +841,19 @@ impl Buffers {
         b.bytes.get(binding.start..binding.start.checked_add(size)?)
     }
 
+    // A discarded draw still checks its input ranges. Looking up the bytes
+    // themselves would wait on the device and materialize an unused result.
+    pub(super) fn covers(&self, slot: BufferSlot, start: usize, len: usize) -> bool {
+        slot.checked_sub(1)
+            .and_then(|i| self.objects.get(i))
+            .is_some_and(|b| {
+                !b.busy()
+                    && start
+                        .checked_add(len)
+                        .is_some_and(|end| end <= b.bytes.len())
+            })
+    }
+
     fn range(&self, slot: BufferSlot, start: usize, len: usize) -> Option<*const u8> {
         let b = self.objects.get(slot.checked_sub(1)?)?;
         if b.busy() {
@@ -719,6 +878,20 @@ impl Buffers {
             )
         }
     }
+    pub(super) fn unpack_stream<T>(
+        &self,
+        f: impl FnOnce(&crate::stream::Stream) -> Option<T>,
+    ) -> Option<T> {
+        let buffer = self.objects.get(self.unpack.checked_sub(1)?)?;
+        if buffer.busy() {
+            return None;
+        }
+        let stream = buffer.bytes.pending.take()?;
+        let result = f(&stream);
+        buffer.bytes.pending.set(Some(stream));
+        result
+    }
+
     // A transfer is synchronous. The caller does not retain the pointer
     // or touch buffer storage while the pixel routine consumes it.
     pub(super) fn pixel_address(

@@ -21,13 +21,15 @@ const COUNT: u16 = 8;
 const AVAIL: usize = 128;
 const USED: usize = 192;
 const REQUEST: usize = 320;
-const RESPONSE: usize = 384;
-const STRIDE: usize = 1856;
+const RESOURCE_WORDS: usize = HEADER + 12;
+const RESPONSE: usize = 400;
+const STRIDE: usize = 1872;
 const _: () = {
     assert!(COUNT as usize * 16 <= AVAIL && AVAIL % 2 == 0);
     assert!(AVAIL + 6 + COUNT as usize * 2 <= USED && USED % 4 == 0);
     assert!(USED + 6 + COUNT as usize * 8 <= REQUEST);
     assert!(REQUEST + REQUEST_WORDS * 4 <= RESPONSE);
+    assert!(REQUEST + RESOURCE_WORDS * 4 <= RESPONSE);
     assert!(2 * CHAINS <= COUNT as usize);
     assert!(RESPONSE + REPLY_WORDS * 4 <= REQUEST + STRIDE);
     assert!(REQUEST + CHAINS * STRIDE <= 4096);
@@ -99,6 +101,15 @@ impl Queue {
         false
     }
 
+    pub(super) fn retired(&self) -> u16 {
+        self.control.used()
+    }
+
+    #[cfg(feature = "virgl-reset-test")]
+    pub(super) fn idle(&self) -> bool {
+        self.control.idle()
+    }
+
     pub(super) fn reset(&self) -> bool {
         let status = self.register::<u8>(20);
         // SAFETY: this driver owns the entire PCI transport until reset.
@@ -106,8 +117,8 @@ impl Queue {
         self.wait(|| unsafe { status.read_volatile() } == 0)
     }
 
-    // PCI config access requires the boot root. Runtime failure only resets
-    // the device. Restore the command register at terminal handoff.
+    // PCI config access requires the boot root. Restore the command
+    // register at terminal handoff.
     pub(super) fn release(self, memory: &mut PhysicalMemory<'_>) {
         self.pci.set_command(self.saved);
         Pool::release(memory, self.buffer);
@@ -121,6 +132,16 @@ impl Queue {
         if !self.reset() {
             return Err("initial reset");
         }
+        self.configure(allow_3d, true)
+    }
+
+    /// Reinitialize after confirmed reset. PCI memory decoding and bus
+    /// mastering remain enabled. Do not access PCI config in a process root.
+    pub(super) fn restart(&mut self, allow_3d: bool) -> Result<bool, &'static str> {
+        self.configure(allow_3d, false)
+    }
+
+    fn configure(&mut self, allow_3d: bool, boot: bool) -> Result<bool, &'static str> {
         self.control.reset();
         self.cursor = Default::default();
         self.buffer.as_mut().fill(0);
@@ -174,8 +195,10 @@ impl Queue {
                 .write_volatile(1);
             fence(Ordering::SeqCst);
             enable.write_volatile(1);
-            self.pci.set_command(self.saved | 0x406);
-            if self.pci.command() & 6 != 6 || enable.read_volatile() != 1 {
+            if boot {
+                self.pci.set_command(self.saved | 0x406);
+            }
+            if (boot && self.pci.command() & 6 != 6) || enable.read_volatile() != 1 {
                 return Err("queue enable");
             }
             status.write_volatile(15);
@@ -184,6 +207,11 @@ impl Queue {
             }
             Ok(virgl)
         }
+    }
+
+    #[cfg(feature = "virgl-profile")]
+    pub(super) fn report_streams(&self, owner: u32) {
+        self.profile.report_streams(self.hz, owner);
     }
 
     #[cfg(feature = "virgl-profile")]
@@ -196,7 +224,7 @@ impl Queue {
         op: virgl::Op<'_>,
         packets: &mut [Pages; CHAINS],
     ) -> Result<(), &'static str> {
-        if self.control.available() != self.control.used() {
+        if !self.control.idle() {
             return Err("synchronous request during presentation");
         }
         self.submit_render(0, op, packets)?;
@@ -256,19 +284,54 @@ impl Queue {
         packet: &mut Pages,
         encode: impl FnOnce(u64, &mut [u32]) -> Option<usize>,
     ) -> Result<(), &'static str> {
-        if self.control.available() != self.control.used() {
+        if !self.control.idle() {
             return Err("synchronous request during presentation");
         }
-        let ticket = self.control.ticket(0)?;
+        self.enqueue_words(0, packet, encode)?;
+        self.finish().map(|_| ())
+    }
+
+    /// The stream scheduler can also lend slot one for disjoint damage.
+    /// The caller pins a separate packet per chain until retirement.
+    pub(super) fn enqueue_words(
+        &mut self,
+        slot: usize,
+        packet: &mut Pages,
+        encode: impl FnOnce(u64, &mut [u32]) -> Option<usize>,
+    ) -> Result<(), &'static str> {
+        if slot == 1 && !self.control.packet_active() {
+            return Err("unpaired secondary packet");
+        }
+        if slot == 0
+            && let Some((_, request)) = self.control.outstanding(1)
+            && !matches!(request, Some(Command::Transfer(_) | Command::Flush(_)))
+        {
+            return Err("packet during resource setup");
+        }
+        let ticket = self.control.ticket(slot)?;
         let bytes = packet.as_mut();
         // SAFETY: the idle packet is page aligned and holds whole words.
         let words = unsafe {
             core::slice::from_raw_parts_mut(bytes.as_mut_ptr().cast::<u32>(), bytes.len() / 4)
         };
         let n = encode(ticket, words).ok_or("frame command bounds")?;
+        if slot == 1 && words[0] != virgl::SUBMIT_3D {
+            return Err("invalid secondary packet");
+        }
         let request = Request::Virgl(words[0]);
-        self.publish(0, packet.physical(), n, request)?;
-        self.finish().map(|_| ())
+        self.publish(slot, packet.physical(), n, request)
+    }
+
+    pub(super) fn compute_groups_x(&self) -> u32 {
+        self.control.compute_groups_x
+    }
+
+    pub(super) fn image_store(&self) -> bool {
+        self.control.image_store
+    }
+
+    pub(super) fn vertex_storage(&self) -> bool {
+        self.control.vertex_storage
     }
 
     pub(super) fn compute(&mut self) -> Result<bool, &'static str> {
@@ -291,6 +354,10 @@ impl Queue {
         Ok(false)
     }
 
+    pub(super) fn formats_known(&self) -> bool {
+        self.control.formats().is_some()
+    }
+
     /// Query once per queue for optional formats or mip filtering.
     pub(super) fn formats(&mut self) -> Result<virgl::frame::Formats, &'static str> {
         if self.control.formats().is_none() {
@@ -306,11 +373,26 @@ impl Queue {
         width: u32,
         height: u32,
     ) -> Result<(), &'static str> {
-        if self.control.available() != self.control.used() {
+        if !self.control.idle() {
             return Err("synchronous request during presentation");
         }
         self.submit_send(0, command, width, height)?;
         self.finish().map(|_| ())
+    }
+
+    /// Only a scheduler-owned offscreen draw may share this transport
+    /// with a desktop transfer. Ordinary callers require the idle queue.
+    pub(super) fn submit_desktop(
+        &mut self,
+        parallel: bool,
+        command: Command,
+        width: u32,
+        height: u32,
+    ) -> Result<(), &'static str> {
+        if self.control.available().wrapping_sub(self.control.used()) != u16::from(parallel) {
+            return Err("desktop transfer queue conflict");
+        }
+        self.submit_send(usize::from(parallel), command, width, height)
     }
 
     pub(super) fn submit_send(
@@ -327,8 +409,8 @@ impl Queue {
             .ok_or("command bounds")?;
         let bus = self.buffer.physical();
         let base = crate::arch::physical::window::<u8>(bus);
-        // SAFETY: the previous request has retired and the fixed request
-        // area holds REQUEST_WORDS words.
+        // SAFETY: ticket verified the selected chain is idle. Each
+        // request area holds REQUEST_WORDS and has its own reply.
         for (i, &word) in words[..count].iter().enumerate() {
             unsafe {
                 base.add(REQUEST + STRIDE * slot + i * 4)
@@ -342,6 +424,28 @@ impl Queue {
             count,
             Request::Standard(command),
         )
+    }
+
+    /// Buffer reads take over chain zero after the producing packet.
+    /// Allocation commands on chain one can overlap either kind of work.
+    pub(super) fn allocate_resource(
+        &mut self,
+        c: virgl::frame::Control,
+    ) -> Result<(), &'static str> {
+        let slot = usize::from(!matches!(c, virgl::frame::Control::ReadBuffer { .. }));
+        let ticket = self.control.ticket(slot)?;
+        let mut words = [0; RESOURCE_WORDS];
+        let count = c
+            .encode(ticket, &mut words)
+            .ok_or("resource request size")?;
+        let bus = self.buffer.physical() + (REQUEST + STRIDE * slot) as u64;
+        let base = crate::arch::physical::window::<u32>(bus);
+        // SAFETY: ticket verified the chain is idle. The aligned request
+        // area holds RESOURCE_WORDS and does not overlap the reply.
+        for (i, &word) in words[..count].iter().enumerate() {
+            unsafe { base.add(i).write_volatile(word) };
+        }
+        self.publish(slot, bus, count, Request::Virgl(words[0]))
     }
 
     fn publish(
@@ -384,6 +488,15 @@ impl Queue {
             (self.doorbell as *mut u16).write_volatile(0);
         }
         Ok(())
+    }
+
+    pub(super) fn response_visible(&self) -> bool {
+        self.control.response_visible(|| {
+            let base = crate::arch::physical::window::<u8>(self.buffer.physical());
+            // SAFETY: pinned, aligned used index. Only poll reads the
+            // element and reply after the acquire fence.
+            unsafe { base.add(USED + 2).cast::<u16>().read_volatile() }
+        })
     }
 
     /// Reap at most one completion, in device order.

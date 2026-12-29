@@ -496,6 +496,26 @@ impl Context {
         0x83f0, 0x83f1, 0x83f2, 0x83f3, 0x8c4c, 0x8c4d, 0x8c4e, 0x8c4f,
     ];
 
+    // OpenGL 3.1 section 6.1.5. Keep the compatibility extension set
+    // identical to glGetString(GL_EXTENSIONS), independent of the device.
+    const EXTENSIONS: [&'static core::ffi::CStr; 2] =
+        [c"GL_ARB_multitexture", c"GL_ARB_transpose_matrix"];
+
+    pub fn indexed_string(&mut self, name: u32, index: u32) -> Option<&'static core::ffi::CStr> {
+        if !self.outside() {
+            return None;
+        }
+        if name != 0x1f03 {
+            self.error(INVALID_ENUM);
+            return None;
+        }
+        let value = Self::EXTENSIONS.get(index as usize).copied();
+        if value.is_none() {
+            self.error(INVALID_VALUE);
+        }
+        value
+    }
+
     pub fn query(&mut self, name: u32) -> Option<([i32; 4], usize)> {
         if !self.outside() {
             return None;
@@ -515,7 +535,8 @@ impl Context {
             0xb32 => self.list_base as i32,
             0xb33 => self.recording.as_ref().map_or(0, |l| l.id as i32),
             0x8f9e => self.restart_index as i32,
-            0xd33 => texture::MAX_SIZE as i32,
+            0x821d => Self::EXTENSIONS.len() as i32,
+            0xd33 | 0x84f8 => texture::MAX_SIZE as i32,
             0x84e0 => 0x84c0 + self.textures.unit as i32,
             0x84e1 => 0x84c0 + self.client_unit as i32,
             0x84e2 | 0x8871 => FIXED_UNITS as i32,
@@ -625,6 +646,7 @@ impl Context {
             0x8c2b => crate::texture::buffer::MAX_TEXELS as i32,
             0x8c2c => self.textures.buffer_binding() as i32,
             0x919f => crate::texture::buffer::ALIGNMENT as i32,
+            0x84f6 => self.textures.rect_binding() as i32,
             0x8068 => self.textures.line_binding() as i32,
             0x8069 => self.textures.binding() as i32,
             0x8919 => self.textures.bound_samplers[self.textures.unit] as i32,

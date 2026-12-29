@@ -30,6 +30,27 @@ mod locations;
 mod matrices;
 
 #[test]
+fn pending_shader_is_visible_until_its_last_program_releases_it() {
+    let mut p = Programs::default();
+    let a = p.create(None).unwrap();
+    let b = p.create(None).unwrap();
+    let s = p.create(Some(0x8b31)).unwrap();
+    assert_eq!(p.attached_shaders(a).unwrap(), &[] as &[u32]);
+    assert_eq!(p.attached_shaders(s), Err(INVALID_OPERATION));
+    p.attach(a, s, true).unwrap();
+    p.attach(b, s, true).unwrap();
+    p.delete(s, true).unwrap();
+    assert_eq!(p.attached_shaders(a).unwrap(), &[s]);
+    p.attach(a, s, false).unwrap();
+    assert!(p.attached_shaders(a).unwrap().is_empty());
+    assert_eq!(p.attached_shaders(b).unwrap(), &[s]);
+    assert!(p.exists(s, true));
+    p.delete(b, false).unwrap();
+    assert_eq!(p.attached_shaders(b), Err(INVALID_VALUE));
+    assert!(!p.exists(s, true));
+}
+
+#[test]
 fn batch_depth_test_uses_the_attached_row_and_precision() {
     use crate::{Command::*, Context, Surface};
     let mut c = Context::new(8, 8);
@@ -125,6 +146,95 @@ fn explicit_fetch_checks_sampler_types_and_reads_base_relative_levels() {
     assert!(c.textures.fetch_multisample(1, [0, 0], 2).is_none());
     assert!(c.textures.fetch_multisample(1, [-1, 0], 0).is_none());
     assert!(c.textures.fetch_multisample(1, [3, 0], 1).is_none());
+}
+
+#[test]
+fn rectangle_pixel_coordinates_size_fetch_and_signature_checks() {
+    let (mut c, _) = target();
+    let rect = crate::texture::TEXTURE_RECTANGLE;
+    c.bind_texture(rect, 9);
+    c.image(rect, 0, 0x8058, [4, 2], 0, |x, y| {
+        [255 * u8::from(x == 1), 255 * y as u8, 0, 255]
+    });
+    c.parameter(rect, 0x2800, 0x2600);
+    c.parameter(rect, 0x2801, 0x2600);
+    c.bind_texture(0xde1, 2);
+    c.bind_texture(rect, 9);
+    assert_eq!(c.texture_value(rect, 0x2801).unwrap().integers()[0], 0x2600);
+    assert_eq!(c.take_error(), 0);
+    let p = &mut c.programs;
+    let id=link(p,"#version 140\nvoid main(){gl_Position=vec4(0.);}",
+        "#version 140\nuniform sampler2DRect a; out vec4 result;
+        void main(){result=vec4(texture(a,vec2(1.5,0.5)).r,texelFetch(a,ivec2(2,1)).g,vec2(textureSize(a)));}");
+    p.select(id).unwrap();
+    let value =
+        p.active()
+            .unwrap()
+            .fragment((&c.textures, &c.buffers), [0.; 4], true, None, |_| {
+                Default::default()
+            });
+    assert_eq!(value, Some(([1., 1., 4., 2.], 0.)));
+    for (version, expr) in [
+        (130, "texture(a,vec2(0.))"),
+        (140, "texture(a,0.)"),
+        (140, "texture2D(a,vec2(0.))"),
+        (140, "texelFetch(a,ivec2(0),0)"),
+        (140, "texelFetch(a,vec2(0.))"),
+        (140, "vec4(textureSize(a,0),0.,1.)"),
+    ] {
+        let shader = p.create(Some(0x8b30)).unwrap();
+        p.source(
+            shader,
+            alloc::format!(
+                "#version {version}\nuniform sampler2DRect a;out vec4 c;void main(){{c={expr};}}"
+            )
+            .into_bytes(),
+        )
+        .unwrap();
+        p.compile(shader).unwrap();
+        assert_eq!(p.query(shader, true, 0x8b81), Ok(0), "{expr}");
+    }
+}
+
+#[test]
+fn rectangle_validation_and_parked_generation_on_last_unit() {
+    let (mut a, mut window) = target();
+    let rect = crate::texture::TEXTURE_RECTANGLE;
+    a.active_texture(0x84cf);
+    a.bind_texture(rect, 7);
+    a.image(rect, 0, 0x8058, [2, 1], 0, |_, _| [255; 4]);
+    assert_eq!(a.take_error(), 0);
+    for (key, value) in [
+        (0x2802, 0x2901),
+        (0x2803, 0x8370),
+        (0x8072, 0x2901),
+        (0x2801, 0x2701),
+        (0x813c, 1),
+    ] {
+        a.parameter(rect, key, value);
+        assert_eq!(a.take_error(), crate::INVALID_ENUM);
+    }
+    a.texture_storage(rect, 2, 0x8058, [4, 4]);
+    assert_eq!(a.take_error(), INVALID_OPERATION);
+    a.generate_mipmap(&mut window, rect);
+    assert_eq!(a.take_error(), crate::INVALID_ENUM);
+    a.image(rect, 1, 0x8058, [1, 1], 0, |_, _| panic!());
+    assert_eq!(a.take_error(), INVALID_VALUE);
+    let mut b = crate::Context::new(1, 1);
+    // SAFETY: only one context accesses the shared table at a time.
+    unsafe { a.transfer_shared(&mut b, false) };
+    b.delete_texture(7);
+    b.bind_texture(rect, 7);
+    b.image(rect, 0, 0x8058, [1, 1], 0, |_, _| [0; 4]);
+    unsafe { b.transfer_shared(&mut a, false) };
+    let unit = crate::texture::TextureUnit::rectangle(15);
+    assert_eq!(a.textures.fetch_level(unit, [1, 0], 0), Some([1.; 4]));
+    a.bind_texture_unit(15, 0);
+    assert_eq!(a.textures.rect_binding(), 0);
+    unsafe { a.transfer_shared(&mut b, true) };
+    let unit = crate::texture::TextureUnit::rectangle(0);
+    assert_eq!(b.textures.fetch_level(unit, [0, 0], 0), Some([0.; 4]));
+    assert_eq!(b.take_error(), 0);
 }
 
 #[test]
@@ -310,7 +420,7 @@ fn texture_readbacks_feed_the_fragment_program() {
     let tiles = coverage
         .sample_inputs(program.sample_inputs(), |source, (unit, k, _)| {
             assert_eq!(k, 0);
-            assert!(!unit.line);
+            assert!(unit == crate::texture::TextureUnit::from(unit.unit));
             let color = match unit.unit {
                 0 => 0xffff0000,
                 3 => 0x0000ff00,

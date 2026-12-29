@@ -139,6 +139,16 @@ pub(super) fn finish_state(stream: &mut Vec<u32>) {
     stream[0] = f::STATE | (words as u32) << 8;
 }
 
+pub(super) enum Positions<'a> {
+    Inline(&'a [u32]),
+    Resident(deados_softgl::stream::PositionStream<'a>, u32, [u32; 2]),
+}
+
+pub(super) struct Initial {
+    pub(super) recycled: Option<Surface>,
+    pub(super) solid: Option<u32>,
+}
+
 pub(super) struct Frame {
     pub(super) color: Surface,
     depth_bytes: usize,
@@ -153,7 +163,7 @@ pub(super) struct Frame {
 
 /// A frame can give up its color surface after its last draw. A copy
 /// chain owns that same allocation until a CPU reader needs the pixels.
-pub(super) struct Surface(u32);
+pub(in crate::dxgi::d3d11) struct Surface(u32);
 
 impl Drop for Surface {
     fn drop(&mut self) {
@@ -162,8 +172,21 @@ impl Drop for Surface {
 }
 
 impl Surface {
+    pub(super) fn view(&self) -> u32 {
+        f::SURFACE_VIEW | self.0
+    }
+
     pub(super) fn new(w: u32, h: u32, kind: f::DepthFormat) -> Option<Self> {
         (API.create_surface)(w, h, kind).map(Self)
+    }
+
+    fn clear(&self, format: Color8, pixel: u32) -> bool {
+        let mut bytes = pixel.to_le_bytes();
+        if format == Color8::Bgra {
+            bytes.swap(0, 2);
+        }
+        let [r, g, b, a] = bytes.map(|b| (b as f32 / 255.).to_bits());
+        (API.submit)(self.0, &[f::CLEAR | (7 << 8), 1, r, g, b, a, 0, 0])
     }
 
     pub(super) fn upload(&self, format: Color8, pixels: &[u32], staging: &mut [u32]) -> bool {
@@ -217,6 +240,8 @@ impl Frame {
         planes: &mut Vec<u32>,
         image: &mut [Option<texture::Image>; 2],
         stats: &mut Stats,
+        surface_view: Option<u32>,
+        initial: Option<Initial>,
     ) -> Option<Self> {
         let slot = output.unwrap_or(0);
         let mut blend = r
@@ -322,7 +347,10 @@ impl Frame {
                 }
             }
             sampling.write((&mut stream[1..]).try_into().ok()?);
-            stream[8] = texture::Image::bind(&mut image[0], source, stats)?;
+            stream[8] = match surface_view {
+                Some(handle) => handle,
+                None => texture::Image::bind(&mut image[0], source, stats)?,
+            };
             if draw.second.as_ref().is_some_and(|s| s.slot == draw.slot) {
                 stream[1 + f::SECOND_TEXTURE] = stream[8];
             }
@@ -342,16 +370,19 @@ impl Frame {
             .try_reserve_exact(words.saturating_sub(planes.len()))
             .ok()?;
         planes.resize(words, 0);
+        let solid = initial.as_ref().and_then(|i| i.solid);
         let surface = Self {
-            color: Surface::new(
-                w,
-                h,
-                if upload_depth {
-                    kind
-                } else {
-                    f::DepthFormat::Float32
-                },
-            )?,
+            color: initial.and_then(|i| i.recycled).or_else(|| {
+                Surface::new(
+                    w,
+                    h,
+                    if upload_depth {
+                        kind
+                    } else {
+                        f::DepthFormat::Float32
+                    },
+                )
+            })?,
             depth_bytes,
             packed_stencil,
             scale: [2. / w as f32, 2. / h as f32],
@@ -361,7 +392,11 @@ impl Frame {
             batch: TriangleBatch::default(),
             failed: false,
         };
-        if !surface.color.upload(format, pixels, &mut planes[..count]) {
+        if let Some(pixel) = solid {
+            if !surface.color.clear(format, pixel) {
+                return None;
+            }
+        } else if !surface.color.upload(format, pixels, &mut planes[..count]) {
             return None;
         }
         if upload_depth {
@@ -438,6 +473,38 @@ impl Frame {
             triangle.vertex(i, clip, second[i]);
         }
         self.batch.push(&mut self.stream, &triangle)
+    }
+
+    pub(super) fn stream_colors(
+        &mut self,
+        colors: &deados_softgl::stream::Stream,
+        first: u32,
+        positions: Positions<'_>,
+        stats: &mut Stats,
+    ) -> Option<()> {
+        let (drawn, count) = match positions {
+            Positions::Resident(p, count, ends) => (
+                colors.draw_bounded(self.color.0, first, count, &self.stream, p, ends),
+                count,
+            ),
+            Positions::Inline(words) => {
+                let header = self.stream.len();
+                self.stream.try_reserve(words.len()).ok()?;
+                self.stream.extend_from_slice(words);
+                let drawn = colors.draw(self.color.0, first, header, &self.stream);
+                self.stream.truncate(header);
+                (drawn, (words.len() / 4) as u32)
+            }
+        };
+        if !drawn {
+            return None;
+        }
+        stats.submits += 1;
+        stats.triangles += u64::from(count / 3);
+        if self.binding.is_some() {
+            stats.sampled += u64::from(count / 3);
+        }
+        Some(())
     }
 
     pub(super) fn stage(&mut self, stats: &mut Stats) -> bool {

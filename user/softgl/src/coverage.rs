@@ -18,6 +18,33 @@ type Paint = fn([[i32; 2]; 3], [[i32; 3]; 3], &mut [u32]) -> Option<u32>;
 type RasterizeTile = fn([[i32; 2]; 3]) -> Option<Coverage>;
 type Rasterize = fn([[u16; 2]; 3]) -> Option<Coverage>;
 
+/// Keep B in a register when supported. Older transports require a
+/// separate B transform before submitting the paired operation.
+pub struct WordStages {
+    pub pre: Option<[[u32; 2]; 8]>,
+    pub main: [[u32; 2]; 8],
+}
+
+impl WordStages {
+    pub fn new(mut ops: [[u32; 2]; 8], prefix: usize, fuse: bool) -> Self {
+        let pre = if prefix == 0 {
+            None
+        } else if fuse {
+            for op in &mut ops[..prefix] {
+                op[0] |= deados_abi::WORD_WRITE_SECOND;
+            }
+            None
+        } else {
+            let mut pre = [[0; 2]; 8];
+            pre[..prefix].copy_from_slice(&ops[..prefix]);
+            ops.copy_within(prefix.., 0);
+            ops[8 - prefix..].fill([0; 2]);
+            Some(pre)
+        };
+        Self { pre, main: ops }
+    }
+}
+
 #[derive(Default)]
 pub struct CoverageSource {
     rasterize: Option<Rasterize>,
@@ -37,6 +64,9 @@ pub struct CoverageSource {
     project_linear: Option<Sample>,
     truncate: bool,
     words: [Option<Words>; 4],
+    word_prefix: bool,
+    pub(crate) stream: Option<crate::stream::Transport>,
+    fused_tiles: u64,
     sequence: u32,
     tiles: u64,
     unavailable: [bool; 2],
@@ -246,6 +276,20 @@ impl CoverageSource {
     pub fn accepts_words(&self) -> bool {
         self.words.iter().any(Option::is_some)
     }
+    pub fn with_word_prefix(mut self, supported: bool) -> Self {
+        self.word_prefix = supported;
+        self
+    }
+    pub fn accepts_word_prefix(&self) -> bool {
+        self.word_prefix
+    }
+    pub fn with_stream(mut self, call: crate::stream::Transport) -> Self {
+        self.stream = Some(call);
+        self
+    }
+    pub fn fused_tiles(&self) -> u64 {
+        self.fused_tiles
+    }
     pub fn words(
         &mut self,
         base: u32,
@@ -261,7 +305,11 @@ impl CoverageSource {
             self.words[index] = None;
             return None;
         };
-        self.complete(sequence)
+        self.complete(sequence)?;
+        if ops[0][0] & deados_abi::WORD_WRITE_SECOND != 0 {
+            self.fused_tiles += 1;
+        }
+        Some(())
     }
 
     fn complete(&mut self, sequence: u32) -> Option<()> {

@@ -515,6 +515,17 @@ impl Desc {
     }
 }
 
+pub(super) struct InputStream {
+    pub stream: alloc::sync::Arc<deados_softgl::stream::Stream>,
+    pub first: u32,
+    pub end: u32,
+}
+
+struct PendingStream {
+    stream: alloc::sync::Arc<deados_softgl::stream::Stream>,
+    first: usize,
+}
+
 #[repr(C)]
 pub(super) struct Resource {
     table: *const Method,
@@ -529,6 +540,10 @@ pub(super) struct Resource {
     // Byte offset for stream-output append and DrawAuto. Belongs to
     // this allocation even while it is unbound or bound as input.
     pub(super) filled: u32,
+    pending: core::cell::Cell<Option<PendingStream>>,
+    // A retired depthless surface, owned by a discard-chain buffer.
+    // Its old contents are never a source of observable pixels.
+    pub(super) swap_color: core::cell::Cell<Option<pipeline::Surface>>,
 }
 impl Interface for Resource {
     unsafe fn refs(this: *mut Self) -> *const AtomicU64 {
@@ -553,6 +568,8 @@ impl Interface for Resource {
     }
     unsafe fn destroy(this: *mut Self) {
         unsafe {
+            (*this).pending.take();
+            (*this).swap_color.take();
             dealloc((*this).bytes, (*this).layout);
             dealloc(this.cast(), Layout::new::<Self>());
         }
@@ -563,10 +580,228 @@ impl Resource {
     pub(super) fn has_bind(&self, flag: u32) -> bool {
         matches!(self.desc,Desc::Buffer(b) if b.bind & flag != 0)
     }
+    pub(super) fn publish_stream(&self, stream: deados_softgl::stream::Stream) {
+        debug_assert_eq!(stream.words() * 4, self.layout.size());
+        self.pending.set(Some(PendingStream {
+            stream: alloc::sync::Arc::new(stream),
+            first: 0,
+        }));
+    }
+
+    // Only complete destinations can be replaced without merging old
+    // contents. A source view pins the old generation even after a
+    // subsequent update, release or dispatch replaces the parent.
+    fn share_stream(&self, source: &Self, offset: u32) -> bool {
+        let Desc::Buffer(b) = self.desc else {
+            return false;
+        };
+        if offset % 4 != 0
+            || b.bytes % 4 != 0
+            || !(b.stride == 4 || b.usage == STAGING || b.usage == DEFAULT && b.bind & 3 != 0)
+        {
+            return false;
+        }
+        let Some(view) = source.pending.take() else {
+            return false;
+        };
+        let first = view.first + offset as usize / 4;
+        debug_assert!(first + b.bytes as usize / 4 <= view.stream.words());
+        self.pending.set(Some(PendingStream {
+            stream: view.stream.clone(),
+            first,
+        }));
+        source.pending.set(Some(view));
+        true
+    }
+
+    fn merge_stream(&self, source: &Self, src: u32, dst: u32, len: u32) -> bool {
+        if (src | dst | len) % 4 != 0 {
+            return false;
+        }
+        let Some(old) = self.pending.take() else {
+            return false;
+        };
+        let next = source.pending.take().and_then(|input| {
+            let result = old.stream.copy_range(
+                old.first,
+                self.layout.size() / 4,
+                dst as usize / 4,
+                &input.stream,
+                input.first + src as usize / 4,
+                len as usize / 4,
+            );
+            source.pending.set(Some(input));
+            result
+        });
+        if let Some(next) = next {
+            self.publish_stream(next);
+            true
+        } else {
+            self.pending.set(Some(old));
+            false
+        }
+    }
+
+    fn resolve_stream(&self) {
+        if let Some(view) = self.pending.take() {
+            let out = unsafe {
+                core::slice::from_raw_parts_mut(self.bytes.cast::<u32>(), self.layout.size() / 4)
+            };
+            view.stream.resolve_range(view.first, out);
+        }
+    }
+
+    pub(super) fn input_stream(&self, bind: u32) -> Option<InputStream> {
+        if self.mapped || !self.has_bind(bind) {
+            return None;
+        }
+        let view = self.pending.take()?;
+        let result = Some(InputStream {
+            stream: view.stream.clone(),
+            first: view.first as u32,
+            end: (view.first + self.layout.size() / 4) as u32,
+        });
+        self.pending.set(Some(view));
+        result
+    }
+
+    /// Both SRVs may refer to the same generation. For a partial UAV
+    /// hold the old backing until both reads and the edit are accepted.
+    pub(super) fn combine_streams(
+        &self,
+        (a, first): (&Self, usize),
+        (b, start): (&Self, usize),
+        at: usize,
+        n: usize,
+        ops: &deados_softgl::stream::Program,
+    ) -> Option<()> {
+        let extent = self.layout.size() / 4;
+        if at.checked_add(n)? > extent {
+            return None;
+        }
+        let left = a.input_stream(8);
+        let right = b.input_stream(8);
+        let x = a.compute_input(left.as_ref(), first, n)?;
+        let y = b.compute_input(right.as_ref(), start, n)?;
+        let job = if n == extent {
+            deados_softgl::stream::Stream::combine(
+                crate::graphics_api::coverage::stream_call,
+                ops,
+                n,
+                x,
+                y,
+            )?
+        } else {
+            let old = self.pending.take()?;
+            let result = old
+                .stream
+                .combine_range(old.first, extent, at, n, x, y, ops);
+            self.pending.set(Some(old));
+            result?
+        };
+        self.publish_stream(job);
+        Some(())
+    }
+
+    fn compute_input<'a>(
+        &'a self,
+        view: Option<&'a InputStream>,
+        first: usize,
+        n: usize,
+    ) -> Option<deados_softgl::stream::Input<'a>> {
+        use deados_softgl::stream::Input;
+        if self.mapped || !self.has_bind(8) || first.checked_add(n)? > self.layout.size() / 4 {
+            return None;
+        }
+        if let Some(view) = view {
+            return Some(Input::Resident(&view.stream, view.first as usize + first));
+        }
+        // SAFETY: both SRVs reference unmapped, aligned word buffers.
+        // No pending stream supersedes the captured CPU contents.
+        Some(Input::Host(unsafe {
+            core::slice::from_raw_parts(self.bytes.cast::<u32>().add(first), n)
+        }))
+    }
+
+    /// Both views have been validated as disjoint, unmapped word buffers.
+    /// Keep a partial UAV's old generation live until the merge succeeds.
+    pub(super) fn dispatch_stream(
+        &self,
+        first: usize,
+        dst: &Self,
+        at: usize,
+        n: usize,
+        ops: &deados_softgl::stream::Program,
+    ) -> Option<()> {
+        let extent = dst.layout.size() / 4;
+        if first.checked_add(n)? > self.layout.size() / 4 || at.checked_add(n)? > extent {
+            return None;
+        }
+        let old = if n == extent {
+            None
+        } else {
+            Some(dst.pending.take()?)
+        };
+        let result = if let Some(view) = &old
+            && let Some(input) = self.pending.take()
+        {
+            let result = view.stream.transform_range(
+                view.first,
+                extent,
+                at,
+                &input.stream,
+                input.first + first,
+                n,
+                Some(ops),
+            );
+            self.pending.set(Some(input));
+            result
+        } else {
+            self.submit_stream(first, n, ops).and_then(|job| {
+                if let Some(view) = &old {
+                    view.stream.copy_range(view.first, extent, at, &job, 0, n)
+                } else {
+                    Some(job)
+                }
+            })
+        };
+        if let Some(job) = result {
+            dst.publish_stream(job);
+            Some(())
+        } else {
+            if old.is_some() {
+                dst.pending.set(old);
+            }
+            None
+        }
+    }
+
+    fn submit_stream(
+        &self,
+        first: usize,
+        n: usize,
+        ops: &deados_softgl::stream::Program,
+    ) -> Option<deados_softgl::stream::Stream> {
+        if let Some(input) = self.pending.take() {
+            let result = input.stream.derive_range(ops, input.first + first, n);
+            self.pending.set(Some(input));
+            return result;
+        }
+        // SAFETY: the view and allocation bounds were checked above. This
+        // buffer has no outstanding CPU map or newer device generation.
+        let words = unsafe { core::slice::from_raw_parts(self.bytes.cast::<u32>().add(first), n) };
+        deados_softgl::stream::Stream::upload(
+            crate::graphics_api::coverage::stream_call,
+            words,
+            ops,
+        )
+    }
+
     pub(super) unsafe fn buffer_bytes(&self) -> Option<&[u8]> {
         if self.mapped || !matches!(self.desc, Desc::Buffer(_)) {
             return None;
         }
+        self.resolve_stream();
         Some(unsafe { core::slice::from_raw_parts(self.bytes, self.layout.size()) })
     }
     // Caller holds the sole output binding and excludes all readers.
@@ -577,6 +812,7 @@ impl Resource {
             }
             // Metadata and reference counts remain accessible to other
             // threads. Only the stream bytes and cursor are context-owned.
+            (*r).resolve_stream();
             let bytes = core::slice::from_raw_parts_mut((*r).bytes, (*r).layout.size());
             Some((bytes, &mut (*r).filled))
         }
@@ -597,13 +833,42 @@ impl Resource {
         self.refs.load(Ordering::Acquire) == PIN
     }
 
-    // The context holds the only write access to this single-level, unmapped
-    // color texture. No shader or rasterizer can borrow pixels until resolve.
-    pub(super) unsafe fn store_color(&self, color: &[u32]) {
-        let t = self.copy_target().unwrap();
-        let pixels =
-            unsafe { core::slice::from_raw_parts_mut(self.bytes.cast::<u32>(), t.words()) };
+    // Each pending subresource has its own single-sample color surface.
+    // Restrict arrays and mip chains to lossless 32-bit color encodings.
+    pub(super) fn color_level(&self, index: u32) -> Option<(TextureDesc, usize)> {
+        let (Desc::Texture(t), base) = self.desc.level(index)? else {
+            return None;
+        };
+        (t.usage == DEFAULT
+            && t.samples == 1
+            && (self.copy_target().is_some() || matches!(t.format, 28 | BGRA)))
+        .then_some((t, base))
+    }
+
+    // SAFETY: the context holds a validated, unmapped color level.
+    pub(super) unsafe fn level_pixels(&self, index: u32) -> &[u32] {
+        let (t, base) = self.color_level(index).unwrap();
+        unsafe { core::slice::from_raw_parts(self.bytes.add(base).cast::<u32>(), t.words()) }
+    }
+
+    // SAFETY: the context owns this unmapped subresource. No shader or
+    // rasterizer can borrow pixels until resolve.
+    pub(super) unsafe fn store_color(&self, index: u32, color: &[u32]) {
+        let (t, base) = self.color_level(index).unwrap();
+        let pixels = unsafe {
+            core::slice::from_raw_parts_mut(self.bytes.add(base).cast::<u32>(), t.words())
+        };
         Color8::view(t.format).unwrap().store_bgra(pixels, color);
+    }
+
+    // SAFETY: the chain owns distinct, equally sized unmapped textures.
+    // Immediate-context commands are serialized and no pixel slices
+    // survive present. Leave the COM identities and references in place.
+    pub(super) unsafe fn rotate(back: *mut Self, next: *mut Self) {
+        unsafe {
+            ptr::swap(&raw mut (*back).bytes, &raw mut (*next).bytes);
+            (*back).swap_color.swap(&(*next).swap_color);
+        }
     }
 
     pub(super) fn busy(&self) -> bool {
@@ -615,6 +880,35 @@ impl Resource {
     // Callers validate the destination box, source pitches and disjoint
     // subresources. Client data spans the final row, excluding its padding.
     unsafe fn write_rows(&self, level: u32, area: Region, src: *const u8, pitch: u32, slice: u32) {
+        if let Desc::Buffer(b) = self.desc {
+            if area.left == 0 && area.right == b.bytes {
+                self.pending.take();
+            } else {
+                if area.left % 4 == 0
+                    && area.right % 4 == 0
+                    && let Some(view) = self.pending.take()
+                {
+                    let len = (area.right - area.left) as usize;
+                    let mut data = alloc::vec::Vec::new();
+                    if data.try_reserve_exact(len).is_ok() {
+                        // The caller validated a single buffer row. Client
+                        // bytes need not be aligned for a typed word load.
+                        data.extend_from_slice(unsafe { core::slice::from_raw_parts(src, len) });
+                        if let Some(next) = view.stream.patch(
+                            view.first,
+                            b.bytes as usize / 4,
+                            area.left as usize / 4,
+                            alloc::sync::Arc::new(data),
+                        ) {
+                            self.publish_stream(next);
+                            return;
+                        }
+                    }
+                    self.pending.set(Some(view));
+                }
+                self.resolve_stream();
+            }
+        }
         let (desc, base) = self.desc.level(level).unwrap();
         let size = desc.row_bytes(area.right - area.left) as usize;
         let start = base + desc.byte_offset(area.left, area.top);
@@ -687,6 +981,8 @@ unsafe fn create(d: *mut Device, desc: Desc, initial: *const Data, out: *mut *mu
             mapped_level: 0,
             priority: AtomicU32::new(0x78000000),
             filled: 0,
+            pending: Default::default(),
+            swap_color: Default::default(),
         });
         if resource.is_null() {
             dealloc(bytes, layout);
@@ -866,6 +1162,12 @@ pub(super) unsafe extern "system" fn map(
         if reason(d) != 0 {
             return reason(d);
         }
+        if kind == 4 {
+            // WRITE_DISCARD replaces all buffer contents.
+            (*r).pending.take();
+        } else {
+            (*r).resolve_stream();
+        }
         (*r).mapped_level = index;
         (*r).mapped = true;
         out.write(Data {
@@ -1030,11 +1332,14 @@ pub(super) unsafe extern "system" fn copy_region(
         {
             return fault(ctx);
         }
-        if let Some(ok) =
-            (*ctx)
-                .batch
-                .copy_color(&(*ctx).state, src, dst, [a.left, a.top, w, h], [x, y])
-        {
+        if let Some(ok) = (*ctx).batch.copy_color(
+            &(*ctx).state,
+            src,
+            dst,
+            [si, di],
+            [a.left, a.top, w, h],
+            [x, y],
+        ) {
             if !ok {
                 fault(ctx);
             }
@@ -1044,6 +1349,17 @@ pub(super) unsafe extern "system" fn copy_region(
         if reason(d) != 0 {
             return;
         }
+        if matches!(to, Desc::Buffer(_)) {
+            let replaced = if w == width {
+                (*dst).share_stream(&*src, a.left)
+            } else {
+                (*dst).merge_stream(&*src, a.left, x, w)
+            };
+            if replaced {
+                return;
+            }
+        }
+        (*src).resolve_stream();
         let start = (*src).bytes.add(
             base + a.front as usize * from.slice_pitch() as usize + from.byte_offset(a.left, a.top),
         );
@@ -1076,9 +1392,29 @@ pub(super) unsafe extern "system" fn copy(
             return fault(ctx);
         }
         let (w, h, _) = (*src).desc.shape();
-        if let Some(ok) = (*ctx)
-            .batch
-            .copy_color(&(*ctx).state, src, dst, [0, 0, w, h], [0, 0])
+        let levels = (*src).desc.subresources();
+        if levels > 1
+            && (*ctx)
+                .batch
+                .share_levels(src, dst, levels, |index| {
+                    // Matching color layouts have identical byte offsets. Never
+                    // borrow the stale CPU shadow of a retained subresource.
+                    let (t, offset) = (*src).color_level(index).unwrap();
+                    ptr::copy_nonoverlapping(
+                        (*src).bytes.add(offset),
+                        (*dst).bytes.add(offset),
+                        t.words() * 4,
+                    );
+                })
+                .is_some()
+        {
+            return;
+        }
+        if levels == 1
+            && let Some(ok) =
+                (*ctx)
+                    .batch
+                    .copy_color(&(*ctx).state, src, dst, [0, 0], [0, 0, w, h], [0, 0])
         {
             if !ok {
                 fault(ctx);
@@ -1089,7 +1425,11 @@ pub(super) unsafe extern "system" fn copy(
         if reason(d) != 0 {
             return;
         }
-        // The raw layouts match even if only one allocation has a decoded chain.
+        if (*dst).share_stream(&*src, 0) {
+            return;
+        }
+        (*src).resolve_stream();
+        (*dst).pending.take();
         ptr::copy_nonoverlapping((*src).bytes, (*dst).bytes, (*src).desc.raw_bytes());
         if let Desc::Texture(t) = (*dst).desc
             && t.decoded()

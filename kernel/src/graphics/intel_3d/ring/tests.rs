@@ -415,6 +415,133 @@ fn float_word_program_checks_operands_and_replays_both_sources() {
 }
 
 #[test]
+fn selection_replays_existing_masks_but_rejects_native_comparison() {
+    use super::super::Batch;
+    let mask = core::array::from_fn(|i| if i % 2 == 0 { 0 } else { u32::MAX });
+    let right = core::array::from_fn(|i| (i as u32).wrapping_mul(0x81234567));
+    let fixed = 0x1234aaaau32;
+    let plan = canvas::CanvasPlan::shadow(FIRST).unwrap();
+    let mut image: Canvas = blank_target();
+    for (op, key) in [(1, fixed), (60, !fixed)] {
+        let mut ops = [[0; 2]; 8];
+        ops[..4].copy_from_slice(&[[1024 | 30, 17], [1024 | 87, key], [512 | op, 0], [87, key]]);
+        let case = Case::Batch(Batch::word_pair(0, &ops, &mask, &right).unwrap());
+        let n = plan.stage(&mut image, case).unwrap();
+        plan.replay(&mut image, n).unwrap();
+        plan.check_device(&image, case).unwrap();
+        for i in 0..256 {
+            let from_right = (mask[i] != 0) == (op == 1);
+            let expected = if from_right {
+                right[i].wrapping_add(17)
+            } else {
+                fixed
+            };
+            assert_eq!(image.colors()[i / 16 * 64 + i % 16], expected);
+        }
+        // The VirGL program obtains its mask from ULT. Gen6 still
+        // rejects that instruction before the ring is touched.
+        ops.copy_within(2..4, 3);
+        ops[2] = [79, 0x91234567];
+        assert!(Batch::word_pair(0, &ops, &mask, &right).is_none());
+    }
+}
+
+#[test]
+fn complemented_words_replay_on_both_registers_without_variable_shifts() {
+    use super::super::Batch;
+    let left = core::array::from_fn(|i| [0, 1, 0x80000000, u32::MAX][i % 4]);
+    let right = core::array::from_fn(|i| (i as u32).wrapping_mul(0x81234567));
+    let mut ops = [[0; 2]; 8];
+    ops[..5].copy_from_slice(&[
+        [1024 | 87, u32::MAX],
+        [82, u32::MAX],
+        [87, u32::MAX],
+        [512 | 30, 0],
+        [85, 3],
+    ]);
+    let case = Case::Batch(Batch::word_pair(0, &ops, &left, &right).unwrap());
+    let plan = canvas::CanvasPlan::shadow(FIRST).unwrap();
+    let mut image: Canvas = blank_target();
+    let n = plan.stage(&mut image, case).unwrap();
+    plan.replay(&mut image, n).unwrap();
+    plan.check_device(&image, case).unwrap();
+    for i in 0..256 {
+        let v = (!left[i].wrapping_neg()).wrapping_add(!right[i]);
+        assert_eq!(image.colors()[i / 16 * 64 + i % 16], v >> 3);
+    }
+    ops[4] = [512 | 85, 0];
+    assert!(Batch::word_pair(0, &ops, &left, &right).is_none());
+}
+
+#[test]
+fn word_pair_subtraction_wraps_both_registers() {
+    use super::super::Batch;
+    let left = core::array::from_fn(|i| (i as u32).wrapping_mul(0x81234567));
+    let right = core::array::from_fn(|i| [0, 1, 0x80000000, u32::MAX][i % 4]);
+    let mut ops = [[0; 2]; 8];
+    ops[..5].copy_from_slice(&[
+        [1024 | 82, 3],
+        [1024 | 82, u32::MAX],
+        [30, 17],
+        [512 | 30, 0],
+        [87, 0x80000000],
+    ]);
+    let case = Case::Batch(Batch::word_pair(0, &ops, &left, &right).unwrap());
+    let plan = canvas::CanvasPlan::shadow(FIRST).unwrap();
+    let mut image: Canvas = blank_target();
+    let n = plan.stage(&mut image, case).unwrap();
+    plan.replay(&mut image, n).unwrap();
+    plan.check_device(&image, case).unwrap();
+    for i in 0..256 {
+        let v = left[i]
+            .wrapping_add(17)
+            .wrapping_sub(right[i].wrapping_mul(3));
+        assert_eq!(image.colors()[i / 16 * 64 + i % 16], v ^ 0x80000000);
+    }
+}
+
+#[test]
+fn word_pair_keeps_the_transformed_second_register_until_the_last_read() {
+    use super::super::Batch;
+    let left = core::array::from_fn(|i| (i as u32 + 3).wrapping_mul(0x7fafce21));
+    let right = core::array::from_fn(|i| (i as u32 + 9).wrapping_mul(0xdeadbeef));
+    let ops = [
+        [1024 | 82, 0x98761234],
+        [1024 | 343, 0],
+        [82, 0x10007],
+        [594, 0],
+        [542, 0],
+        [0; 2],
+        [0; 2],
+        [0; 2],
+    ];
+    let plan = canvas::CanvasPlan::shadow(FIRST).unwrap();
+    let mut image: Canvas = blank_target();
+    let case = Case::Batch(Batch::word_pair(256, &ops, &left, &right).unwrap());
+    let n = plan.stage(&mut image, case).unwrap();
+    plan.replay(&mut image, n).unwrap();
+    plan.check_device(&image, case).unwrap();
+    for offset in [2, 4 * 3 + 1, 4 * 4 + 2, 4 * 5 + 1] {
+        let at = 0x300 / 4 + 14 * 4 + offset;
+        image.state[at] ^= 64;
+        assert_eq!(plan.replay(&mut image, n), Err(Error::Shader));
+        image.state[at] ^= 64;
+    }
+    let mut fp = [[0; 2]; 8];
+    fp[..3].copy_from_slice(&[
+        [1024 | 184, 0.25f32.to_bits()],
+        [184, 0.5f32.to_bits()],
+        [640, 0],
+    ]);
+    let a = [3.0f32.to_bits(); 256];
+    let b = [5.0f32.to_bits(); 256];
+    let case = Case::Batch(Batch::word_pair(0, &fp, &a, &b).unwrap());
+    let n = plan.stage(&mut image, case).unwrap();
+    plan.replay(&mut image, n).unwrap();
+    plan.check_device(&image, case).unwrap();
+}
+
+#[test]
 fn word_pair_samples_interleaved_columns_and_checks_register_sources() {
     use super::super::Batch;
     let left = core::array::from_fn(|i| (i as u32 + 7).wrapping_mul(0xdeadbeef));

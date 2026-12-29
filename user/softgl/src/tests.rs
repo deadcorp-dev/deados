@@ -1,6 +1,7 @@
 use super::{Command::*, Context, INVALID_ENUM, INVALID_OPERATION, INVALID_VALUE, Surface};
 mod buffer_texture;
 mod compute;
+mod conditional;
 mod device;
 mod display_list;
 mod feedback;
@@ -13,6 +14,30 @@ mod pixel;
 mod shader;
 mod sharing;
 mod texture;
+
+#[test]
+fn indexed_extensions_match_the_compatibility_set_and_latch_errors() {
+    let mut c = Context::new(1, 1);
+    let mut s = Surface::default();
+    assert_eq!(c.integer_values(0x821d).unwrap().0[0], 2);
+    assert_eq!(c.float_values(0x821d).unwrap().0[0], 2.);
+    assert_eq!(c.indexed_string(0x1f03, 0), Some(c"GL_ARB_multitexture"));
+    assert_eq!(
+        c.indexed_string(0x1f03, 1),
+        Some(c"GL_ARB_transpose_matrix")
+    );
+    assert_eq!(c.take_error(), 0);
+    assert_eq!(c.indexed_string(0x1f03, 2), None);
+    assert_eq!(c.take_error(), INVALID_VALUE);
+    assert_eq!(c.indexed_string(0x1f03, u32::MAX), None);
+    assert_eq!(c.take_error(), INVALID_VALUE);
+    assert_eq!(c.indexed_string(0x1f02, 0), None);
+    assert_eq!(c.take_error(), INVALID_ENUM);
+    c.submit(&mut s, Begin(4));
+    assert_eq!(c.indexed_string(0x1f03, 0), None);
+    c.submit(&mut s, End);
+    assert_eq!(c.take_error(), INVALID_OPERATION);
+}
 
 #[test]
 fn coverage_is_local_scissored_and_disables_a_stale_source() {

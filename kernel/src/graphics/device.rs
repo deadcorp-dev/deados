@@ -18,6 +18,7 @@ pub enum Error {
     Unsupported,
     NoMemory,
     Busy,
+    Retry,
     Timeout,
     Lost,
 }

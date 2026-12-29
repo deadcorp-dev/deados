@@ -58,11 +58,45 @@ struct Active {
 #[derive(Default)]
 pub(super) struct Queries {
     names: Vec<Query>,
+    conditional: Option<bool>,
     active: [Option<Active>; SLOTS],
     counts: [Cell<u32>; SLOTS],
 }
 
 impl Queries {
+    pub fn discard_render(&self) -> bool {
+        self.conditional == Some(false)
+    }
+
+    pub fn begin_conditional(&mut self, id: u32, mode: u32) -> Result<(), u32> {
+        if self.conditional.is_some() {
+            return Err(INVALID_OPERATION);
+        }
+        let inverted = match mode {
+            0x8e13..=0x8e16 => false,
+            0x8e17..=0x8e1a => true,
+            _ => return Err(INVALID_ENUM),
+        };
+        let query = &self.names[self.find(id).map_err(|_| INVALID_VALUE)?];
+        let target = query.target.ok_or(INVALID_VALUE)?;
+        if self.in_use(id)
+            || !matches!(
+                target,
+                SAMPLES_PASSED | ANY_SAMPLES | CONSERVATIVE | OVERFLOW | STREAM_OVERFLOW
+            )
+        {
+            return Err(INVALID_OPERATION);
+        }
+        // Every completed query is available. The regional modes permit
+        // using the whole result. Keep the decision across name reuse.
+        self.conditional = Some((query.result != 0) ^ inverted);
+        Ok(())
+    }
+
+    pub fn end_conditional(&mut self) -> Result<(), u32> {
+        self.conditional.take().map(|_| ()).ok_or(INVALID_OPERATION)
+    }
+
     // Called after coverage, alpha/discard and depth tests, independently
     // of the color and depth write masks.
     #[inline]

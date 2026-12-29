@@ -101,6 +101,15 @@ pub struct ImageHandles {
 }
 
 impl ImageHandles {
+    /// Rebuilt devices must never recycle a name from a lost context.
+    pub fn last_handle(&self) -> u32 {
+        self.serial
+    }
+
+    pub fn resume_after(&mut self, serial: u32) {
+        self.serial = self.serial.max(serial);
+    }
+
     pub fn available(&self, owner: u32) -> bool {
         owner != 0
             && self.serial < 0x7fff_ffff

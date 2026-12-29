@@ -25,6 +25,13 @@ use uniform::*;
 use vertex::*;
 
 const INVALID_VALUE: u32 = 0x501;
+unsafe extern "system" fn glGetStringi(name: u32, index: u32) -> *const u8 {
+    current(|c, _| {
+        c.indexed_string(name, index)
+            .map_or(ptr::null(), |s| s.as_ptr().cast())
+    })
+}
+
 fn invalid() {
     current(|c, _| c.error(INVALID_VALUE))
 }
@@ -66,6 +73,34 @@ unsafe extern "system" fn glAttachShader(id: u32, s: u32) {
 unsafe extern "system" fn glDetachShader(id: u32, s: u32) {
     run(|p| p.attach(id, s, false))
 }
+unsafe extern "system" fn glGetAttachedShaders(
+    id: u32,
+    limit: i32,
+    count: *mut i32,
+    out: *mut u32,
+) {
+    run(|p| {
+        if limit < 0 {
+            return Err(INVALID_VALUE);
+        }
+        let names = p.attached_shaders(id)?;
+        let n = names.len().min(limit as usize);
+        if n > 0 && out.is_null() {
+            return Err(INVALID_VALUE);
+        }
+        // SAFETY: the caller provides up to limit writable shader names
+        // and optionally a single count. Never touch the unused suffix.
+        unsafe {
+            for (i, &name) in names[..n].iter().enumerate() {
+                out.add(i).write_unaligned(name);
+            }
+            if !count.is_null() {
+                count.write_unaligned(n as i32);
+            }
+        }
+        Ok(())
+    })
+}
 unsafe extern "system" fn glCompileShader(id: u32) {
     run(|p| p.compile(id))
 }
@@ -92,7 +127,7 @@ fn dispatch(grid: ComputeGrid) {
         let Some(float) = c.dispatch_compute(grid, virgl.as_mut().unwrap_or(&mut device)) else {
             return;
         };
-        if virgl.is_some() {
+        if let Some(source) = virgl {
             let indirect = matches!(grid, ComputeGrid::Indirect(_));
             let kind = usize::from(indirect) + 2 * usize::from(float);
             let labels: [&[u8]; 4] = [
@@ -102,6 +137,16 @@ fn dispatch(grid: ComputeGrid) {
                 b"VirGL GL compute indirect float\0",
             ];
             if REPORTED.fetch_or(1 << kind, Ordering::Relaxed) & (1 << kind) == 0 {
+                unsafe { crate::OutputDebugStringA(labels[kind].as_ptr().cast()) }
+            }
+            let bit = 1 << (kind + 4);
+            if source.fused_tiles() != 0 && REPORTED.fetch_or(bit, Ordering::Relaxed) & bit == 0 {
+                let labels: [&[u8]; 4] = [
+                    b"VirGL GL fused uint\0",
+                    b"VirGL GL fused indirect uint\0",
+                    b"VirGL GL fused float\0",
+                    b"VirGL GL fused indirect float\0",
+                ];
                 unsafe { crate::OutputDebugStringA(labels[kind].as_ptr().cast()) }
             }
         }
@@ -339,43 +384,6 @@ unsafe extern "system" fn glGetVertexAttribdv(index: u32, name: u32, out: *mut f
     unsafe { get_attrib(index, name, out, |v| v) }
 }
 
-fn set_attrib(index: u32, values: [f32; 4]) {
-    super::gl::command(deados_softgl::Command::Attribute(index, values))
-}
-unsafe extern "system" fn glVertexAttrib1f(index: u32, x: f32) {
-    set_attrib(index, [x, 0., 0., 1.])
-}
-unsafe extern "system" fn glVertexAttrib2f(index: u32, x: f32, y: f32) {
-    set_attrib(index, [x, y, 0., 1.])
-}
-unsafe extern "system" fn glVertexAttrib3f(index: u32, x: f32, y: f32, z: f32) {
-    set_attrib(index, [x, y, z, 1.])
-}
-unsafe extern "system" fn glVertexAttrib4f(index: u32, x: f32, y: f32, z: f32, w: f32) {
-    set_attrib(index, [x, y, z, w])
-}
-unsafe fn attrib_vector(index: u32, data: *const f32, count: usize) {
-    if data.is_null() {
-        return invalid();
-    }
-    let mut values = [0., 0., 0., 1.];
-    for (i, v) in values[..count].iter_mut().enumerate() {
-        *v = unsafe { data.add(i).read_unaligned() };
-    }
-    set_attrib(index, values)
-}
-unsafe extern "system" fn glVertexAttrib1fv(index: u32, data: *const f32) {
-    unsafe { attrib_vector(index, data, 1) }
-}
-unsafe extern "system" fn glVertexAttrib2fv(index: u32, data: *const f32) {
-    unsafe { attrib_vector(index, data, 2) }
-}
-unsafe extern "system" fn glVertexAttrib3fv(index: u32, data: *const f32) {
-    unsafe { attrib_vector(index, data, 3) }
-}
-unsafe extern "system" fn glVertexAttrib4fv(index: u32, data: *const f32) {
-    unsafe { attrib_vector(index, data, 4) }
-}
 unsafe extern "system" fn glGetVertexAttribPointerv(index: u32, name: u32, out: *mut *const u8) {
     if out.is_null() {
         return invalid();
@@ -645,6 +653,8 @@ pub(super) fn address(name: &[u8]) -> Option<usize> {
         glCreateQueries,
         glDeleteQueries,
         glIsQuery,
+        glBeginConditionalRender,
+        glEndConditionalRender,
         glBeginQuery,
         glEndQuery,
         glGetQueryiv,
@@ -707,6 +717,7 @@ pub(super) fn address(name: &[u8]) -> Option<usize> {
         glGetAttribLocation,
         glGetShaderiv,
         glGetProgramiv,
+        glGetAttachedShaders,
         glGetShaderInfoLog,
         glGetProgramInfoLog,
         glGetShaderSource,
@@ -835,6 +846,7 @@ pub(super) fn address(name: &[u8]) -> Option<usize> {
         glIsEnabledi,
         glColorMaski,
         glGetIntegeri_v,
+        glGetStringi,
         glGetInteger64v,
         glGetInteger64i_v,
         glGenSamplers,
@@ -942,6 +954,34 @@ pub(super) fn address(name: &[u8]) -> Option<usize> {
         glVertexAttrib2fv,
         glVertexAttrib3fv,
         glVertexAttrib4fv,
+        glVertexAttrib1d,
+        glVertexAttrib2d,
+        glVertexAttrib3d,
+        glVertexAttrib4d,
+        glVertexAttrib1dv,
+        glVertexAttrib2dv,
+        glVertexAttrib3dv,
+        glVertexAttrib4dv,
+        glVertexAttrib1s,
+        glVertexAttrib2s,
+        glVertexAttrib3s,
+        glVertexAttrib4s,
+        glVertexAttrib1sv,
+        glVertexAttrib2sv,
+        glVertexAttrib3sv,
+        glVertexAttrib4sv,
+        glVertexAttrib4bv,
+        glVertexAttrib4iv,
+        glVertexAttrib4ubv,
+        glVertexAttrib4usv,
+        glVertexAttrib4uiv,
+        glVertexAttrib4Nub,
+        glVertexAttrib4Nbv,
+        glVertexAttrib4Nsv,
+        glVertexAttrib4Niv,
+        glVertexAttrib4Nubv,
+        glVertexAttrib4Nusv,
+        glVertexAttrib4Nuiv,
         glGetVertexAttribPointerv,
         glCreateBuffers,
         glBufferStorage,
@@ -1007,6 +1047,12 @@ unsafe extern "system" fn glDeleteQueries(n: i32, ids: *const u32) {
 }
 unsafe extern "system" fn glIsQuery(id: u32) -> u8 {
     current(|c, _| c.is_query(id) as u8)
+}
+unsafe extern "system" fn glBeginConditionalRender(id: u32, mode: u32) {
+    super::wgl::command(deados_softgl::Command::BeginConditionalRender(id, mode))
+}
+unsafe extern "system" fn glEndConditionalRender() {
+    super::wgl::command(deados_softgl::Command::EndConditionalRender)
 }
 unsafe extern "system" fn glBeginQuery(target: u32, id: u32) {
     current(|c, _| c.begin_query(target, id))

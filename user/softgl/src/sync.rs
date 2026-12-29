@@ -1,7 +1,8 @@
 //! Fence names are opaque pointer-sized tokens. The WGL provider serializes
-//! calls and resolves display lists before entering these methods. A device
-//! submission waits for its last packet's fence, so every published object
-//! has already completed and no waiter can retain it past deletion.
+//! calls and resolves display lists before entering these methods. A
+//! published object may reference an unfinished GPU batch. Both server
+//! waits and later draws use the same ordered device queue.
+use crate::stream::{Completion, Fence};
 use crate::{Context, INVALID_ENUM, INVALID_OPERATION, INVALID_VALUE, OUT_OF_MEMORY, flush_device};
 use core::sync::atomic::{AtomicUsize, Ordering};
 
@@ -27,6 +28,15 @@ impl Context {
     }
 
     pub fn fence_sync(&mut self, condition: u32, flags: u32) -> usize {
+        self.fence_sync_with(condition, flags, || Ok(None))
+    }
+
+    pub fn fence_sync_with(
+        &mut self,
+        condition: u32,
+        flags: u32,
+        capture: impl FnOnce() -> Result<Option<Fence>, ()>,
+    ) -> usize {
         if !self.outside() {
             return 0;
         }
@@ -45,18 +55,22 @@ impl Context {
         if !self.finish_commands() {
             return 0;
         }
+        let Ok(fence) = capture() else {
+            self.error(INVALID_OPERATION);
+            return 0;
+        };
         let Ok(name) =
             NEXT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
         else {
             self.error(OUT_OF_MEMORY);
             return 0;
         };
-        self.fences.push(name);
+        self.fences.push((name, fence));
         name
     }
 
     pub fn is_sync(&mut self, name: usize) -> bool {
-        self.outside() && self.fences.binary_search(&name).is_ok()
+        self.outside() && self.fences.binary_search_by_key(&name, |f| f.0).is_ok()
     }
 
     fn sync_index(&mut self, name: usize) -> Option<usize> {
@@ -64,7 +78,7 @@ impl Context {
             return None;
         }
         self.fences
-            .binary_search(&name)
+            .binary_search_by_key(&name, |f| f.0)
             .map_err(|_| self.error(INVALID_VALUE))
             .ok()
     }
@@ -77,16 +91,36 @@ impl Context {
         }
     }
 
-    // Neither a zero timeout nor a flush flag changes a completed fence.
-    pub fn client_wait_sync(&mut self, name: usize, flags: u32, _timeout: u64) -> u32 {
-        if self.sync_index(name).is_none() {
-            return WAIT_FAILED;
+    fn completion(&mut self, i: usize, timeout: u64) -> Option<Completion> {
+        let Some(fence) = self.fences[i].1 else {
+            return Some(Completion::Ready);
+        };
+        let Ok(state) = fence.wait(timeout) else {
+            self.error(INVALID_OPERATION);
+            return None;
+        };
+        if state != Completion::Pending {
+            self.fences[i].1 = None;
         }
+        Some(state)
+    }
+
+    pub fn client_wait_sync(&mut self, name: usize, flags: u32, timeout: u64) -> u32 {
+        let Some(i) = self.sync_index(name) else {
+            return WAIT_FAILED;
+        };
         if flags & !FLUSH_COMMANDS_BIT != 0 {
             self.error(INVALID_VALUE);
             return WAIT_FAILED;
         }
-        ALREADY_SIGNALED
+        // Fence insertion already flushed the recorder, even without
+        // SYNC_FLUSH_COMMANDS_BIT. A zero timeout never suspends the caller.
+        match self.completion(i, timeout) {
+            Some(Completion::Ready) => ALREADY_SIGNALED,
+            Some(Completion::Pending) => 0x911b,
+            Some(Completion::Satisfied) => 0x911c,
+            None => WAIT_FAILED,
+        }
     }
 
     pub fn wait_sync(&mut self, name: usize, flags: u32, timeout: u64) {
@@ -96,7 +130,7 @@ impl Context {
     }
 
     pub fn sync_value(&mut self, name: usize, property: u32, size: i32) -> Option<i32> {
-        self.sync_index(name)?;
+        let i = self.sync_index(name)?;
         if size < 0 {
             self.error(INVALID_VALUE);
             return None;
@@ -104,7 +138,11 @@ impl Context {
         match property {
             0x9112 => Some(0x9116), // OBJECT_TYPE = SYNC_FENCE
             0x9113 => Some(GPU_COMMANDS_COMPLETE as i32),
-            0x9114 => Some(0x9119), // SIGNALED
+            0x9114 => Some(if self.completion(i, 0)? == Completion::Pending {
+                0x9118
+            } else {
+                0x9119
+            }),
             0x9115 => Some(0),
             _ => {
                 self.error(INVALID_ENUM);

@@ -91,6 +91,9 @@ pub extern "system" fn start() -> ! {
         proc!(glEnableVertexAttribArray, (u32));
         proc!(glDisableVertexAttribArray, (u32));
         proc!(glVertexAttrib4f, (u32, f32, f32, f32, f32));
+        proc!(glVertexAttrib4d, (u32, f64, f64, f64, f64));
+        proc!(glVertexAttrib4Nubv, (u32, *const u8));
+        proc!(glVertexAttrib4sv, (u32, *const i16));
         proc!(glGetAttribLocation,(u32,*const u8)->i32);
         proc!(
             glGetActiveAttrib,
@@ -371,10 +374,16 @@ void main(){colors[0]=vec4(0.,0.,1.,1.);colors[1]=vec4(1.,1.,0.,1.);}"#,
         glVertexAttrib4f(6, 1., 0., 0., 1.);
         glVertexAttrib4f(7, 0., 1., 0., 1.);
         glVertexAttrib4f(auto as u32, 0., 0., 0., 1.);
-        for (x, r, g) in [(-0.5, 1., 0.), (0.5, 0., 1.)] {
-            glVertexAttrib4f(1, x, 0., 0., 1.);
-            glVertexAttrib4f(9, r, 0., 0., 1.);
-            glVertexAttrib4f(10, 0., g, 0., 0.);
+        for x in [-0.5f32, 0.5] {
+            if x < 0. {
+                glVertexAttrib4d(1, x as f64, 0., 0., 1.);
+                glVertexAttrib4Nubv(9, [255, 0, 0, 255].as_ptr());
+                glVertexAttrib4f(10, 0., 0., 0., 0.);
+            } else {
+                glVertexAttrib4f(1, x, 0., 0., 1.);
+                glVertexAttrib4f(9, 0., 0., 0., 1.);
+                glVertexAttrib4sv(10, [0, 1, 0, 0].as_ptr());
+            }
             glDrawArrays(5, 0, 4);
         }
         glDisableVertexAttribArray(0);

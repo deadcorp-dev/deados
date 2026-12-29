@@ -148,6 +148,20 @@ static mut STARTUP: [u8; STARTUP_BYTES] = [0; STARTUP_BYTES];
 #[derive(Debug)]
 pub(crate) enum Pending {
     Composition,
+    Scene { fence: u64 },
+    Target { args: [u32; 10], deadline: u64 },
+    Swap { surface: u32, window: u32, deadline: u64 },
+    StreamRead {
+        address: u64,
+        read: crate::drivers::virtgpu::StreamRead,
+        deadline: u64,
+    },
+    GraphicsFence { ticket: u64, deadline: Option<u64> },
+    Frame {
+        ticket: u64,
+        surface: u32,
+        region: deados_kernel::graphics::virtio::Region,
+    },
     Message(u64, abi::MessageFilter),
     Wait(synchronization::WaitRequest),
     /// Thread service 13: another thread owns the process loader.
@@ -3485,6 +3499,15 @@ impl World {
         false
     }
 
+    pub(super) fn has_stream_reader(&self) -> bool {
+        self.live_threads.iter().flatten().any(|thread| {
+            matches!(
+                self.scheduler.context(thread.tid).unwrap().pending,
+                Some(Pending::StreamRead { .. })
+            )
+        })
+    }
+
     fn pump_storage_and_waits(&mut self) {
         if let Some(storage) = self.storage.as_mut() {
             self.devices.sync_storage(
@@ -3501,6 +3524,16 @@ impl World {
         if self.gui.tick(self.clock.milliseconds()) {
             self.present_desktop();
         }
+        // Share late completions across scene, frame, fence and read
+        // waiters regardless of where their threads sit in the table.
+        if self.display.gpu.as_mut().is_some_and(|gpu| gpu.late_frame_response()) {
+            self.service_scanout();
+        }
+        // One DMA loan covers the shared arena. Let its reader finish
+        // before admitting the oldest request. Keep the queue in live
+        // task contexts so cancellation cannot strand a reservation.
+        let mut reader = None;
+        let mut reading = false;
         for index in 0..THREAD_SLOTS {
             let Some(thread) = self.live_threads[index].as_ref() else {
                 continue;
@@ -3511,6 +3544,49 @@ impl World {
             let pending = self.scheduler.context(tid).unwrap().pending.as_ref();
             let status = match pending {
                 Some(Pending::Composition) if self.compositor.channel.ready() => 1,
+                Some(&Pending::Target { args, deadline }) => {
+                    let Some(status) = self.poll_target(slot, args, deadline) else {
+                        continue;
+                    };
+                    status
+                }
+                Some(&Pending::Swap { surface, window, deadline }) => {
+                    let Some(status) = self.poll_swap(slot, tid, surface, window, deadline) else {
+                        continue;
+                    };
+                    status
+                }
+                Some(&Pending::Scene { fence }) => {
+                    let Some(status) = self.poll_scene(slot, fence) else {
+                        continue;
+                    };
+                    status
+                }
+                Some(&Pending::StreamRead { address, mut read, deadline }) => {
+                    if !read.submitted {
+                        if reader.is_none_or(|(when, _, _, _, _)| deadline < when) {
+                            reader = Some((deadline, slot, tid, address, read));
+                        }
+                        continue;
+                    }
+                    let Some(status) = self.poll_stream_read(slot, address, &mut read, deadline) else {
+                        reading = true;
+                        continue;
+                    };
+                    status
+                }
+                Some(&Pending::GraphicsFence { ticket, deadline }) => {
+                    let Some(status) = self.poll_graphics_fence(ticket, deadline) else {
+                        continue;
+                    };
+                    status
+                }
+                Some(&Pending::Frame { ticket, surface, region }) => {
+                    let Some(status) = self.poll_frame(self.pids[slot], ticket, surface, region) else {
+                        continue;
+                    };
+                    status
+                }
                 Some(Pending::Loader) if !self.loader_waits(slot, tid) => 0,
                 Some(Pending::Message(address, filter)) => {
                     let address = *address;
@@ -3538,6 +3614,14 @@ impl World {
                 _ => continue,
             };
             self.end_wait(tid, status);
+        }
+        if !reading && let Some((deadline, slot, tid, address, mut read)) = reader {
+            if let Some(status) = self.poll_stream_read(slot, address, &mut read, deadline) {
+                self.end_wait(tid, status);
+            } else if read.submitted {
+                self.scheduler.context_mut(tid).unwrap().pending =
+                    Some(Pending::StreamRead { address, read, deadline });
+            }
         }
     }
     /// All process/device/memory owners are serialized on CPU 0. Before
@@ -3753,12 +3837,25 @@ impl World {
 
     /// Select the BSP's next user context, halting until there is one.
     pub(crate) fn next(held: &mut Held) -> (u64, *const Context, u64) {
+        let mut poll = Default::default();
         loop {
-            if let Some(selected) = held.world().select_next() {
+            let world = held.world();
+            if let Some(selected) = world.select_next() {
                 return selected;
+            }
+            // The polled GPU has no completion IRQ. Only shorten a halt
+            // while a frame loan is outstanding, never a user quantum.
+            let requested = world.timer_period();
+            let wake = world.display.gpu.as_mut()
+                .and_then(|gpu| gpu.idle_period(&mut poll, requested));
+            if let Some(ms) = wake {
+                arch::timer_period(ms);
             }
             held.idle();
             let world = held.world();
+            if wake.is_some() {
+                arch::timer_period(world.timer_period());
+            }
             world.reap_users();
             world.preempt_users();
             world.account_cpu(1);

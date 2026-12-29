@@ -253,7 +253,9 @@ impl Context {
         key: u32,
     ) -> Option<i32> {
         let slot = self.texture_slot(target.into(), None)?;
-        if level as usize >= LEVELS || (slot.target == TEXTURE_2D_MULTISAMPLE && level != 0) {
+        if level as usize >= LEVELS
+            || (matches!(slot.target, TEXTURE_2D_MULTISAMPLE | TEXTURE_RECTANGLE) && level != 0)
+        {
             self.error(INVALID_VALUE);
             return None;
         }

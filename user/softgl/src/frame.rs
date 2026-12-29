@@ -15,6 +15,8 @@ use deados_abi::graphics::frame as f;
 /// Kernel transport supplied by the platform layer. Every entry reports
 /// failure rather than inventing a result.
 pub struct FrameApi {
+    /// A draw may sample another live surface after surface creation.
+    pub surface_sampling: fn() -> bool,
     /// Whether the device can supply a programmable color outside the image.
     pub color_border: fn() -> bool,
     /// Two interpolated RGBA values multiplied in the fragment program.
@@ -368,6 +370,7 @@ struct Recorder {
     state: Option<StateWords>,
     /// Texture handles that the pending stream may still sample.
     retired: Vec<u32>,
+    samples_surface: bool,
     pending_directional: u64,
     stats: FrameStats,
 }
@@ -387,6 +390,7 @@ static RECORDER: Global = Global(
         open: None,
         state: None,
         retired: Vec::new(),
+        samples_surface: false,
         pending_directional: 0,
         stats: FrameStats {
             presents: 0,
@@ -423,6 +427,7 @@ fn with<T>(f: impl FnOnce(&mut Recorder) -> T) -> T {
 impl Recorder {
     fn reset(&mut self) {
         self.stream.clear();
+        self.samples_surface = false;
         self.pending_directional = 0;
         self.open = None;
         self.state = None;
@@ -478,6 +483,9 @@ impl Recorder {
 
     fn set_state(&mut self, state: &StateWords) {
         if self.state.as_ref() != Some(state) {
+            let pair = f::texture_pair(state[0] >> f::COMBINE_SHIFT & 15);
+            self.samples_surface |= state[7] & f::SURFACE_VIEW != 0
+                || (pair && state[f::SECOND_TEXTURE] & f::SURFACE_VIEW != 0);
             let payload = state_payload(state);
             self.stream.push(f::STATE | (payload.len() as u32) << 8);
             self.stream.extend_from_slice(payload);
@@ -626,8 +634,16 @@ pub fn discard(target: u32) {
         if r.target == target {
             r.reset();
             r.release_retired();
+        } else if r.samples_surface {
+            // A pending reader can still name this surface, even after
+            // another state change. Submit before releasing its backing.
+            r.flush();
         }
     })
+}
+
+pub(crate) fn device_api() -> Option<&'static FrameApi> {
+    with(|r| r.api.filter(|_| !r.failed))
 }
 
 pub fn frame_stats() -> FrameStats {
@@ -636,6 +652,17 @@ pub fn frame_stats() -> FrameStats {
 
 pub fn count(f: impl FnOnce(&mut FrameStats)) {
     with(|r| f(&mut r.stats))
+}
+
+/// Source of a window copy. A different target can sample the window
+/// directly. Overlapping copies still need an independent image.
+pub(crate) enum WindowSource {
+    Surface {
+        handle: u32,
+        rect: [u32; 4],
+        extent: [u32; 2],
+    },
+    Snapshot(DeviceTexture),
 }
 
 /// Snapshot a top-down device region after all previous commands. The

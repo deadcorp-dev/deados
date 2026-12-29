@@ -27,6 +27,7 @@ pub(super) const FIXED_UNITS: usize = 8;
 pub const MAX_SIZE: usize = 4096;
 const LEVELS: usize = MAX_SIZE.ilog2() as usize + 1;
 pub(super) const TEXTURE_BUFFER: u32 = 0x8c2a;
+pub(super) const TEXTURE_RECTANGLE: u32 = 0x84f5;
 pub(super) const TEXTURE_1D: u32 = 0xde0;
 pub(super) const TEXTURE_2D: u32 = 0xde1;
 pub(super) const TEXTURE_2D_MULTISAMPLE: u32 = 0x9100;
@@ -113,12 +114,28 @@ impl DepthView {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct TextureUnit {
     pub unit: usize,
-    pub line: bool,
+    target: u32,
+}
+
+impl TextureUnit {
+    pub fn ordinary(unit: usize, line: bool) -> Self {
+        Self {
+            unit,
+            target: if line { TEXTURE_1D } else { TEXTURE_2D },
+        }
+    }
+
+    pub fn rectangle(unit: usize) -> Self {
+        Self {
+            unit,
+            target: TEXTURE_RECTANGLE,
+        }
+    }
 }
 
 impl From<usize> for TextureUnit {
     fn from(unit: usize) -> Self {
-        Self { unit, line: false }
+        Self::ordinary(unit, false)
     }
 }
 
@@ -184,7 +201,7 @@ impl TextureRead<'_> {
 impl Context {
     fn queried_level(&mut self, target: Texture, level: i32) -> Option<Option<&Image>> {
         let slot = self.ordinary_slot(target)?;
-        if level as usize >= LEVELS {
+        if level as usize >= LEVELS || slot.target == TEXTURE_RECTANGLE && level != 0 {
             self.error(INVALID_VALUE);
             return None;
         }
@@ -363,6 +380,12 @@ impl Object {
             device: Default::default(),
         }
     }
+    fn assign_target(&mut self, target: u32) {
+        if self.target == 0 && target == TEXTURE_RECTANGLE {
+            self.sampling = Sampling::rectangle();
+        }
+        self.target = target;
+    }
     fn level(&self, n: usize) -> Option<&Image> {
         self.levels.get(n)?.as_ref()
     }
@@ -384,13 +407,15 @@ pub(super) struct Textures {
     images: images::Cache,
     objects: Vec<Object>,
     samplers: Vec<Option<samplers::SamplerObject>>,
-    parked_units: [u64; 64],
+    parked_units: [u64; 80],
     pub(super) bound_samplers: [u32; 16],
     serial: u64,
     default: Object,
     current: [Option<usize>; 16],
     default_buffer: Object,
     current_buffer: [Option<usize>; 16],
+    default_rect: Object,
+    current_rect: [Option<usize>; 16],
     default_line: Object,
     current_line: [Option<usize>; 16],
     pub line_enabled: u16,
@@ -405,7 +430,7 @@ impl Default for Textures {
         Self {
             objects: Vec::new(),
             samplers: Vec::new(),
-            parked_units: [0; 64],
+            parked_units: [0; 80],
             bound_samplers: [0; 16],
             copy_error: Default::default(),
             images: images::Cache::default(),
@@ -417,6 +442,12 @@ impl Default for Textures {
                 ..Object::new(0)
             },
             current_buffer: [None; 16],
+            default_rect: Object {
+                target: TEXTURE_RECTANGLE,
+                sampling: Sampling::rectangle(),
+                ..Object::new(0)
+            },
+            current_rect: [None; 16],
             default_line: Object {
                 target: TEXTURE_1D,
                 ..Object::new(0)
@@ -446,6 +477,9 @@ impl Textures {
     }
     pub fn buffer_binding(&self) -> u32 {
         self.current_buffer[self.unit].map_or(0, |i| self.objects[i].id)
+    }
+    pub fn rect_binding(&self) -> u32 {
+        self.current_rect[self.unit].map_or(0, |i| self.objects[i].id)
     }
     pub fn line_binding(&self) -> u32 {
         self.current_line[self.unit].map_or(0, |i| self.objects[i].id)
@@ -487,6 +521,7 @@ impl Textures {
                 .iter_mut()
                 .chain(&mut self.current_ms)
                 .chain(&mut self.current_line)
+                .chain(&mut self.current_rect)
                 .chain(&mut self.current_buffer)
                 .enumerate()
             {
@@ -510,6 +545,7 @@ impl Textures {
             .iter_mut()
             .chain(&mut to.current_ms)
             .chain(&mut to.current_line)
+            .chain(&mut to.current_rect)
             .chain(&mut to.current_buffer)
             .enumerate()
         {
@@ -530,6 +566,7 @@ impl Textures {
             .position(|o| o.deleted && o.serial == serial && o.parked == 0)
             && !self.current.contains(&Some(i))
             && !self.current_ms.contains(&Some(i))
+            && !self.current_rect.contains(&Some(i))
             && !self.current_line.contains(&Some(i))
             && !self.current_buffer.contains(&Some(i))
         {
@@ -542,6 +579,7 @@ impl Textures {
                 .iter_mut()
                 .chain(&mut self.current_ms)
                 .chain(&mut self.current_line)
+                .chain(&mut self.current_rect)
                 .chain(&mut self.current_buffer)
                 .flatten()
             {
@@ -569,6 +607,7 @@ impl Textures {
                     .iter_mut()
                     .chain(&mut self.current_ms)
                     .chain(&mut self.current_line)
+                    .chain(&mut self.current_rect)
                     .chain(&mut self.current_buffer)
                     .flatten()
                 {
@@ -595,10 +634,7 @@ impl Textures {
     }
 
     pub fn fixed_sampler(&self, unit: usize) -> Option<Sampler<'_>> {
-        self.sampler_at(TextureUnit {
-            unit,
-            line: self.fixed_line(unit),
-        })
+        self.sampler_at(TextureUnit::ordinary(unit, self.fixed_line(unit)))
     }
 
     /// Incomplete units pass their incoming color through unchanged.
@@ -690,11 +726,11 @@ impl Textures {
         })
     }
     pub fn sampler_at(&self, target: impl Into<TextureUnit>) -> Option<Sampler<'_>> {
-        let TextureUnit { unit, line } = target.into();
-        let (bindings, default) = if line {
-            (&self.current_line, &self.default_line)
-        } else {
-            (&self.current, &self.default)
+        let TextureUnit { unit, target } = target.into();
+        let (bindings, default) = match target {
+            TEXTURE_1D => (&self.current_line, &self.default_line),
+            TEXTURE_RECTANGLE => (&self.current_rect, &self.default_rect),
+            _ => (&self.current, &self.default),
         };
         let obj = bindings.get(unit)?.map_or(default, |i| &self.objects[i]);
         let (first, max) = obj.level_range()?;
@@ -706,6 +742,9 @@ impl Textures {
         }
         let [w, h] = base.size;
         let state = self.effective(unit, obj);
+        if target == TEXTURE_RECTANGLE && !state.valid_rectangle() {
+            return None;
+        }
         let last = if state.min >= 0x2700 {
             (w.max(h).ilog2() as usize).min(max - first)
         } else {
@@ -838,7 +877,7 @@ impl Context {
                 }
             }
             match t.insert(id) {
-                Ok(index) => t.objects[index].target = target,
+                Ok(index) => t.objects[index].assign_target(target),
                 Err(e) => return self.error(e),
             }
             emit(i, id);
@@ -865,6 +904,7 @@ impl Context {
                 .iter_mut()
                 .chain(&mut t.current_ms)
                 .chain(&mut t.current_line)
+                .chain(&mut t.current_rect)
                 .chain(&mut t.current_buffer)
             {
                 if *binding == Some(i) {
@@ -877,7 +917,7 @@ impl Context {
     pub(super) fn bind_texture(&mut self, target: u32, id: u32) {
         if !matches!(
             target,
-            TEXTURE_1D | TEXTURE_2D | TEXTURE_2D_MULTISAMPLE | TEXTURE_BUFFER
+            TEXTURE_1D | TEXTURE_RECTANGLE | TEXTURE_2D | TEXTURE_2D_MULTISAMPLE | TEXTURE_BUFFER
         ) {
             return self.error(INVALID_ENUM);
         }
@@ -892,7 +932,7 @@ impl Context {
             if t.objects[i].target != 0 && t.objects[i].target != target {
                 return self.error(INVALID_OPERATION);
             }
-            t.objects[i].target = target;
+            t.objects[i].assign_target(target);
             Some(i)
         };
         self.bind_slot(target, binding);
@@ -924,6 +964,16 @@ impl Context {
                 Texture::Named(_) => INVALID_OPERATION,
                 Texture::Bound(_) => INVALID_ENUM,
             });
+        }
+        if slot.target == TEXTURE_RECTANGLE
+            && matches!(
+                (key, value.integers()[0] as u32),
+                (0x2802 | 0x2803 | 0x8072, REPEAT | MIRROR)
+                    | (0x2801, 0x2700..=0x2703)
+                    | (0x813c, 1..)
+            )
+        {
+            return self.error(INVALID_ENUM);
         }
         if matches!(key, 0x813c | 0x813d) {
             let level = value.integers()[0];
@@ -1067,7 +1117,10 @@ impl Context {
         let Some(format) = Format::new(internal) else {
             return self.error(INVALID_VALUE);
         };
-        if !valid_extent(n, size, border) || slot.target == TEXTURE_1D && size[1] != 1 {
+        if !valid_extent(n, size, border)
+            || slot.target == TEXTURE_RECTANGLE && n != 0
+            || slot.target == TEXTURE_1D && size[1] != 1
+        {
             return self.error(INVALID_VALUE);
         }
         let [w, h] = size.map(|v| v as usize);
@@ -1093,9 +1146,16 @@ impl Context {
         if self.recording.is_some() {
             return self.error(INVALID_OPERATION);
         }
-        let Some(slot) = self.ordinary_slot(target.into()) else {
+        let target = target.into();
+        let Some(slot) = self.ordinary_slot(target) else {
             return;
         };
+        if slot.target == TEXTURE_RECTANGLE {
+            return self.error(match target {
+                Texture::Bound(_) => INVALID_ENUM,
+                Texture::Named(_) => INVALID_OPERATION,
+            });
+        }
         let object = self.textures.edit(slot);
         let Some((first, max)) = object.level_range() else {
             return;
@@ -1197,6 +1257,7 @@ impl Context {
             return;
         };
         if level as usize >= LEVELS
+            || slot.target == TEXTURE_RECTANGLE && level != 0
             || offset.iter().chain(&size).any(|&n| n < 0)
             || slot.target == TEXTURE_1D && (offset[1] != 0 || size[1] != 1)
         {
@@ -1510,6 +1571,9 @@ impl<'a> Sampler<'a> {
     ) -> Option<crate::Shaded> {
         let uv = if self.obj.target == TEXTURE_1D {
             uv.map(|[s, _]| [s, 0.5])
+        } else if self.obj.target == TEXTURE_RECTANGLE {
+            let [w, h] = self.size();
+            uv.map(|[s, t]| [s / w, t / h])
         } else {
             uv
         };

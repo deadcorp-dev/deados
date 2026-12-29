@@ -34,8 +34,16 @@ fn pointer<T>(p: *const T) -> [u32; 2] {
     [p as u32, (p >> 32) as u32]
 }
 
+// Frames and word streams share one submission timeline. An API
+// fence must include successful submissions even after handle release.
+fn enqueue(code: u64, words: &[u32]) -> Result<u32, i32> {
+    let value = crate::d3dkmt::call(code, words)?;
+    super::coverage::posted();
+    Ok(value)
+}
+
 fn handle(code: u64, words: &[u32]) -> Option<u32> {
-    crate::d3dkmt::call(code, words).ok().filter(|&h| h != 0)
+    enqueue(code, words).ok().filter(|&h| h != 0)
 }
 
 fn plane(code: u64, surface: u32, plane: u32, at: *const u8, bytes: usize) -> bool {
@@ -95,6 +103,12 @@ fn supports(selector: u32, cached: &core::sync::atomic::AtomicU8) -> bool {
     }
 }
 
+pub(crate) fn surface_sampling() -> bool {
+    use core::sync::atomic::AtomicU8;
+    static SAMPLING: AtomicU8 = AtomicU8::new(0);
+    supports(op::SURFACE_SAMPLING, &SAMPLING)
+}
+
 pub(crate) fn color_copy() -> bool {
     use core::sync::atomic::AtomicU8;
     static COPY: AtomicU8 = AtomicU8::new(0);
@@ -107,8 +121,7 @@ pub(crate) fn copy_color(
     [x, y, w, h]: [u32; 4],
     [dst, dx, dy]: [u32; 3],
 ) -> Option<bool> {
-    color_copy()
-        .then(|| crate::d3dkmt::call(op::COPY_COLOR, &[src, x, y, w, h, dst, dx, dy]) == Ok(0))
+    color_copy().then(|| enqueue(op::COPY_COLOR, &[src, x, y, w, h, dst, dx, dy]) == Ok(0))
 }
 
 fn color_border() -> bool {
@@ -207,6 +220,7 @@ pub(crate) fn d3d_sampler(
 }
 
 pub(crate) static API: FrameApi = FrameApi {
+    surface_sampling,
     color_border,
     color_product,
     texture_pair,
@@ -220,7 +234,7 @@ pub(crate) static API: FrameApi = FrameApi {
         if !color_copy() {
             return Ok(None);
         }
-        match crate::d3dkmt::call(op::COPY_COLOR, &[src, x, y, w, h]) {
+        match enqueue(op::COPY_COLOR, &[src, x, y, w, h]) {
             Ok(id) if id != 0 => Ok(Some(id)),
             // Optional sampler support or texture quota, before submission.
             Err(status) if matches!(status as u32, 0xc000_00bb | 0xc000_0017) => Ok(None),
@@ -255,14 +269,14 @@ pub(crate) static API: FrameApi = FrameApi {
             return false;
         };
         let [lo, hi] = pointer(words.as_ptr());
-        crate::d3dkmt::call(op::UPLOAD_TEXTURE, &[t, level, lo, hi, count]).is_ok()
+        enqueue(op::UPLOAD_TEXTURE, &[t, level, lo, hi, count]).is_ok()
     },
     release_texture: |t| {
         let _ = crate::d3dkmt::call(op::RELEASE_TEXTURE, &[t]);
     },
     submit: |s, words| {
         let [lo, hi] = pointer(words.as_ptr());
-        let ok = crate::d3dkmt::call(op::SUBMIT, &[s, lo, hi, words.len() as u32]).is_ok();
+        let ok = enqueue(op::SUBMIT, &[s, lo, hi, words.len() as u32]).is_ok();
         counters::count(if ok {
             &counters::SUBMITS
         } else {
@@ -272,13 +286,22 @@ pub(crate) static API: FrameApi = FrameApi {
     },
     read: |s, p, bytes| plane(op::READ, s, p, bytes.as_ptr(), bytes.len()),
     write: |s, p, bytes| plane(op::WRITE, s, p, bytes.as_ptr(), bytes.len()),
-    present: |s, window| match crate::d3dkmt::call(op::PRESENT, &[s, window]) {
-        Ok(_) => {
-            counters::count(&counters::PRESENTS);
-            Present::Shown
+    present: |s, window| {
+        // Only wait for an outstanding desktop publication. Never retry
+        // occlusion, invalid handles, a device fault or a successful blit.
+        for attempt in 0..=8 {
+            match crate::d3dkmt::call(op::PRESENT, &[s, window]) {
+                Ok(0) => {
+                    counters::count(&counters::PRESENTS);
+                    return Present::Shown;
+                }
+                Err(status) if status as u32 == 0xc000_022d && attempt < 8 => unsafe {
+                    crate::Sleep(1);
+                },
+                Err(status) if status as u32 == 0xc000_00bb => return Present::Unsupported,
+                _ => return Present::Busy,
+            }
         }
-        // STATUS_NOT_SUPPORTED: this display never presents frames.
-        Err(status) if status as u32 == 0xc000_00bb => Present::Unsupported,
-        Err(_) => Present::Busy,
+        Present::Busy
     },
 };

@@ -11,6 +11,7 @@ mod outputs;
 mod samples;
 mod texture;
 pub(in crate::dxgi::d3d11) use batch::Batch;
+pub(in crate::dxgi::d3d11) use frame::Surface;
 use outputs::Multiple;
 use samples::Hit;
 
@@ -168,7 +169,7 @@ pub(super) unsafe fn draw(
         return None;
     }
     unsafe {
-        if !batch.fits(count * instances) {
+        if !batch.fits(count * instances) || batch.needs_stage_pixels(s) {
             batch.resolve(s)?;
         }
         let vertex_shader = s.shaders[1].0.as_ref()?;
@@ -210,24 +211,6 @@ pub(super) unsafe fn draw(
                 StageInputs::prepare(s, g, 2)?,
             )),
             None => None,
-        };
-        // Several shader inputs can share one immutable buffer, even
-        // through different slots or alongside an index stream.
-        let mut sources = [None; IO_REGISTERS];
-        for (src, attr) in sources.iter_mut().zip(attributes) {
-            if let Some(attr) = attr {
-                let stream = s.streams.get(attr.slot)?;
-                let bytes = match stream.buffer.0.as_ref() {
-                    Some(buffer) => buffer.buffer_bytes()?,
-                    None => &[],
-                };
-                *src = Some((attr, stream, bytes));
-            }
-        }
-        let indices = if base.is_some() {
-            s.index.0.as_ref()?.buffer_bytes()?
-        } else {
-            &[]
         };
         let vc = constants(&s.constants[1], vs)?;
         let mut textures = [None; program::GRAPHICS_SLOTS];
@@ -368,17 +351,52 @@ pub(super) unsafe fn draw(
                 output,
             };
             // A nearest-depth readback cannot count intermediate passing fragments.
-            if !measuring
+            let batchable = !measuring
                 && !late_tests
                 && desc.samples == 1
                 && ps.is_none_or(Program::perspective_inputs_only)
                 && matches!(s.topology, 4 | 5)
                 && stream.is_none()
-                && gs.is_none()
+                && gs.is_none();
+            if batchable
+                && s.topology == 4
+                && s.output.mask & 1 != 0
+                && instances == 1
+                && first == 0
+                && count % 3 == 0
+                && count <= deados_abi::graphics::STREAM_VERTICES
+                && batch
+                    .stream_colors(s, &r, vs, attributes, start, count, base)
+                    .is_some()
             {
+                return Some(());
+            }
+            // The pixel views above hold raw ranges. Materialize the
+            // detached input before ordinary sampling borrows its pixels.
+            batch.resolve_previous()?;
+            batch.resolve_stream(&mut r)?;
+            if batchable {
                 r.batch = batch.select(&r, count * instances);
             }
             (s.output.mask & ((1 << desc.samples) - 1) != 0).then_some(r)
+        };
+        // Several shader inputs can share one immutable buffer, even
+        // through different slots or alongside an index stream.
+        let mut sources = [None; IO_REGISTERS];
+        for (src, attr) in sources.iter_mut().zip(attributes) {
+            if let Some(attr) = attr {
+                let stream = s.streams.get(attr.slot)?;
+                let bytes = match stream.buffer.0.as_ref() {
+                    Some(buffer) => buffer.buffer_bytes()?,
+                    None => &[],
+                };
+                *src = Some((attr, stream, bytes));
+            }
+        }
+        let indices = if base.is_some() {
+            s.index.0.as_ref()?.buffer_bytes()?
+        } else {
+            &[]
         };
         let mut writer = match stream {
             Some(decl) => Some(stream::Writer::new(s, decl)?),

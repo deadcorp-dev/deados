@@ -8,6 +8,7 @@ publish.workspace = true
 
 [features]
 virgl-profile = []
+virgl-reset-test = ["virgl-profile"]
 
 [dependencies]
 deados-protection = { path = "../crates/protection" }

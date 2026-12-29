@@ -14,7 +14,75 @@ on raw and structured buffers on both architectures. This includes
 [Direct3D 12 grids with multiple Z planes](audits/d3d12.md#three-dimensional-compute-on-virgl2).
 [OpenGL compute](audits/ioquake3.md#opengl-compute-dispatch) uses the
 same transport for selected scalar storage buffer expressions in direct
-and indirect grids. The CPU handles addressing and unsupported shader work.
+and indirect grids. OpenGL and D3D11 also share an asynchronous
+[resident uint buffer path](audits/d3d11.md#resident-uint-buffers)
+for linear transforms of up to 65,536 words. The path includes
+[guarded GL ranges and D3D11 view offsets](audits/d3d11.md#guarded-compute-and-offset-views).
+A single dispatch can [combine two input ranges](audits/d3d11.md#mixed-buffer-inputs)
+when the expression writes a full 32-bit word buffer. Each range can
+be resident or supplied by the caller. Supported operators include
+[variable shifts](audits/d3d11.md#variable-shift-counts-in-resident-compute),
+[bitwise complement](audits/d3d11.md#resident-complement-and-dispatch-constants),
+[conditional word selection](audits/d3d11.md#resident-conditional-selection)
+and [signed shifts and clamps](audits/d3d11.md#signed-shift-and-clamp)
+for DXBC. A D3D11 buffer filled by a copy from an aligned
+subrange can reuse that generation
+for another dispatch, indexed fetch or a later staging map. Eligible
+[partial writes and copies](audits/d3d11.md#buffer-range-ownership)
+create a new GPU generation and leave earlier views intact.
+[Repeated range edits](audits/d3d11.md#repeated-range-edits) can
+retire overwritten recovery steps without reading the buffer. Selected GL and
+D3D11 draws can consume float4 positions, packed vertex colors and
+[16-bit or 32-bit indices](audits/d3d11.md#indexed-vertex-fetch)
+from shader storage and present the result directly. They can also use
+[compute-generated texture coordinates](audits/d3d11.md#resident-texture-coordinates)
+to sample a retained 2D image. OpenGL can also [write RGBA8 textures
+from resident unpack buffers](audits/d3d11.md#resident-pixel-unpack),
+including pitched RGBA and BGRA rows and bounded rectangular updates.
+[Rectangle textures](audits/ioquake3.md#rectangle-textures) use this
+transport for GLSL 1.40 sampling in pixel coordinates.
+D3D11 can [copy a render result between mip levels and array slices](audits/d3d11.md#resident-color-subresources)
+without reading the intermediate surfaces. An eligible
+[whole texture copy](audits/d3d11.md#whole-array-copies-with-retained-levels)
+shares immutable resident levels until a write changes them.
+The [shared VirGL frame queue](audits/d3d11.md#frame-queue-and-reuse)
+batches copies, draws and compute, overlaps resource setup with earlier
+commands and reuses process-private allocations. A free buffer can
+[grow into unused space](audits/d3d11.md#growing-the-initialized-stream-range)
+while preserving its initialized prefix for the same owner. Adjacent compute
+dispatches can [share setup](audits/d3d11.md#stream-preparation-and-dispatch-batching)
+in the same writable packet while retaining a barrier after each dispatch. Two
+[independent 3D submissions](audits/d3d11.md#independent-3d-submissions)
+can be outstanding together when a compute packet writes separate
+storage from a rendering packet. A shared fence timeline keeps
+dependent consumers behind both completions. The scheduler
+[shares completion checks](audits/d3d11.md#shared-completion-checks-and-display-wakeups)
+across waiting threads and shortens idle sleeps during scanout.
+An [explicit stream read](audits/d3d11.md#timed-wakes-for-an-explicit-stream-read)
+can shorten the first idle halt to one millisecond. GPU reads into
+guest memory retain exclusive access to the shared buffer until
+the transfer completes.
+Independent
+[desktop transfers](audits/d3d11.md#running-a-batch-alongside-disjoint-damage)
+can overlap a batch or explicit buffer read. An accepted disjoint
+present can [share a visibility fence](audits/d3d11.md#sharing-a-visibility-fence-with-the-compositor)
+with the compositor. The driver transfers each captured rectangle
+independently and flushes the combined area only after both writes
+retire. Reads of immutable
+compute results wait for their [producer packet](audits/d3d11.md#producer-fences-for-stream-reads).
+A later queued packet can stay deferred until the transfer retires.
+A direct present can
+yield the calling thread until its scanout flush completes. Explicit
+completion checks cover ordinary frame submissions and compute on
+the same timeline. VirGL event queries and GL sync objects can
+report pending work. See the [concurrent rendering and recovery tests](audits/d3d11.md#concurrent-rendering-and-recovery).
+Eligible draws can [sample a prior
+render pass](audits/d3d11.md#sampling-a-rendered-surface) through
+a live VirGL surface view. D3D11 retains the source directly. OpenGL
+captures the requested window rectangle with a single row-reversing
+draw. Neither path needs an intermediate texture snapshot or CPU
+readback. More general addressing and unsupported shader work remain
+on the CPU.
 
 The standard runtime now shares [VirGL triangle submission](audits/d3d11.md#shared-virgl-triangle-submission)
 between WGL and Direct3D 10 through 11. [Adjacent Direct3D draws](audits/d3d11.md#adjacent-virgl-draws)
@@ -72,6 +140,9 @@ lets WGL and Direct3D 1, 2, 3, 7, 8, 9 and 9Ex publish eligible clients up to 51
 [Direct DXGI presentation](audits/d3d11.md#direct-dxgi-presentation) can
 publish an eligible window from the retained color plane. The final
 draw and blit can [share one fence](audits/d3d11.md#combined-dxgi-draw-and-blit).
+The shared target can [wait for desktop publication](audits/d3d11.md#waiting-for-the-compositor-before-legacy-dxgi-target-capture)
+before capturing vertices. [Status-only presents](audits/d3d11.md#discard-chain-status-and-presentation-counts)
+leave pending draws and discard-chain storage unchanged.
 [OpenGL window snapshots](audits/ioquake3.md#virgl-color-snapshots),
 [framebuffer texture copies](audits/ioquake3.md#framebuffer-texture-copies),
 [Direct3D 9 and 9Ex render targets](audits/d3d11.md#direct3d-9-render-target-copies),
@@ -96,7 +167,7 @@ guest run for each newly supported path.
 | Direct3D 10, 10.1 and 11.x | [Single-source blending](audits/d3d11.md#ordered-blending), [1D](audits/d3d11.md#one-dimensional-sampling-on-virgl) and [2D sampling](audits/d3d11.md#ordered-texture-sampling) and [texture modulation](audits/d3d11.md#target-alpha-and-texture-modulation) share ordered color and depth processing with Direct3D 12 on VirGL. The 10 and 11 providers also sample [decoded BC1 through BC3](audits/d3d11.md#packed-color-targets-and-compressed-sampling) and [BC4 and BC5](audits/d3d11.md#virgl-bc4-and-bc5-sampling) on VirGL. [R16 and R32](audits/d3d11.md#virgl-r16-and-r32-sampling) and [packed and RGBA16](audits/d3d11.md#virgl-packed-and-rgba16-sampling) inputs preserve precision before filtering. Complete the shared feature level 10 path, then test higher feature levels, shader models, tessellation, compute, deferred contexts and newer interfaces independently. |
 | Direct3D 12 | Both architectures support [queues](audits/d3d12.md#software-command-queues), [transfers and clears](audits/d3d12.md#texture-transfers-and-clears), [R8, R8G8 and A8 targets](audits/d3d12.md#packed-color-targets), [windowed flip chains](audits/d3d12.md#windowed-flip-chains) and [triangle draws](audits/d3d12.md#graphics-pipelines-and-draws) with DXBC shaders, [root constants and constant buffer views](audits/d3d12.md#constant-buffer-views), [typed buffer reads](audits/d3d12.md#typed-buffer-views), [raw and structured reads](audits/d3d12.md#raw-and-structured-buffer-views), [1D textures](audits/d3d12.md#one-dimensional-textures), [2D texture sampling](audits/d3d12.md#texture-sampling-and-descriptor-tables), [mip chains and BC1 through BC3](audits/d3d12.md#mip-chains-and-block-compression), [BC4 and BC5](audits/d3d12.md#bc4-and-bc5-textures), [R16 and R32 inputs](audits/d3d12.md#r16-and-r32-textures), [packed and RGBA16 textures](audits/d3d12.md#packed-and-rgba16-textures), [alpha and texture modulation](audits/d3d12.md#alpha-and-texture-modulation), [multiple render targets](audits/d3d12.md#multiple-render-targets), [depth testing and blending](audits/d3d12.md#depth-and-blending) and [stencil](audits/d3d12.md#packed-depth-and-stencil). [Compute dispatch](audits/d3d12.md#compute-pipelines-and-buffer-dispatch) supports raw and structured buffers on direct and compute queues. [Indirect draws and dispatch](audits/d3d12.md#indirect-draws-and-dispatch) decode counted buffers on the CPU and share the device paths for eligible actions. Extend shader coverage, texture access, UAV formats and device execution. |
 | OpenGL 1.x and 2.x | [1D textures](audits/ioquake3.md#one-dimensional-textures) support fixed-function and GLSL sampling, mipmaps, framebuffer copies and VirGL draws. [Lighting and materials](audits/ioquake3.md#fixed-function-lighting-and-materials) support eight lights and separate front and back materials. [VirGL display lists](audits/ioquake3.md#directional-lights-on-resident-geometry) evaluate up to eight directional lights on the device. [Matrix operations](audits/ioquake3.md#fixed-function-matrix-operations) cover conventional and transposed inputs on the modelview, projection and texture stacks. Extend [context sharing](audits/ioquake3.md#context-creation-and-sharing), [pixel transfers](audits/ioquake3.md#pixel-buffer-transfers) and [GLSL matrix support](audits/ioquake3.md#rectangular-matrices). Close gaps in fixed-function state, display lists, texture targets and GLSL. |
-| OpenGL 3.0 through 3.3 | [R8 and RG8](audits/ioquake3.md#red-and-rg-textures) support rendering and sampling. [RGTC1 and RGTC2](audits/ioquake3.md#rgtc-textures) support signed and unsigned sampling on the CPU and VirGL. [Offscreen draws](audits/ioquake3.md#offscreen-color-draws) can use VirGL for single-sample color attachments. [Integer vertex inputs](audits/ioquake3.md#integer-vertex-inputs) keep all 32 bits through vertex arithmetic and transform feedback. [Integer uniforms](audits/ioquake3.md#integer-uniforms) work in both graphics stages. [Flat shader inputs](audits/ioquake3.md#flat-shader-inputs) retain the provoking vertex's value through clipping. VirGL can draw using the per-triangle results. Finish framebuffer, vertex input, shader and query coverage. Extend [synchronization](audits/ioquake3.md#fences-and-device-submission), [multisample textures](audits/ioquake3.md#multisample-textures-and-shader-reads) and [sampler objects](audits/ioquake3.md#sampler-objects). Add profile selection and geometry shaders. |
+| OpenGL 3.0 through 3.3 | [R8 and RG8](audits/ioquake3.md#red-and-rg-textures) support rendering and sampling. [RGTC1 and RGTC2](audits/ioquake3.md#rgtc-textures) support signed and unsigned sampling on the CPU and VirGL. [Offscreen draws](audits/ioquake3.md#offscreen-color-draws) can use VirGL for single-sample color attachments. [Current attribute setters](audits/ioquake3.md#current-attributes-and-attached-shaders) accept direct and normalized integer values and double inputs. [Integer vertex inputs](audits/ioquake3.md#integer-vertex-inputs) keep all 32 bits through vertex arithmetic and transform feedback. [Integer uniforms](audits/ioquake3.md#integer-uniforms) work in both graphics stages. [Flat shader inputs](audits/ioquake3.md#flat-shader-inputs) retain the provoking vertex's value through clipping. VirGL can draw using the per-triangle results. [Conditional rendering](audits/d3d11.md#conditional-rendering-and-queued-frames) can skip entire draws or dispatches. Finish framebuffer, vertex input, shader and query coverage. Extend [synchronization](audits/ioquake3.md#fences-and-device-submission), [multisample textures](audits/ioquake3.md#multisample-textures-and-shader-reads) and [sampler objects](audits/ioquake3.md#sampler-objects). Add profile selection and geometry shaders. |
 | OpenGL 4.0 through 4.6 | [Indexed blending](audits/ioquake3.md#indexed-blending) supports separate state per draw buffer. Check 4.1 named updates, 4.2 [resource bindings](audits/ioquake3.md#shader-resource-bindings) and 4.3 [uniform locations](audits/ioquake3.md#explicit-uniform-locations) with the bindings probe. Track each core revision separately, including tessellation, image access, compute and SPIR-V. Extend [named buffer access](audits/ioquake3.md#immutable-buffer-storage), [named textures](audits/ioquake3.md#immutable-textures-and-display-lists) and [separate vertex bindings](audits/ioquake3.md#separate-vertex-bindings) to more object types and shader inputs. Extend [indirect drawing](audits/ioquake3.md#base-offsets-and-indirect-drawing) to GPU-generated commands. |
 
 For each family, replay the same draws with software and each supported
@@ -431,7 +502,17 @@ VGA display.
    input and constant modifiers into the CPU gather step.
    [Independent compute inputs](audits/d3d11.md#independent-compute-inputs)
    support separate operations on both source columns before an
-   integer or floating-point combination. [Two-dimensional dispatches](audits/d3d11.md#two-dimensional-compute-dispatches)
+   integer or floating-point combination.
+   [Paired registers](audits/d3d11.md#paired-registers-and-resident-compute-results)
+   keep both branches in one Gen6 or VirGL2 program. VirGL2 can also
+   reuse the previous result without uploading matching input columns.
+   [Subtraction](audits/d3d11.md#resident-integer-subtraction),
+   [integer comparisons](audits/d3d11.md#resident-integer-comparisons) and
+   [partial writes from two retained views](audits/d3d11.md#partial-writes-from-two-resident-views)
+   share the word program across the GL and D3D11 providers.
+   GL can [patch the same texture](audits/d3d11.md#texture-updates-across-buffer-generations)
+   from multiple generations of a resident unpack buffer.
+   [Two-dimensional dispatches](audits/d3d11.md#two-dimensional-compute-dispatches)
    cover padded rows, transposed buffers and shaders that skip threads
    outside a rectangle. [Thread groups and shared memory](audits/d3d11.md#thread-groups-and-shared-memory)
    add tiled layouts, local and group IDs, and reads from other

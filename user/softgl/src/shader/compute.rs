@@ -5,7 +5,7 @@ use core::cell::Cell;
 mod parse;
 pub(super) use parse::compile;
 mod execute;
-pub(crate) use execute::Plan;
+pub(crate) use execute::{Dense, Plan};
 
 pub(crate) const SHADER: u32 = 0x91b9;
 pub(crate) const MAX_SIZE: [u32; 3] = [1024, 1024, 64];
@@ -34,6 +34,9 @@ enum Binary {
     Xor,
     Shl,
     Shr,
+    Min,
+    Max,
+    Mask(Comparison),
     FloatAdd,
     FloatSub,
     FloatMul,

@@ -488,7 +488,9 @@ static void draw(ID3D10Device *d, IDXGISwapChain *chain, bool newer) {
             }
             if (multi) multi->Release();
         }
+        check(newer ? "ten1_test_present" : "ten_test_present",test_present(chain, 0));
         if (check(newer ? "ten1_present" : "ten_present",present_frame(chain))) Sleep(1500);
+        check(newer ? "ten1_count" : "ten_count",present_count(chain, 1));
         sample(d,newer,view,read,back);
         d->Flush();
         check("ten_healthy",d->GetDeviceRemovedReason()==S_OK);

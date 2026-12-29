@@ -3,24 +3,29 @@
 //! Restoration drains both frame slots before reading the latest color.
 //! On Intel, retained frames present into the panel plane instead: the
 //! engine never draws the cursor, so its ink must stay off the client.
-use super::{Serial, World, abi};
+use super::{Pending, Serial, World, abi};
 use core::fmt::Write;
+#[cfg(feature = "virgl-profile")]
+use deados_kernel::graphics::virtio::cadence::Mark;
 use deados_kernel::{
     drivers::input::Event,
     graphics::{
         device::{Error, Result},
-        virtio::virgl::Readback,
+        virtio::{Region, TraceFields, virgl::Readback},
     },
-    win32k::session::DirectClient,
+    win32k::session::{DirectClient, SwapBlock},
 };
-#[cfg(feature = "virgl-profile")]
-use deados_kernel::{graphics::virtio::cadence::Mark, win32k::session::SwapBlock};
 
 #[derive(Default)]
 pub(super) struct Scanout {
     front: Option<DirectClient>,
     staged: Option<(DirectClient, usize)>,
     swaps: u64,
+    retries: u64,
+    protected_swaps: u64,
+    pending_swaps: u64,
+    blocked: u64,
+    restores: u64,
     #[cfg(feature = "virgl-profile")]
     swap: SwapProfile,
     keys: u64,
@@ -36,6 +41,9 @@ struct SwapProfile {
     reasons: [Option<(SwapBlock, u64)>; SwapBlock::Covered as usize + 1],
     disjoint: u64,
     compositor: u64,
+    target_waits: u64,
+    target_resumed: u64,
+    target_expired: u64,
     busy: u64,
     restores: u64,
     // Keep a bounded histogram of desktop calls that forced a color read.
@@ -60,6 +68,13 @@ impl Scanout {
                 Serial::emergency(),
                 "deados: VirGL swap disjoint={}",
                 p.disjoint
+            );
+            let _ = writeln!(
+                Serial::emergency(),
+                "deados: VirGL target waits={} resumed={} expired={}",
+                p.target_waits,
+                p.target_resumed,
+                p.target_expired
             );
             for (reason, count) in p.reasons.iter().flatten() {
                 let _ = writeln!(
@@ -114,10 +129,72 @@ impl World {
         }
     }
 
+    /// Unlike a private frame surface the legacy target aliases the
+    /// shared renderer. Park before capture, with no DMA or input loan.
+    /// Keep only the scalar request. User memory, the previous ticket
+    /// and client visibility are all checked at the actual submission.
+    pub(super) fn present_target(&mut self, slot: usize, words: &[u32]) -> Result<Option<u32>> {
+        let args: [u32; 10] = words.try_into().map_err(|_| Error::InvalidParameter)?;
+        let owner = self.pids[slot];
+        let now = self.clock.milliseconds();
+        let deadline = now.saturating_add(64);
+        if self
+            .compositor
+            .channel
+            .wait_for_target(owner, now, deadline)
+            && self.display.direct_ready()
+            && self.graphics.usage().pins == 0
+            && self.direct.staged.is_none()
+            && self
+                .gui
+                .swap_client(owner, args[0], &self.cursor)
+                .is_ok_and(|client| {
+                    (args[4], args[5]) == (client.region.width, client.region.height)
+                        && self.direct.front.is_none_or(|old| old == client)
+                })
+        {
+            #[cfg(feature = "virgl-profile")]
+            {
+                self.direct.swap.target_waits += 1;
+            }
+            let tid = self.scheduler.current().unwrap();
+            self.scheduler.current_context_mut().unwrap().pending =
+                Some(Pending::Target { args, deadline });
+            self.scheduler.wait_current(u64::from(tid.raw())).unwrap();
+            return Ok(None);
+        }
+        self.submit_target(slot, &args).map(Some)
+    }
+
+    pub(super) fn poll_target(
+        &mut self,
+        slot: usize,
+        args: [u32; 10],
+        deadline: u64,
+    ) -> Option<u64> {
+        if self.compositor.channel.wait_for_target(
+            self.pids[slot],
+            self.clock.milliseconds(),
+            deadline,
+        ) {
+            return None;
+        }
+        let result = self.submit_target(slot, &args);
+        #[cfg(feature = "virgl-profile")]
+        {
+            self.direct.swap.target_resumed += u64::from(result.is_ok());
+            self.direct.swap.target_expired += u64::from(!self.compositor.channel.idle());
+        }
+        Some(match result {
+            Ok(ticket) => u64::from(ticket),
+            Err(error) => u64::from(super::graphics::status(error)) << 32,
+        })
+    }
+
     /// Validate the complete window before touching the shared color.
     /// A failed eligibility check leaves both the previous front and any
     /// queued triangles available for ordinary composition.
-    pub(super) fn present_target(&mut self, slot: usize, words: &[u32]) -> Result<u32> {
+    fn submit_target(&mut self, slot: usize, words: &[u32]) -> Result<u32> {
         let &[window, lo, hi, count, width, height, previous, _, _, _] = words else {
             return Err(Error::InvalidParameter);
         };
@@ -248,9 +325,11 @@ impl World {
             .staged
             .filter(|(client, _)| client.owner == owner && client.paint == dc)
         else {
-            // A different paint can force a restore, but it does not
-            // own the deferred draw or its completion status.
-            self.restore_scanout();
+            // An unrelated window does not consume the direct color.
+            // Recheck the actual transfer extent when collecting damage.
+            if !self.other_window_dc(owner, dc) {
+                self.restore_scanout();
+            }
             return Ok(false);
         };
         #[cfg(feature = "virgl-profile")]
@@ -295,41 +374,133 @@ impl World {
     }
 
     pub(super) fn service_scanout(&mut self) {
-        if self.direct.front.is_some()
-            && let Some(gpu) = self.display.gpu.as_mut()
+        if let Some(gpu) = self.display.gpu.as_mut()
             && !gpu.service_present(false)
         {
-            self.direct.front = None;
-            self.gui.invalidate_frame();
+            let recovered = gpu.recover(&mut self.memory);
+            if self.direct.front.take().is_some() || recovered {
+                self.direct.staged = None;
+                self.compositor.channel.retire(false);
+                self.gui.invalidate_frame();
+            }
         }
     }
 
     /// Copy a retained frame into an unobstructed client outside any
     /// paint. Busy lets the caller fall back for this present only.
-    pub(super) fn present_frame(&mut self, slot: usize, words: &[u32]) -> Result<u32> {
+    pub(super) fn present_frame(&mut self, slot: usize, words: &[u32]) -> Result<Option<u32>> {
         let &[surface, window] = words else {
             return Err(Error::InvalidParameter);
         };
+        let pending = match self.try_present_frame(slot, surface, window) {
+            Ok(Some((ticket, region))) => Pending::Frame {
+                ticket,
+                surface,
+                region,
+            },
+            Err(Error::Retry) if self.display.gpu.is_some() && !self.compositor.channel.idle() => {
+                // Yield the application until the current publication retires.
+                // Recheck the window, cursor, ownership and device on wake.
+                Pending::Swap {
+                    surface,
+                    window,
+                    deadline: self.clock.milliseconds().saturating_add(64),
+                }
+            }
+            Ok(None) => return Ok(Some(0)),
+            Err(error) => return Err(error),
+        };
+        let tid = self.scheduler.current().unwrap();
+        self.scheduler.current_context_mut().unwrap().pending = Some(pending);
+        self.scheduler.wait_current(u64::from(tid.raw())).unwrap();
+        Ok(None)
+    }
+
+    // Never use pending damage in place of an acquired publication.
+    // Before acquisition the session can prove disjointness against
+    // both stacks. Acquisition checks again before exporting any pixels.
+    // A first present or changed client still waits for retirement.
+    fn protected_swap(&self, owner: u32, window: u32) -> bool {
+        self.display.gpu.is_some()
+            && self.retained_frame().is_some_and(|client| {
+                client.owner == owner
+                    && client.window == window
+                    && (self.compositor.channel.protects(client.region)
+                        || self.compositor.channel.ready()
+                            && self.gui.pending_swap(&self.display, &self.cursor, client))
+            })
+    }
+
+    pub(super) fn poll_swap(
+        &mut self,
+        slot: usize,
+        tid: super::ThreadId,
+        surface: u32,
+        window: u32,
+        deadline: u64,
+    ) -> Option<u64> {
+        if !self.compositor.channel.idle()
+            && self.clock.milliseconds() < deadline
+            && !self.protected_swap(self.pids[slot], window)
+        {
+            return None;
+        }
+        match self.try_present_frame(slot, surface, window) {
+            Ok(Some((ticket, region))) => {
+                self.scheduler.context_mut(tid).unwrap().pending = Some(Pending::Frame {
+                    ticket,
+                    surface,
+                    region,
+                });
+                None
+            }
+            Ok(None) => Some(0),
+            Err(error) => Some(u64::from(super::graphics::status(error)) << 32),
+        }
+    }
+
+    fn try_present_frame(
+        &mut self,
+        slot: usize,
+        surface: u32,
+        window: u32,
+    ) -> Result<Option<(u64, Region)>> {
         if self.display.gpu.is_none() && self.display.intel_frames.is_none() {
             return Err(Error::Unsupported);
         }
         let owner = self.pids[slot];
-        let client = self
-            .gui
-            .swap_client(owner, window, &self.cursor)
-            .map_err(|_| Error::Busy)?;
+        let client = match self.gui.swap_client(owner, window, &self.cursor) {
+            Ok(client) => client,
+            Err(reason) => {
+                let transient = matches!(
+                    reason,
+                    SwapBlock::Invalidated | SwapBlock::ClientDamage | SwapBlock::PreviousScene
+                ) && self.direct.front.is_none()
+                    && self.direct.staged.is_none();
+                if transient && self.compositor.channel.idle() {
+                    // Submit outstanding damage once. The caller must yield
+                    // before retrying and revalidate the whole window stack.
+                    self.present_desktop();
+                }
+                return self.frame_blocked(owner, surface, Some(reason), transient);
+            }
+        };
         let r = client.region;
-        if !self.compositor.channel.idle()
-            || self.graphics.usage().pins != 0
+        let concurrent = !self.compositor.channel.idle();
+        if concurrent && !(self.protected_swap(owner, window) && self.direct.front == Some(client))
+        {
+            return self.frame_blocked(owner, surface, None, true);
+        }
+        if self.graphics.usage().pins != 0
             || self.direct.staged.is_some()
             || self.direct.front.is_some_and(|old| old != client)
         {
-            return Err(Error::Busy);
+            return self.frame_blocked(owner, surface, None, false);
         }
         let virgl = self.display.gpu.is_some();
         let result = if virgl {
             if !self.display.direct_ready() {
-                return Err(Error::Busy);
+                return self.frame_blocked(owner, surface, None, false);
             }
             let mask = self.cursor.mask(r.x, r.y, r.width, r.height);
             self.display.gpu.as_mut().ok_or(Error::Lost)?.publish_frame(
@@ -350,31 +521,23 @@ impl World {
             }
             self.display
                 .present_frame(&mut self.memory, owner, surface, r)
+                .map(|()| None)
         };
         match result {
-            Ok(()) => {
-                self.direct.front = Some(client);
-                self.direct.swaps += 1;
-                if self.direct.swaps == 1 && virgl {
-                    let _ = writeln!(
-                        Serial::emergency(),
-                        "deados: VirGL frame client={}x{} at {},{} fenced",
-                        r.width,
-                        r.height,
-                        r.x,
-                        r.y
-                    );
-                } else if self.direct.swaps == 1 {
-                    let _ = writeln!(
-                        Serial::emergency(),
-                        "deados: Intel frame client={}x{} at {},{} presented by the engine",
-                        r.width,
-                        r.height,
-                        r.x,
-                        r.y
-                    );
+            Ok(ticket) => {
+                if concurrent {
+                    if self.compositor.channel.ready() {
+                        self.direct.pending_swaps += 1;
+                    } else {
+                        self.direct.protected_swaps += 1;
+                    }
                 }
-                Ok(0)
+                self.direct.front = Some(client);
+                if let Some(ticket) = ticket {
+                    return Ok(Some((ticket, r)));
+                }
+                self.frame_shown(owner, surface, r);
+                Ok(None)
             }
             Err(Error::Lost) => {
                 // A failed flush can have touched even the first frame.
@@ -384,6 +547,108 @@ impl World {
             }
             Err(error) => Err(error),
         }
+    }
+
+    pub(super) fn poll_frame(
+        &mut self,
+        owner: u32,
+        ticket: u64,
+        surface: u32,
+        region: Region,
+    ) -> Option<u64> {
+        match self
+            .display
+            .gpu
+            .as_ref()
+            .ok_or(Error::Lost)
+            .and_then(|gpu| gpu.frame_status(ticket))
+        {
+            Ok(false) => None,
+            Ok(true) => {
+                self.frame_shown(owner, surface, region);
+                Some(0)
+            }
+            Err(error) => Some(u64::from(super::graphics::status(error)) << 32),
+        }
+    }
+
+    fn frame_shown(&mut self, owner: u32, surface: u32, r: Region) {
+        let virgl = self.display.gpu.is_some();
+        self.direct.swaps += 1;
+        // Include successive back buffers so traces can correlate
+        // early draws with presentation. Bound serial work on long runs.
+        let limit = if cfg!(feature = "virgl-profile") {
+            3600
+        } else {
+            8
+        };
+        if self.direct.swaps <= limit && virgl {
+            let trace = crate::drivers::virtgpu::profile::Start::now();
+            let _ = writeln!(
+                Serial::emergency(),
+                "@vg3f{}",
+                TraceFields(&[
+                    r.width.into(),
+                    r.height.into(),
+                    r.x.into(),
+                    r.y.into(),
+                    owner.into(),
+                    surface.into(),
+                    self.display.gpu.as_ref().unwrap().frame_reads()
+                ])
+            );
+            self.display.gpu.as_ref().unwrap().report_frame(
+                owner,
+                self.clock.milliseconds(),
+                self.direct.restores,
+                self.direct.retries,
+                self.direct.blocked,
+                self.direct.protected_swaps,
+                self.direct.pending_swaps,
+                self.memory.statistics().free_pages,
+            );
+            self.display
+                .gpu
+                .as_mut()
+                .unwrap()
+                .record(crate::drivers::virtgpu::profile::Stage::DisplayTrace, trace);
+        } else if self.direct.swaps == 1 {
+            let _ = writeln!(
+                Serial::emergency(),
+                "deados: Intel frame client={}x{} at {},{} presented by the engine",
+                r.width,
+                r.height,
+                r.x,
+                r.y
+            );
+        }
+    }
+
+    fn frame_blocked(
+        &mut self,
+        owner: u32,
+        surface: u32,
+        reason: Option<SwapBlock>,
+        retry: bool,
+    ) -> Result<Option<(u64, Region)>> {
+        let count = if retry {
+            &mut self.direct.retries
+        } else {
+            &mut self.direct.blocked
+        };
+        *count += 1;
+        if *count <= 8 {
+            let _ = writeln!(
+                Serial::emergency(),
+                "deados: frame blocked pid={owner} surface={surface} window={reason:?} retry={retry} compositor_idle={} pins={} staged={} front={} ready={}",
+                self.compositor.channel.idle(),
+                self.graphics.usage().pins,
+                self.direct.staged.is_some(),
+                self.direct.front.is_some(),
+                self.display.direct_ready()
+            );
+        }
+        Err(if retry { Error::Retry } else { Error::Busy })
     }
 
     /// SetCursorPos is synthesized device motion: keep a direct client
@@ -499,7 +764,24 @@ impl World {
         Ok(())
     }
 
-    pub(crate) fn scanout_barrier(&mut self, op: u64, arg: u64) {
+    fn retained_frame(&self) -> Option<DirectClient> {
+        self.direct
+            .front
+            .filter(|c| c.paint == 0 && self.direct.staged.is_none() && self.display.direct_ready())
+    }
+
+    fn other_window_dc(&self, owner: u32, dc: u32) -> bool {
+        self.retained_frame().is_some_and(|c| {
+            matches!(self.gui.window_from_dc(owner, dc), Ok(Some(w)) if w != 0 && (owner, w) != (c.owner, c.window))
+        })
+    }
+
+    pub(super) fn retained_region(&self) -> Option<deados_kernel::graphics::virtio::Region> {
+        let c = self.retained_frame()?;
+        (self.gui.swap_client(c.owner, c.window, &self.cursor) == Ok(c)).then_some(c.region)
+    }
+
+    pub(crate) fn scanout_barrier(&mut self, owner: u32, op: u64, arg: u64, second: u64) {
         if self.direct.front.is_none() && self.direct.staged.is_none() {
             return;
         }
@@ -545,6 +827,10 @@ impl World {
                 | abi::CHILD_AT_POINT
                 | abi::ENUM_WINDOWS
                 | abi::POINTER_CAPS
+                | abi::TIMER
+                | abi::KILL_TIMER
+                | abi::DISPLAY_MODE
+                | abi::SOLID_BRUSH_COLOR
                 | abi::STOCK_OBJECT
                 | abi::IMAGE_BASE
                 | abi::GUI_RESOURCES
@@ -552,9 +838,72 @@ impl World {
         {
             return;
         }
+        // Window DC operations below touch only their own backing.
+        // Screen DC access, reads, changes to the stack and writes to
+        // the direct window still require a coherent desktop first.
+        if self.retained_frame().is_some() {
+            match op {
+                // Shell enumeration and icon retrieval are metadata
+                // queries. Keep actions that change the desktop behind
+                // the normal barrier, including projection and sleep.
+                abi::SHELL_HOST
+                    if matches!(
+                        arg,
+                        1 | 2
+                            | abi::SHELL_POS
+                            | abi::SHELL_TASK_ICON
+                            | abi::SHELL_USB_DRIVES
+                            | abi::SHELL_AUDIO
+                    ) || (second == 0
+                        && matches!(
+                            arg,
+                            abi::SHELL_DESKTOP
+                                | abi::SHELL_SLEEP
+                                | abi::SHELL_BRIGHTNESS
+                                | abi::SHELL_PROJECT
+                        )) =>
+                {
+                    return;
+                }
+                abi::COMPOSITOR
+                | abi::FONT_EXTENT
+                | abi::STRETCH_MODE
+                | abi::DC_BACKGROUND
+                | abi::SELECT_FONT
+                | abi::BACKGROUND_MODE
+                | abi::BACKGROUND_COLOR
+                | abi::TEXT_COLOR
+                | abi::TEXT_EXTENT
+                | abi::TEXT_DECORATION
+                | abi::DC_ATTRIBUTES
+                | abi::CREATE_BRUSH
+                | abi::DELETE_OBJECT
+                | abi::FONT_DETAILS
+                | abi::FONT_MASK
+                | abi::FONT_SOURCE
+                | abi::CREATE_FONT => return,
+                abi::FILL
+                | abi::BLIT
+                | abi::TEXT
+                | abi::TEXT_CLIPPED
+                | abi::WRITE_PIXEL
+                | abi::DRAW_ICON
+                | abi::FOCUS_RECT
+                    if self.other_window_dc(owner, arg as u32) =>
+                {
+                    return;
+                }
+                abi::RELEASE_DC if self.other_window_dc(owner, second as u32) => return,
+                _ => {}
+            }
+        }
         if op == abi::GRAPHICS {
             use abi::graphics::*;
             match arg {
+                // Capability probes read adapter metadata even when another
+                // process owns the current scanout. They cannot touch the
+                // staged input or the front buffer.
+                TRIANGLE_LIMIT | TILE_VERSION | COUNT | INFO => return,
                 PRESENT_TRIANGLES | PRESENT_GEOMETRY | PRESENT_TARGET | DISCARD_TRIANGLES => return,
                 // Resident resource changes drain the frame queue but do
                 // not overwrite the published color. A staged draw still
@@ -567,7 +916,9 @@ impl World {
                 }
                 // Frame surfaces and textures never alias the shared color.
                 // A frame present checks its own client.
-                frame::LIMITS..=frame::COPY_COLOR if self.direct.staged.is_none() => {
+                frame::LIMITS..=frame::COPY_COLOR | COMPUTE_WORDS | WORD_STREAM
+                    if self.direct.staged.is_none() =>
+                {
                     self.direct.resources += 1;
                     return;
                 }
@@ -585,18 +936,38 @@ impl World {
         {
             *entry = (op, entry.1 + 1);
         }
+        if self.direct.front.is_some() && self.direct.restores < 8 {
+            if op == abi::GRAPHICS {
+                let _ = writeln!(
+                    Serial::emergency(),
+                    "deados: direct barrier op={op} pid={owner} request={arg}"
+                );
+            } else {
+                let _ = writeln!(Serial::emergency(), "deados: direct barrier op={op}");
+            }
+        }
         self.restore_scanout();
     }
 
+    #[track_caller]
     pub(crate) fn restore_scanout(&mut self) {
         let _ = self.resolve_scanout();
     }
 
+    #[track_caller]
     fn resolve_scanout(&mut self) -> Result<()> {
+        if self.direct.front.is_some() && self.direct.restores < 8 {
+            let _ = writeln!(
+                Serial::emergency(),
+                "deados: direct restore from {}",
+                core::panic::Location::caller()
+            );
+        }
         #[cfg(feature = "virgl-profile")]
         if self.direct.front.is_some_and(|c| c.paint == 0) {
             self.direct.swap.restores += 1;
         }
+        self.direct.restores += u64::from(self.direct.front.is_some());
         let front = self.direct.front.take().map(|client| (client, None));
         let paint = self
             .direct

@@ -50,6 +50,9 @@ pub struct Control {
     formats: Option<Formats>,
     capset: Option<Virgl2>,
     compute: Option<bool>,
+    pub compute_groups_x: u32,
+    pub vertex_storage: bool,
+    pub image_store: bool,
     pending: [Option<Pending>; CHAINS],
 }
 
@@ -63,6 +66,12 @@ impl Control {
 
     pub fn formats(&self) -> Option<Formats> {
         self.formats
+    }
+
+    /// A timeout or an invalid reply does not return a DMA loan. A
+    /// deliberate context teardown must observe both descriptors idle.
+    pub fn idle(&self) -> bool {
+        self.available == self.used && self.pending.iter().all(Option::is_none)
     }
 
     pub fn available(&self) -> u16 {
@@ -96,6 +105,22 @@ impl Control {
             .get(slot)?
             .as_ref()
             .map(|r| (r.ticket, r.request.command()))
+    }
+
+    /// A second stream packet may only accompany a SUBMIT_3D,
+    /// never a transfer, read or resource operation on chain zero.
+    pub fn packet_active(&self) -> bool {
+        matches!(
+            self.pending[0].as_ref().map(|p| p.request),
+            Some(Request::Virgl(SUBMIT_3D))
+        )
+    }
+
+    /// Hint for an extra pass between the regular device pump and
+    /// waking waiters. Even a malformed advance must go through poll.
+    /// This observation never acknowledges a descriptor or a deadline.
+    pub fn response_visible(&self, read_used: impl FnOnce() -> u16) -> bool {
+        self.available != self.used && read_used() != self.used
     }
 
     /// Reap published completions first, including out-of-order replies.
@@ -157,8 +182,19 @@ impl Control {
         if head % 2 != 0 || bytes != (count * 4) as u32 {
             return Err("invalid control completion");
         }
-        let mut reply = [0; REPLY_WORDS];
-        let reply = &mut reply[..count];
+        // Frame, transfer and flush acknowledgements only return a
+        // header. Reserve initialization of the full scratch buffer for
+        // display and capability data. Short capability errors still pass
+        // through the command-specific validation below.
+        let mut header;
+        let mut extended;
+        let reply = if count == HEADER {
+            header = [0; HEADER];
+            &mut header[..]
+        } else {
+            extended = [0; REPLY_WORDS];
+            &mut extended[..count]
+        };
         read(slot, reply);
         let valid = match command {
             Some(cmd) => cmd.completed(ticket, reply),
@@ -170,7 +206,18 @@ impl Control {
         if matches!(command, Some(Command::CapsetInfo(_))) {
             self.capset = Virgl2::info(&reply[HEADER..]);
         } else if matches!(command, Some(Command::VirglCaps2(_))) {
-            self.compute = Some(compute::supported(&reply[HEADER..]));
+            let caps = &reply[HEADER..];
+            self.compute = Some(compute::supported(caps));
+            // virgl_caps_v2.max_shader_buffer_other_stages. Support
+            // for compute and fragment storage alone is insufficient.
+            self.vertex_storage = self.compute == Some(true) && caps[109] != 0;
+            // max_shader_image_frag_compute and the RGBA8 sampler bit.
+            self.image_store = self.compute == Some(true) && caps[110] != 0 && caps[3] & 8 != 0;
+            self.compute_groups_x = if self.compute == Some(true) {
+                caps[115]
+            } else {
+                0
+            };
         } else if caps {
             // VirGL v1 uses the sampler mask for texture formats,
             // including depth. The depthstencil mask can be entirely
@@ -190,6 +237,9 @@ impl Control {
         self.formats = None;
         self.capset = None;
         self.compute = None;
+        self.compute_groups_x = 0;
+        self.vertex_storage = false;
+        self.image_store = false;
     }
 }
 
@@ -204,6 +254,17 @@ mod tests {
 
     fn reply(words: &mut [u32], ticket: u64) {
         words.copy_from_slice(&[0x1100, 1, ticket as u32, (ticket >> 32) as u32, 0, 0]);
+    }
+
+    fn compute_reply(w: &mut [u32], ticket: u64) {
+        w[..6].copy_from_slice(&[0x1103, 1, ticket as u32, (ticket >> 32) as u32, 0, 0]);
+        let p = &mut w[6..];
+        p[0] = 2;
+        p[3] = 8;
+        p[98] = 192;
+        p[108..=110].fill(1);
+        p[113] = 256;
+        p[115..121].fill(256);
     }
 
     #[test]
@@ -235,24 +296,89 @@ mod tests {
                 .is_err()
         );
         assert_eq!(q.compute(), None);
-        q.complete(0, 508, |_, w| {
-            w[..6].copy_from_slice(&[0x1103, 1, 6, 0, 0, 0]);
-            let p = &mut w[6..];
-            p[0] = 2;
-            p[98] = 192;
-            p[108] = 1;
-            p[113] = 256;
-            p[115..121].fill(256);
-        })
-        .unwrap();
+        q.complete(0, 508, |_, w| compute_reply(w, 6)).unwrap();
         assert_eq!(q.compute(), Some(true));
+        assert_eq!(q.compute_groups_x, 256);
+        assert!(q.vertex_storage);
+        assert!(q.image_store);
         q.reset();
         assert_eq!(q.compute(), None);
+        assert_eq!(q.compute_groups_x, 0);
+        assert!(!q.vertex_storage);
+        assert!(!q.image_store);
         assert!(q.capset().is_none());
         q.begin(0, Request::Standard(cmd), 0).unwrap();
         q.complete(0, 24, |_, w| w.copy_from_slice(&[0x1205, 1, 7, 0, 0, 0]))
             .unwrap();
         assert_eq!(q.compute(), Some(false));
+    }
+
+    #[test]
+    fn repeated_recovery_reprobes_caps_and_refuses_previous_completions() {
+        // Model confirmed resets in memory. Start near the carry into the
+        // high fence word and alternate the surviving descriptor.
+        let mut q = Control {
+            sequence: u32::MAX as u64 - 2,
+            ..Default::default()
+        };
+        let mut interrupted = 0;
+        for generation in 0..64 {
+            let slot = generation % 2;
+            let head = 2 * slot as u32;
+            assert!(q.idle() && q.capset().is_none() && q.compute().is_none());
+            assert!(!q.vertex_storage && !q.image_store && q.compute_groups_x == 0);
+            let info = q.ticket(slot).unwrap();
+            assert!(info > interrupted);
+            q.begin(slot, Request::Standard(Command::CapsetInfo(1)), 0)
+                .unwrap();
+            q.complete(head, 40, |_, w| {
+                w[..6].copy_from_slice(&[0x1102, 1, info as u32, (info >> 32) as u32, 0, 0]);
+                w[6..].copy_from_slice(&[2, 2, 484, 0]);
+            })
+            .unwrap();
+            let caps = Command::VirglCaps2(q.capset().unwrap());
+            let fence = q.ticket(slot).unwrap();
+            q.begin(slot, Request::Standard(caps), 1).unwrap();
+            assert!(
+                q.complete(head, 508, |_, w| compute_reply(w, interrupted))
+                    .is_err()
+            );
+            assert_eq!(q.compute(), None);
+            assert!(!q.vertex_storage && !q.image_store && q.ticket(slot).is_err());
+            let supported = generation % 2 == 0;
+            if supported {
+                q.complete(head, 508, |_, w| compute_reply(w, fence))
+                    .unwrap();
+            } else {
+                q.complete(head, 24, |_, w| {
+                    w.copy_from_slice(&[0x1205, 1, fence as u32, (fence >> 32) as u32, 0, 0]);
+                })
+                .unwrap();
+            }
+            assert_eq!(q.compute(), Some(supported));
+            assert_eq!(q.compute_groups_x, if supported { 256 } else { 0 });
+            assert_eq!((q.vertex_storage, q.image_store), (supported, supported));
+            assert!(q.idle());
+
+            let draw = Request::Virgl(SUBMIT_3D);
+            let first = q.ticket(slot).unwrap();
+            q.begin(slot, draw, 2).unwrap();
+            interrupted = q.ticket(1 - slot).unwrap();
+            q.begin(1 - slot, draw, 3).unwrap();
+            assert!(
+                q.complete(head, 24, |_, w| reply(w, first ^ (1u64 << 32)))
+                    .is_err()
+            );
+            q.complete(head, 24, |_, w| reply(w, first)).unwrap();
+            assert!(!q.idle());
+            assert!(q.ticket(1 - slot).is_err());
+            q.reset();
+        }
+        let ticket = q.ticket(0).unwrap();
+        q.begin(0, Request::Virgl(SUBMIT_3D), 0).unwrap();
+        assert!(q.complete(0, 24, |_, w| reply(w, interrupted)).is_err());
+        q.complete(0, 24, |_, w| reply(w, ticket)).unwrap();
+        assert!(q.idle());
     }
 
     #[test]
@@ -324,6 +450,35 @@ mod tests {
     }
 
     #[test]
+    fn late_reply_hint_never_retires_a_loan_or_suppresses_timeout_validation() {
+        let mut q = Control {
+            used: u16::MAX,
+            available: u16::MAX,
+            ..Default::default()
+        };
+        assert!(!q.response_visible(|| panic!()));
+        let ticket = q.ticket(0).unwrap();
+        q.begin(0, Request::Virgl(SUBMIT_3D), 0).unwrap();
+        assert!(!q.response_visible(|| u16::MAX));
+        assert!(
+            q.poll(|| u16::MAX, || 100, 10, |id, _, _| assert_eq!(id, ticket))
+                .is_err()
+        );
+        assert!(q.response_visible(|| 1));
+        assert!(q.poll(|| 1, || panic!(), 10, |_, _, _| panic!()).is_err());
+        assert!(q.response_visible(|| 0));
+        assert_eq!(q.used(), u16::MAX);
+        assert!(q.complete(0, 24, |_, w| reply(w, ticket + 1)).is_err());
+        assert!(q.response_visible(|| 0));
+        assert_eq!(
+            q.poll(|| 0, || panic!(), 10, |_, _, _| panic!()),
+            Ok(Some(0))
+        );
+        assert_eq!(q.complete(0, 24, |_, w| reply(w, ticket)), Ok(0));
+        assert!(!q.response_visible(|| panic!()));
+    }
+
+    #[test]
     fn reverse_completion_and_slot_reuse_across_ring_wrap() {
         let mut q = Control {
             used: u16::MAX,
@@ -331,8 +486,10 @@ mod tests {
             sequence: u32::MAX as u64,
             ..Default::default()
         };
+        assert!(!q.packet_active());
         let draw = q.ticket(0).unwrap();
         q.begin(0, Request::Virgl(SUBMIT_3D), 1).unwrap();
+        assert!(q.packet_active());
         assert_eq!(q.ticket(1), Ok(draw + 1));
         q.begin(1, Request::Virgl(SUBMIT_3D), 2).unwrap();
         assert_eq!(q.available(), 1);
@@ -354,6 +511,7 @@ mod tests {
         q.begin(1, Request::Virgl(SUBMIT_3D), 5).unwrap();
         assert_eq!(ready(&q, 1, 8, 5), Ok(true));
         assert_eq!(q.complete(0, 24, |_, w| reply(w, draw)), Ok(0));
+        assert!(!q.packet_active());
         assert_eq!(ready(&q, 1, 9, 5), Ok(false));
         assert_eq!(q.complete(2, 24, |_, w| reply(w, draw + 2)), Ok(1));
         assert_eq!(q.used(), q.available());
@@ -434,6 +592,40 @@ mod tests {
             );
             assert_eq!(id, 2);
             assert!(q.ticket(0).is_err() && q.ticket(1).is_err());
+        }
+    }
+
+    #[test]
+    fn interrupted_scene_and_draw_cannot_authorize_teardown_or_stale_replies() {
+        for first in [0, 1] {
+            let mut q = Control {
+                available: u16::MAX,
+                used: u16::MAX,
+                ..Default::default()
+            };
+            assert!(q.idle());
+            let region = super::super::Region::full(3, 5);
+            q.begin(0, Request::Virgl(SUBMIT_3D), 0).unwrap();
+            q.begin(1, Request::Standard(Command::Transfer(region)), 0)
+                .unwrap();
+            assert!(!q.idle());
+            q.complete(2 * first, 24, |_, w| reply(w, 1 + u64::from(first)))
+                .unwrap();
+            assert!(!q.idle());
+            let other = 1 - first;
+            assert!(ready(&q, 0, 201, 100).is_err());
+            assert!(!q.idle());
+            let stale = 1 + u64::from(other);
+            // Model a confirmed transport reset without touching hardware.
+            q.reset();
+            assert!(q.idle());
+            let fresh = q.ticket(other as usize).unwrap();
+            q.begin(other as usize, Request::Virgl(SUBMIT_3D), 205)
+                .unwrap();
+            assert!(q.complete(other * 2, 24, |_, w| reply(w, stale)).is_err());
+            assert!(!q.idle());
+            q.complete(other * 2, 24, |_, w| reply(w, fresh)).unwrap();
+            assert!(q.idle());
         }
     }
 

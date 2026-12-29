@@ -87,10 +87,42 @@ impl Buffers {
         let objects = &mut self.objects;
         let src = checked_range(src, size, objects[from].bytes.len())?;
         let dst = checked_range(dst, size, objects[to].bytes.len())?;
-        if from == to {
-            if src.start < dst.end && dst.start < src.end {
-                return Err(INVALID_VALUE);
+        if from == to && src.start < dst.end && dst.start < src.end {
+            return Err(INVALID_VALUE);
+        }
+        if src.is_empty() {
+            return Ok(());
+        }
+        if (src.start | dst.start | src.len()) % 4 == 0
+            && let Some(old) = objects[to].bytes.pending.take()
+        {
+            let merge = |input: &crate::stream::Stream| {
+                old.copy_range(
+                    0,
+                    old.words(),
+                    dst.start / 4,
+                    input,
+                    src.start / 4,
+                    src.len() / 4,
+                )
+            };
+            let next = if from == to {
+                merge(&old)
+            } else {
+                objects[from]
+                    .bytes
+                    .pending
+                    .get_mut()
+                    .as_ref()
+                    .and_then(merge)
+            };
+            if let Some(next) = next {
+                objects[to].bytes.pending.set(Some(next));
+                return Ok(());
             }
+            objects[to].bytes.pending.set(Some(old));
+        }
+        if from == to {
             objects[from].bytes.copy_within(src, dst.start);
         } else {
             let (left, right) = objects.split_at_mut(from.max(to));

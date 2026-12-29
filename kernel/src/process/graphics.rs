@@ -11,7 +11,7 @@ use deados_kernel::graphics::{
     render::{Blit, RasterOp},
     scheduler::{Command, Presenter},
     surface::{Format, Layout, Rect},
-    virtio::Region,
+    virtio::{Region, TraceFields},
 };
 
 pub(super) type Engine = Graphics<Pages>;
@@ -371,11 +371,12 @@ impl Presenter for Desktop<'_> {
     }
 }
 
-fn status(error: Error) -> u32 {
+pub(super) fn status(error: Error) -> u32 {
     match error {
         Error::InvalidHandle | Error::InvalidParameter => 0xc000000d,
         Error::NoMemory => 0xc0000017,
         Error::Busy => 0x80000011,
+        Error::Retry => 0xc000022d,
         Error::Timeout => 0xc00000b5,
         Error::Lost => 0xc00002b6,
         Error::Unsupported => 0xc00000bb,
@@ -438,20 +439,224 @@ impl World {
         );
     }
 
-    pub(crate) fn graphics_call(&mut self, slot: usize, code: u64, address: u64, size: u64) -> u64 {
+    pub(super) fn poll_graphics_fence(&self, ticket: u64, deadline: Option<u64>) -> Option<u64> {
+        match self
+            .display
+            .gpu
+            .as_ref()
+            .ok_or(Error::Lost)
+            .and_then(|gpu| gpu.stream_completed(ticket))
+        {
+            Ok(false) if deadline.is_some_and(|end| self.clock.performance_count() >= end) => {
+                Some(0)
+            }
+            Ok(false) => None,
+            Ok(true) => Some(if deadline.is_some() { 2 } else { 1 }),
+            Err(error) => Some(u64::from(status(error)) << 32),
+        }
+    }
+
+    fn wait_graphics_fence(&mut self, ticket: u64, deadline: Option<u64>) {
+        let tid = self.scheduler.current().unwrap();
+        self.scheduler.current_context_mut().unwrap().pending =
+            Some(super::Pending::GraphicsFence { ticket, deadline });
+        self.scheduler.wait_current(u64::from(tid.raw())).unwrap();
+    }
+
+    fn graphics_fence(&mut self, words: &[u32]) -> Result<Option<u32>> {
+        if let &[op::STREAM_POLL, token, lo, hi] = words {
+            let ticket = u64::from(token);
+            let timeout = pair(lo, hi);
+            let ticks =
+                (u128::from(timeout) * u128::from(self.clock.frequency())).div_ceil(1_000_000_000);
+            let end = self
+                .clock
+                .performance_count()
+                .saturating_add(u64::try_from(ticks).unwrap_or(u64::MAX));
+            let gpu = self.display.gpu.as_mut().ok_or(Error::Lost)?;
+            if token == 0 || !gpu.valid_fence(ticket) {
+                return Err(Error::InvalidHandle);
+            }
+            if !gpu.service_present(false) {
+                return Err(Error::Lost);
+            }
+            if gpu.stream_completed(ticket)? {
+                return Ok(Some(1));
+            }
+            if timeout == 0 || self.clock.performance_count() >= end {
+                return Ok(Some(0));
+            }
+            self.wait_graphics_fence(ticket, Some(end));
+            return Ok(None);
+        }
+        let capture = words == [op::STREAM_FENCE];
+        if !capture && words != [op::STREAM_WAIT] {
+            return Err(Error::InvalidParameter);
+        }
+        let pending = if let Some(gpu) = self.display.gpu.as_mut() {
+            gpu.stream_fence()?
+        } else if let Some(frames) = self.display.intel_frames.as_mut() {
+            frames.finish()?;
+            None
+        } else {
+            return Err(Error::Unsupported);
+        };
+        let Some(ticket) = pending else {
+            return Ok(Some(u32::from(!capture)));
+        };
+        if capture {
+            // Reserve zero for completed work. Never wrap a live ticket.
+            return Ok(Some(u32::try_from(ticket).map_err(|_| Error::Unsupported)?));
+        }
+        self.wait_graphics_fence(ticket, None);
+        Ok(None)
+    }
+
+    pub(super) fn poll_stream_read(
+        &mut self,
+        slot: usize,
+        address: u64,
+        read: &mut crate::drivers::virtgpu::StreamRead,
+        deadline: u64,
+    ) -> Option<u64> {
+        let start = Start::now();
+        let owner = self.pids[slot];
+        let expired = !read.submitted && self.clock.milliseconds() >= deadline;
+        let result: Result<Option<u32>> = (|| {
+            if !self
+                .display
+                .gpu
+                .as_mut()
+                .ok_or(Error::Unsupported)?
+                .stream_transfer_ready(read.submitted)?
+            {
+                return Ok(None);
+            }
+            if read.submitted {
+                // Validate again after DMA completion. Mappings can change
+                // while the calling thread sleeps. No pointer is retained.
+                self.prepare_user_write(slot, address, (read.count * 4).into())
+                    .map_err(|_| Error::Access)?;
+            }
+            let gpu = self.display.gpu.as_mut().ok_or(Error::Unsupported)?;
+            let Some(data) = gpu.read_stream(&mut self.memory, owner, read, expired)? else {
+                return Ok(None);
+            };
+            let space = self.runtimes[slot]
+                .as_ref()
+                .unwrap()
+                .space
+                .as_ref()
+                .unwrap();
+            crate::arch::physical::write_user(space, address, data).map_err(|_| Error::Access)?;
+            // The hot stream records use @vg3 plus the operation initial.
+            // Keep field order in sync with verify_compositor.py.
+            let (id, count) = (read.id, read.count);
+            if let Some(i) = read.first {
+                let _ = writeln!(
+                    Serial::emergency(),
+                    "deados: VirGL stream read pid={owner} id={id} words={count} first={i}"
+                );
+            } else {
+                let _ = writeln!(
+                    Serial::emergency(),
+                    "@vg3r{}",
+                    TraceFields(&[owner.into(), id.into(), count.into()])
+                );
+            }
+            Ok(Some(count))
+        })();
+        if let Some(gpu) = self.display.gpu.as_mut() {
+            gpu.record(Stage::StreamPoll, start);
+        }
+        match result {
+            Ok(value) => value.map(u64::from),
+            Err(error) => Some(u64::from(status(error)) << 32),
+        }
+    }
+
+    pub(crate) fn graphics_call(
+        &mut self,
+        slot: usize,
+        code: u64,
+        address: u64,
+        size: u64,
+    ) -> Option<u64> {
         let mut raw = [0; op::MAX_WORDS * 4];
         if size > raw.len() as u64 || size % 4 != 0 {
-            return 0xc000000d_00000000;
+            return Some(0xc000000d_00000000);
         }
         let input = &mut raw[..size as usize];
         if size != 0 && self.capture_user(slot, address, input).is_err() {
-            return 0xc0000005_00000000;
+            return Some(0xc0000005_00000000);
         }
         let mut words = [0; op::MAX_WORDS];
         for (dst, bytes) in words.iter_mut().zip(input.chunks_exact(4)) {
             *dst = u32::from_le_bytes(bytes.try_into().unwrap());
         }
         let words = &words[..input.len() / 4];
+        if code == op::WORD_STREAM
+            && matches!(
+                words.first().copied(),
+                Some(op::STREAM_WAIT | op::STREAM_FENCE | op::STREAM_POLL)
+            )
+        {
+            return match self.graphics_fence(words) {
+                Ok(value) => value.map(u64::from),
+                Err(error) => Some(u64::from(status(error)) << 32),
+            };
+        }
+        if code == op::WORD_STREAM
+            && let [
+                op::STREAM_READ,
+                id,
+                count @ 1..=op::STREAM_WORDS,
+                lo,
+                hi,
+                suffix @ ..,
+            ] = words
+            && suffix.len() <= 1
+        {
+            let address = pair(*lo, *hi);
+            if self
+                .prepare_user_write(slot, address, (*count * 4).into())
+                .is_err()
+            {
+                return Some(u64::from(status(Error::Access)) << 32);
+            }
+            let mut read = crate::drivers::virtgpu::StreamRead {
+                id: *id,
+                count: *count,
+                first: suffix.first().copied(),
+                submitted: false,
+            };
+            let deadline = self.clock.milliseconds().saturating_add(32);
+            if !self.has_stream_reader()
+                && let Some(result) = self.poll_stream_read(slot, address, &mut read, deadline)
+            {
+                return Some(result);
+            }
+            let tid = self.scheduler.current().unwrap();
+            self.scheduler.current_context_mut().unwrap().pending =
+                Some(super::Pending::StreamRead {
+                    address,
+                    read,
+                    deadline,
+                });
+            self.scheduler.wait_current(u64::from(tid.raw())).unwrap();
+            return None;
+        }
+        if matches!(code, op::frame::PRESENT | op::PRESENT_TARGET) {
+            let present = if code == op::PRESENT_TARGET {
+                self.present_target(slot, words)
+            } else {
+                self.present_frame(slot, words)
+            };
+            return match present {
+                Ok(result) => result.map(u64::from),
+                Err(error) => Some(u64::from(status(error)) << 32),
+            };
+        }
         let result = match code {
             op::CREATE_IMAGE | op::RELEASE_IMAGE => self.image_buffer(slot, code, words),
             op::CREATE_GEOMETRY | op::RELEASE_GEOMETRY => self.geometry_buffer(slot, code, words),
@@ -459,7 +664,6 @@ impl World {
                 self.stage_scanout(slot, words, code == op::PRESENT_GEOMETRY)
             }
             op::STAGE_TRIANGLES => self.stage_triangles(slot, words, None),
-            op::PRESENT_TARGET => self.present_target(slot, words),
             op::DISCARD_TRIANGLES => match words {
                 [ticket] => self
                     .display
@@ -475,16 +679,24 @@ impl World {
             }
             op::RENDER_TILE => self.render_tile(slot, words),
             op::COMPUTE_WORDS => self.compute_words(slot, words),
+            op::WORD_STREAM => {
+                let start = Start::now();
+                let result = self.word_stream(slot, words);
+                if let Some(gpu) = self.display.gpu.as_mut() {
+                    gpu.record(Stage::StreamCall, start);
+                }
+                result
+            }
             op::frame::LIMITS..=op::frame::COPY_COLOR => self.frame_call(slot, code, words),
             op::CREATE_TEXTURE_WINDOW | op::RELEASE_TEXTURE_WINDOW | op::RENDER_TEXTURE_WINDOW => {
                 self.texture_window(slot, code, words)
             }
             _ => self.request(self.pids[slot], code, words),
         };
-        match result {
+        Some(match result {
             Ok(value) => u64::from(value),
             Err(error) => u64::from(status(error)) << 32,
-        }
+        })
     }
 
     // The scanout barrier resolves a staged paint before any registration
@@ -762,9 +974,6 @@ impl World {
 
     fn frame_call(&mut self, slot: usize, code: u64, words: &[u32]) -> Result<u32> {
         use op::frame as f;
-        if code == f::PRESENT {
-            return self.present_frame(slot, words);
-        }
         if code == f::LIMITS {
             let virgl = self
                 .display
@@ -774,6 +983,12 @@ impl World {
             return match words {
                 [] if virgl || self.display.intel_frames.is_some() => Ok(f::MAX_SIDE),
                 [] => Ok(0),
+                [f::SURFACE_SAMPLING] => Ok(u32::from(
+                    self.display
+                        .gpu
+                        .as_ref()
+                        .is_some_and(|gpu| gpu.surface_sampling()),
+                )),
                 [f::COLOR_BORDER]
                 | [f::FILTER_PRECISION]
                 | [f::COLOR_COPY]
@@ -957,9 +1172,331 @@ impl World {
         }
     }
 
+    /// Capture one or two consecutive inputs directly into the CPU
+    /// staging area. Reuse the normal VM path for nonresident pages.
+    fn capture_stream_inputs(
+        &mut self,
+        slot: usize,
+        bytes: usize,
+        inputs: [Option<u64>; 2],
+    ) -> Result<()> {
+        self.display
+            .gpu
+            .as_mut()
+            .ok_or(Error::Unsupported)?
+            .frame_staging(&mut self.memory)?;
+        self.display
+            .gpu
+            .as_ref()
+            .unwrap()
+            .capture_stream(|staging| {
+                let mut at = 0;
+                for address in inputs.into_iter().flatten() {
+                    let out = staging
+                        .get_mut(at..at + bytes)
+                        .ok_or(Error::InvalidParameter)?;
+                    self.capture_user(slot, address, out)
+                        .map_err(|_| Error::Access)?;
+                    at += bytes;
+                }
+                Ok(())
+            })
+    }
+
     #[inline(never)]
+    fn word_stream(&mut self, slot: usize, words: &[u32]) -> Result<u32> {
+        use deados_kernel::graphics::virtio::virgl::frame::compute::stream::{
+            Job, Patch, Second, Source,
+        };
+        let owner = self.pids[slot];
+        if self.display.gpu.is_none() {
+            return Err(Error::Unsupported);
+        }
+        let offset = |suffix: &[u32]| match *suffix {
+            [] => Ok(None),
+            [i] => Ok(Some(i)),
+            _ => Err(Error::InvalidParameter),
+        };
+        match *words {
+            [
+                op::STREAM_RUN,
+                source,
+                count,
+                lo,
+                hi,
+                ops_lo,
+                ops_hi,
+                ref suffix @ ..,
+            ] => {
+                let ops = self
+                    .read(slot, pair(ops_lo, ops_hi))
+                    .map_err(|_| Error::Access)?;
+                let mut upload = None;
+                let (first, mask, second) = match *suffix {
+                    [at, len] => (None, Some([at, len]), None),
+                    [i, handle, start] => (Some(i), None, Some(Second::View([handle, start]))),
+                    [i, 0, lo, hi] => {
+                        upload = Some(pair(lo, hi));
+                        (Some(i), None, Some(Second::Upload))
+                    }
+                    [0, 1, 0, 0] => (Some(0), None, Some(Second::Repeat)),
+                    _ => (offset(suffix)?, None, None),
+                };
+                let job = Job {
+                    patch: None,
+                    count,
+                    source,
+                    ops,
+                    first,
+                    mask,
+                    second,
+                };
+                if !job.valid() || (source != 0 && pair(lo, hi) != 0) {
+                    return Err(Error::InvalidParameter);
+                }
+                if source == 0 || upload.is_some() {
+                    self.capture_stream_inputs(
+                        slot,
+                        count as usize * 4,
+                        [(source == 0).then_some(pair(lo, hi)), upload],
+                    )?;
+                }
+                let gpu = self.display.gpu.as_mut().unwrap();
+                let id = gpu.run_stream(&mut self.memory, owner, job)?;
+                let trace = Start::now();
+                if let Some(right) = job.second {
+                    let [right, start] = match right {
+                        Second::View(view) => view,
+                        Second::Upload => [0, 0],
+                        Second::Repeat => [0, 1],
+                    };
+                    let first = first.unwrap();
+                    let _ = writeln!(
+                        Serial::emergency(),
+                        "deados: VirGL stream queued pid={owner} id={id} source={source} words={count} first={first} second={right}+{start}"
+                    );
+                } else if let Some([at, len]) = job.mask {
+                    let _ = writeln!(
+                        Serial::emergency(),
+                        "deados: VirGL stream queued pid={owner} id={id} source={source} words={count} transform={at}+{len}"
+                    );
+                } else if let Some(first) = job.first {
+                    let _ = writeln!(
+                        Serial::emergency(),
+                        "deados: VirGL stream queued pid={owner} id={id} source={source} words={count} first={first}"
+                    );
+                } else {
+                    let _ = writeln!(
+                        Serial::emergency(),
+                        "@vg3q{}",
+                        TraceFields(&[owner.into(), id.into(), source.into(), count.into()])
+                    );
+                }
+                gpu.record(Stage::StreamTrace, trace);
+                Ok(id)
+            }
+            [
+                code @ (op::STREAM_PATCH | op::STREAM_COPY),
+                source,
+                first,
+                count,
+                at,
+                len,
+                lo,
+                hi,
+                ref suffix @ ..,
+            ] => {
+                let donor = (code == op::STREAM_COPY).then_some([lo, hi]);
+                let second = match *suffix {
+                    [_, _, id, offset] => Some(Second::View([id, offset])),
+                    _ => None,
+                };
+                let ops = match *suffix {
+                    [] => [[0; 2]; 8],
+                    [a, b] | [a, b, _, _] if donor.is_some() => {
+                        let ops: [[u32; 2]; 8] =
+                            self.read(slot, pair(a, b)).map_err(|_| Error::Access)?;
+                        if ops[0][0] == 0 {
+                            return Err(Error::InvalidParameter);
+                        }
+                        ops
+                    }
+                    _ => return Err(Error::InvalidParameter),
+                };
+                let job = Job {
+                    source,
+                    first: Some(first),
+                    count,
+                    ops,
+                    mask: None,
+                    second,
+                    patch: Some(Patch { at, len, donor }),
+                };
+                if !job.valid() {
+                    return Err(Error::InvalidParameter);
+                }
+                if donor.is_none() {
+                    self.capture_stream_inputs(
+                        slot,
+                        job.upload_words() * 4,
+                        [Some(pair(lo, hi)), None],
+                    )?;
+                }
+                let gpu = self.display.gpu.as_mut().unwrap();
+                let id = gpu.run_stream(&mut self.memory, owner, job)?;
+                let trace = Start::now();
+                if let (Some([handle, offset]), Some(Second::View([id2, first2]))) = (donor, second)
+                {
+                    let _ = writeln!(
+                        Serial::emergency(),
+                        "deados: VirGL stream queued pid={owner} id={id} source={source} words={count} first={first} copy={at}+{len} donor={handle}+{offset} second={id2}+{first2} transformed"
+                    );
+                } else if let Some([handle, offset]) = donor {
+                    let transform = if suffix.is_empty() {
+                        ""
+                    } else {
+                        " transformed"
+                    };
+                    let _ = writeln!(
+                        Serial::emergency(),
+                        "deados: VirGL stream queued pid={owner} id={id} source={source} words={count} first={first} copy={at}+{len} donor={handle}+{offset}{transform}"
+                    );
+                } else {
+                    let _ = writeln!(
+                        Serial::emergency(),
+                        "deados: VirGL stream queued pid={owner} id={id} source={source} words={count} first={first} patch={at}+{len}"
+                    );
+                }
+                gpu.record(Stage::StreamTrace, trace);
+                Ok(id)
+            }
+            [op::STREAM_IMAGE, id, first, w, h, target, ref suffix @ ..] => {
+                let (origin, layout) = match *suffix {
+                    [] => (None, w),
+                    [layout] => (None, layout),
+                    [x, y] => (Some([x, y]), w),
+                    [x, y, layout] => (Some([x, y]), layout),
+                    _ => return Err(Error::InvalidParameter),
+                };
+                let gpu = self.display.gpu.as_mut().unwrap();
+                let (texture, scheduling) = gpu.stream_image(
+                    &mut self.memory,
+                    owner,
+                    id,
+                    first,
+                    [w, h],
+                    target,
+                    origin,
+                    layout,
+                )?;
+                let trace = Start::now();
+                let [x, y] = origin.unwrap_or_default();
+                let _ = writeln!(
+                    Serial::emergency(),
+                    "@vg3i{}",
+                    TraceFields(&[
+                        owner.into(),
+                        id.into(),
+                        first.into(),
+                        w.into(),
+                        h.into(),
+                        target.into(),
+                        texture.into(),
+                        scheduling as u64,
+                        gpu.frame_reads(),
+                        x.into(),
+                        y.into(),
+                        (layout & !op::STREAM_BGRA).into(),
+                        u64::from(layout & op::STREAM_BGRA != 0)
+                    ])
+                );
+                gpu.record(Stage::StreamTrace, trace);
+                Ok(texture)
+            }
+            [op::STREAM_RELEASE, id] => self
+                .display
+                .gpu
+                .as_mut()
+                .unwrap()
+                .release_stream(owner, id)
+                .map(|_| 0),
+            [
+                op::STREAM_DRAW,
+                surface,
+                id,
+                first,
+                count @ 1..=op::STREAM_VERTICES,
+                header,
+                lo,
+                hi,
+                ref extra @ ..,
+            ] if header as usize <= op::frame::MAX_STATE_WORDS + 1 => {
+                let (positions, inline) = match *extra {
+                    [] => (None, count * 4),
+                    _ => (
+                        Some(Source::decode(extra).ok_or(Error::InvalidParameter)?),
+                        0,
+                    ),
+                };
+                let bytes = (header + inline) as usize * 4;
+                self.display
+                    .gpu
+                    .as_mut()
+                    .unwrap()
+                    .prepare_stream_draw(&mut self.memory, bytes)?;
+                self.display
+                    .gpu
+                    .as_ref()
+                    .unwrap()
+                    .capture_stream(|staging| {
+                        self.capture_user(slot, pair(lo, hi), &mut staging[..bytes])
+                            .map_err(|_| Error::Access)
+                    })?;
+                let gpu = self.display.gpu.as_mut().unwrap();
+                let (pulled, texture) = gpu.draw_stream(
+                    &mut self.memory,
+                    owner,
+                    surface,
+                    id,
+                    first,
+                    count,
+                    header as usize,
+                    positions,
+                )?;
+                let trace = Start::now();
+                let position_id = positions.map_or(0, |p| p.id);
+                let [index_id, _, width] = positions.and_then(|p| p.indices).unwrap_or_default();
+                let storage = u32::from(pulled);
+                let _ = writeln!(
+                    Serial::emergency(),
+                    "@vg3d{}",
+                    TraceFields(&[
+                        owner.into(),
+                        id.into(),
+                        count.into(),
+                        surface.into(),
+                        position_id.into(),
+                        index_id.into(),
+                        width.into(),
+                        storage.into(),
+                        texture.into(),
+                        gpu.frame_reads()
+                    ])
+                );
+                gpu.record(Stage::StreamTrace, trace);
+                Ok(count)
+            }
+            _ => Err(Error::InvalidParameter),
+        }
+    }
+
     fn compute_words(&mut self, slot: usize, words: &[u32]) -> Result<u32> {
         use deados_kernel::graphics::virtio::virgl::frame::compute::Tile;
+        // Packet encoding only. The caller must separately select a ready
+        // device via COMPUTE_WORDS or RENDER_TILE.
+        if words == [deados_abi::WORD_WRITE_SECOND] {
+            return Ok(1);
+        }
         if words.is_empty() {
             return match self.display.gpu.as_mut() {
                 Some(gpu) if gpu.supports_triangles() => {
@@ -980,7 +1517,7 @@ impl World {
         self.prepare_user_write(slot, address, 1024)
             .map_err(|_| Error::Access)?;
         let gpu = self.display.gpu.as_mut().ok_or(Error::Unsupported)?;
-        let sequence = gpu.compute_words(&mut self.memory, &tile, &mut result)?;
+        let sequence = gpu.compute_words(&mut self.memory, self.pids[slot], &tile, &mut result)?;
         self.write(slot, address, &result)
             .map_err(|_| Error::Access)?;
         Ok(sequence)

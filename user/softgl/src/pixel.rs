@@ -197,3 +197,33 @@ impl Context {
         ptr
     }
 }
+
+impl Context {
+    /// Validate discarded pixel draws without taking a CPU view of the PBO.
+    /// A list definition always captures its input, even under a false condition.
+    pub fn draw_pixel_address(
+        &mut self,
+        data: *const u8,
+        len: usize,
+        datum: usize,
+    ) -> Option<*const u8> {
+        if self.recording.is_some() || !self.queries.discard_render() {
+            return self
+                .pixel_address(false, data.cast_mut(), len, datum, None)
+                .map(|p| p.cast_const());
+        }
+        let slot = self.buffers.unpack;
+        if len != 0 {
+            if slot != 0 {
+                if !(data as usize).is_multiple_of(datum)
+                    || !self.buffers.covers(slot, data as usize, len)
+                {
+                    self.error(INVALID_OPERATION);
+                }
+            } else if data.is_null() {
+                self.error(INVALID_VALUE);
+            }
+        }
+        None
+    }
+}

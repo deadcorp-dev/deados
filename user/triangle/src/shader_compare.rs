@@ -51,8 +51,8 @@ pub(crate) fn compare() -> Result<u32, &'static CStr> {
         return Err(c"gen6-shaders invalid sample count");
     }
     for k in [[0.25, 0.125, 1., 0.5], [2., -0.5, 0., 1.5]] {
-        let mut constants = [[0.; 4]; 32];
-        constants[3] = k;
+        let mut constants = crate::nine::PixelConstants::default();
+        constants.float[3] = k;
         let start = device.stats();
         let colors = device
             .pixel_colors(Some(&samples), || ps.pixel_expression(&constants))

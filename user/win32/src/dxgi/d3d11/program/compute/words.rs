@@ -7,6 +7,13 @@ use alloc::vec::Vec;
 mod grid;
 use grid::{Grid, Index, Writer};
 
+pub struct Dense {
+    pub first: usize,
+    pub second: Option<usize>,
+    pub count: usize,
+    pub ops: [[u32; 2]; 8],
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Column {
     // A computed coordinate can occupy the second input when the
@@ -97,6 +104,39 @@ impl Operand {
 }
 
 impl Chain {
+    /// A tiled dispatch can gather modified columns on the CPU. Move
+    /// integer signs into the program for immutable GPU-only views.
+    fn resident_ops(self) -> Option<[[u32; 2]; 8]> {
+        use deados_softgl::stream::NEGATE;
+        let sign = |column: Column| match column.modifier {
+            Modifier::None => Some(false),
+            Modifier::IntegerNeg => Some(true),
+            _ => None,
+        };
+        let a = usize::from(sign(self.first)?);
+        let b = usize::from(match self.second {
+            Some(column) => sign(column)?,
+            None => false,
+        });
+        if self.count + a + b > self.ops.len() || self.ops[0][0] & 128 != 0 {
+            return None;
+        }
+        let mut ops = self.ops;
+        if a + b != 0 {
+            // B is the prefix. Each sign applies to the original load,
+            // before any arithmetic on that column.
+            ops.copy_within(self.prefix..self.count, self.prefix + a + b);
+            ops.copy_within(..self.prefix, b);
+            if b != 0 {
+                ops[0] = NEGATE;
+            }
+            if a != 0 {
+                ops[self.prefix + b] = NEGATE;
+            }
+        }
+        Some(deados_softgl::WordStages::new(ops, self.prefix + b, true).main)
+    }
+
     /// Substitute the writer's inputs into the expression seen by a
     /// reader after synchronization. All source buffers are immutable
     /// during the dispatch. The packet's implicit lane ID belongs to
@@ -120,9 +160,23 @@ impl Chain {
             return None;
         }
         let pair = match rhs {
-            Expr::Constant(k) => [op, if matches!(op, 41 | 85) { k & 31 } else { k }],
-            Expr::Thread if matches!(op, 1 | 30 | 60 | 87) => [op | 256, 0],
-            Expr::Data(other) if matches!(op, 1 | 30 | 60 | 82 | 87 | 128 | 184) => {
+            Expr::Constant(k) => [
+                op,
+                if matches!(op, 41 | 42 | 85) {
+                    k & 31
+                } else {
+                    k
+                },
+            ],
+            Expr::Thread if matches!(op, 1 | 30 | 32..=34 | 36 | 37 | 39 | 41 | 42 | 60 | 79 | 80 | 82..=85 | 87) => {
+                [op | 256, 0]
+            }
+            Expr::Data(other)
+                if matches!(
+                    op,
+                    1 | 30 | 32..=34 | 36 | 37 | 39 | 41 | 42 | 60 | 79 | 80 | 82..=85 | 87 | 128 | 184
+                ) =>
+            {
                 if other.second.is_some() {
                     return None;
                 }
@@ -193,6 +247,44 @@ impl Expr {
         }
     }
 
+    fn select(self, yes: Self, no: Self) -> Option<Self> {
+        let Self::Data(mut test) = self else {
+            return None;
+        };
+        // MOVC tests every bit. Normalize arbitrary conditions to a mask,
+        // unless the last instruction already produced zero or all ones.
+        if test.count == 0 || !matches!(test.ops[test.count - 1][0] & 255, 32..=34 | 39 | 79 | 80) {
+            test.push(39, Self::Constant(0))?;
+        }
+        // For a full mask m, (m & (x ^ k)) ^ k selects x on true,
+        // k on false. OR selects !k on true and x on false. This
+        // needs only one use of B even if B itself is transformed.
+        let (op, input, key) = match (yes, no) {
+            (x, Self::Constant(k)) => (1, x, k),
+            (Self::Constant(k), x) => (60, x, !k),
+            _ => return None,
+        };
+        match input {
+            Self::Constant(x) => {
+                let delta = x ^ key;
+                if delta != u32::MAX {
+                    test.push(op, Self::Constant(delta))?;
+                }
+            }
+            Self::Data(mut column) => {
+                if key != 0 {
+                    column.push(87, Self::Constant(key))?;
+                }
+                test.push(op, Self::Data(column))?;
+            }
+            _ => return None,
+        }
+        if key != 0 {
+            test.push(87, Self::Constant(key))?;
+        }
+        Some(Self::Data(test))
+    }
+
     fn binary(self, opcode: u32, rhs: Self, grid: Grid) -> Option<Self> {
         // Never use a buffer load as an address. Combine the coordinate
         // coefficients before resolving byte or structured indexing.
@@ -214,16 +306,16 @@ impl Expr {
         let rhs = rhs.operand(grid)?;
         // Keep an existing pair in the accumulator. For two independent
         // branches, leave a direct load in B to avoid an extra request.
+        // Preserve the operand order of signed and unsigned comparisons.
+        let commutes = !matches!(opcode, 33 | 34 | 41 | 42 | 79 | 80 | 85);
         let (mut chain, other) = match (left, rhs) {
             (Self::Data(a), Self::Data(b))
-                if (a.count == 0 || b.second.is_some())
-                    && b.count > 0
-                    && !matches!(opcode, 41 | 85) =>
+                if (a.count == 0 || b.second.is_some()) && b.count > 0 && commutes =>
             {
                 (b, left)
             }
             (Self::Data(a), b) => (a, b),
-            (a, Self::Data(b)) if !matches!(opcode, 41 | 85) => (b, a),
+            (a, Self::Data(b)) if commutes => (b, a),
             _ => return None,
         };
         chain.push(opcode, other)?;
@@ -418,10 +510,39 @@ impl Compute {
                         index.bias = index.bias.checked_add(u32::from(step.offset) + channel)?;
                         Expr::column(Some(step.slot), index.bounded(grid)?)
                     }
+                    40 | 59 => {
+                        // INEG and NOT both fit the existing word operations.
+                        let [opcode, literal] = if step.opcode == 40 {
+                            deados_softgl::stream::NEGATE
+                        } else {
+                            [87, u32::MAX]
+                        };
+                        let Expr::Data(mut value) = a.read(c, &registers, cb, grid)? else {
+                            return None;
+                        };
+                        value.push(opcode, Expr::Constant(literal))?;
+                        Expr::Data(value)
+                    }
                     54 => a.read(c, &registers, cb, grid)?,
+                    55 => a.read(c, &registers, cb, grid)?.select(
+                        b.read(c, &registers, cb, grid)?,
+                        d.read(c, &registers, cb, grid)?,
+                    )?,
                     opcode => {
                         let op = match opcode {
-                            1 | 30 | 41 | 60 | 85 | 87 => opcode,
+                            1
+                            | 30
+                            | 32..=34
+                            | 36
+                            | 37
+                            | 39
+                            | 41
+                            | 42
+                            | 60
+                            | 79
+                            | 80
+                            | 83..=85
+                            | 87 => opcode,
                             35 | 82 => 82,
                             0 => 128,
                             50 | 56 => 184,
@@ -453,12 +574,87 @@ impl Compute {
         Some((index, stride as usize, stores))
     }
 
+    /// All active views must cover the entire active rectangle in linear
+    /// order. Preserve the dispatch cost bound before clipping.
+    pub fn dense_stream(&self, groups: [u32; 2], cb: &[&[u32]]) -> Option<Dense> {
+        let [x, y] = groups;
+        if x == 0
+            || y == 0
+            || !self.valid_grid([x, y, 1])
+            || self.shared_stride != 0
+            || self.inputs.iter().flatten().count() > 2
+            || self.textures.iter().any(Option::is_some)
+            || !matches!(self.output, Some(0 | 1))
+        {
+            return None;
+        }
+        let size = [x * self.width, y * self.height, self.depth];
+        let lanes = size.iter().product::<u32>() as usize;
+        if lanes == 0 || lanes.checked_mul(self.steps.len())? > 1 << 25 {
+            return None;
+        }
+        let (size, steps) = self.active_grid(cb, size)?;
+        let n = size.iter().product::<u32>() as usize;
+        if n > deados_softgl::stream::MAX_WORDS {
+            return None;
+        }
+        let grid = Grid {
+            size,
+            group: [self.width, self.height, self.depth],
+        };
+        let (index, stride, stores) = self.transform(steps, cb, grid)?;
+        let chain = stores[0]?;
+        let input = |column: Column| {
+            let slot = column.slot?;
+            (column.index.bias == 0
+                && column.index.dense(grid, 1)
+                && column.writer.is_none()
+                && matches!(self.inputs[slot], Some(0 | 1)))
+            .then_some(slot)
+        };
+        let slot = input(chain.first)?;
+        let second = match chain.second {
+            Some(column) => Some(input(column)?),
+            None => None,
+        };
+        if stride != 1 || index.bias != 0 || !index.dense(grid, 1) || chain.count == 0 {
+            return None;
+        }
+        let ops = chain.resident_ops()?;
+        Some(Dense {
+            first: slot,
+            second,
+            count: n,
+            ops,
+        })
+    }
+
+    /// Standalone diagnostics also run against older DevLink transports.
+    #[allow(dead_code)]
     pub fn map_words<const N: usize, const D: usize>(
         &self,
         groups: [u32; D],
         cb: &[&[u32]],
         inputs: [&[u32]; N],
         output: &mut [u32],
+        submit: impl FnMut(
+            u32,
+            &[[u32; 2]; 8],
+            &[u32; 256],
+            Option<&[u32; 256]>,
+            &mut [u32; 256],
+        ) -> Option<()>,
+    ) -> Option<()> {
+        self.map_word_stages(groups, cb, inputs, output, false, submit)
+    }
+
+    pub fn map_word_stages<const N: usize, const D: usize>(
+        &self,
+        groups: [u32; D],
+        cb: &[&[u32]],
+        inputs: [&[u32]; N],
+        output: &mut [u32],
+        fuse: bool,
         mut submit: impl FnMut(
             u32,
             &[[u32; 2]; 8],
@@ -512,13 +708,7 @@ impl Compute {
                 continue;
             };
             let records = count.saturating_sub(c).div_ceil(stride);
-            // Split once per stored component. Both packets use the
-            // original thread ID base, including on the short last tile.
-            let (prefix, rest) = chain.ops[..chain.count].split_at(chain.prefix);
-            let mut pre = [[0; 2]; 8];
-            let mut main = [[0; 2]; 8];
-            pre[..prefix.len()].copy_from_slice(prefix);
-            main[..rest.len()].copy_from_slice(rest);
+            let stages = deados_softgl::WordStages::new(chain.ops, chain.prefix, fuse);
             for base in (0..records).step_by(256) {
                 let n = (records - base).min(256);
                 let mut values = [0; 256];
@@ -537,15 +727,15 @@ impl Compute {
                     }
                 }
                 let mut result = [0; 256];
-                if !prefix.is_empty() {
-                    submit(base as u32, &pre, &other, None, &mut result)?;
+                if let Some(pre) = &stages.pre {
+                    submit(base as u32, pre, &other, None, &mut result)?;
                     // Preserve exact word bits and leave padding zero even
                     // when the first stage added a nonzero constant.
                     other[..n].copy_from_slice(&result[..n]);
                 }
                 submit(
                     base as u32,
-                    &main,
+                    &stages.main,
                     &values,
                     chain.second.map(|_| &other),
                     &mut result,
@@ -569,6 +759,35 @@ impl Compute {
         }
         Some(())
     }
+}
+
+#[cfg(test)]
+#[test]
+fn conditional_move_checks_all_bits_and_respects_the_operation_budget() {
+    let source = Expr::column(Some(0), Index::constant(0));
+    let yes = Expr::Constant(0x80000000);
+    let no = Expr::Constant(7);
+    let Expr::Data(chain) = source.select(yes, no).unwrap() else {
+        panic!()
+    };
+    assert_eq!(&chain.ops[..3], &[[39, 0], [1, 0x80000007], [87, 7]]);
+    let Expr::Data(choose) = source.select(source, no).unwrap() else {
+        panic!()
+    };
+    assert_eq!(&choose.ops[..4], &[[87, 7], [39, 0], [1 | 512, 0], [87, 7]]);
+    assert_eq!(choose.prefix, 1);
+    assert!(source.select(source, source).is_none());
+    let mut full = chain;
+    for _ in 3..8 {
+        full.push(30, Expr::Constant(1)).unwrap();
+    }
+    assert!(Expr::Data(full).select(yes, no).is_none());
+    full.ops[7] = [32, 0];
+    assert!(
+        Expr::Data(full)
+            .select(Expr::Constant(u32::MAX), Expr::Constant(0))
+            .is_some()
+    );
 }
 
 #[cfg(test)]
@@ -654,6 +873,29 @@ fn signed_sources_and_column_reuse() {
         .first
         .gather(&[&[1, 0x80000000, u32::MAX]], grid, 0, &mut words);
     assert_eq!(words, [u32::MAX, 0x80000000, 1, 0]);
+
+    let mut both = negative;
+    let mut rhs = negative;
+    rhs.push(87, Expr::Constant(9)).unwrap();
+    both.push(30, Expr::Constant(17)).unwrap();
+    both.push(30, Expr::Data(rhs)).unwrap();
+    assert_eq!(
+        &both.resident_ops().unwrap()[..6],
+        &[
+            [82 | 1024, u32::MAX],
+            [87 | 1024, 9],
+            [82, u32::MAX],
+            [30, 17],
+            [30 | 512, 0],
+            [0, 0],
+        ]
+    );
+    for _ in 0..3 {
+        both.push(1, Expr::Constant(0xf0)).unwrap();
+    }
+    assert!(both.resident_ops().is_some());
+    both.push(1, Expr::Constant(0xff)).unwrap();
+    assert!(both.resident_ops().is_none());
 
     let mut chain = load;
     chain.push(30, Expr::Data(negative)).unwrap();

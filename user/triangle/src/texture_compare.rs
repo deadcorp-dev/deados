@@ -94,9 +94,9 @@ fn legacy(code: &[u8], formula: Formula) -> Option<u32> {
         });
         src.sample(TRI, coords, |u, v| texel(read.slot == 15, u, v))
     })?;
-    let mut cb = [[0.; 4]; 32];
-    cb[3] = SCALE;
-    cb[4] = WEIGHT;
+    let mut cb = nine::PixelConstants::default();
+    cb.float[3] = SCALE;
+    cb.float[4] = WEIGHT;
     check(
         &mut device,
         &samples,

@@ -395,9 +395,18 @@ fn evaluate(op: Builtin, a: [Sym; 4], b: [Sym; 4], c: [Sym; 4], n: usize) -> [Sy
                 }
             })
         }
-        Tex | Tex1D | Fetch1D | Size1D | Shadow { .. } | Fetch { .. } | Size { .. } | Dx | Dy => {
-            [Sym::Unknown; 4]
-        }
+        Tex
+        | Tex1D
+        | TexRect
+        | SizeRect
+        | FetchRect
+        | Fetch1D
+        | Size1D
+        | Shadow { .. }
+        | Fetch { .. }
+        | Size { .. }
+        | Dx
+        | Dy => [Sym::Unknown; 4],
         _ => core::array::from_fn(|i| lane(op, [a[i], b[i], c[i]])),
     }
 }
@@ -560,19 +569,29 @@ impl Executable {
                         texel.map(Sym::register)
                     };
                 }
-                Op::Math(op @ (Builtin::Tex | Builtin::Tex1D), d, [a, b, _], _) => {
+                Op::Math(
+                    op @ (Builtin::Tex | Builtin::Tex1D | Builtin::TexRect),
+                    d,
+                    [a, b, _],
+                    _,
+                ) => {
                     let line = op == Builtin::Tex1D;
                     let t = if line { Some([0.5; 3]) } else { r[b][1].lerp() };
-                    let inputs = (r[a][0].constant(), r[b][0].lerp(), t);
+                    let coords = (r[a][0].constant(), r[b][0].lerp(), t);
                     r[d] = [Sym::Unknown; 4];
-                    let (Some(unit), Some(s), Some(t)) = inputs else {
+                    let (Some(unit), Some(s), Some(t)) = coords else {
                         continue;
                     };
-                    let target = crate::texture::TextureUnit {
-                        unit: unit as usize,
-                        line,
+                    let (target, [w, h]) = if op == Builtin::TexRect {
+                        let target = crate::texture::TextureUnit::rectangle(unit as usize);
+                        (target, inputs.0.sampler_at(target)?.size())
+                    } else {
+                        (
+                            crate::texture::TextureUnit::ordinary(unit as usize, line),
+                            [1.; 2],
+                        )
                     };
-                    let read = (target, [0, 1, 2].map(|v| [s[v], t[v]]));
+                    let read = (target, [0, 1, 2].map(|v| [s[v] / w, t[v] / h]));
                     if let Some(slot) = reads.iter().position(|v| v.is_none() || *v == Some(read)) {
                         reads[slot] = Some(read);
                         r[d] = core::array::from_fn(|i| {

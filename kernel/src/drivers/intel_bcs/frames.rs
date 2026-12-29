@@ -292,6 +292,10 @@ impl Frames {
         self.run(|m, b| b.release_texture(m, memory, owner, id))
     }
 
+    pub(crate) fn finish(&mut self) -> Result<()> {
+        self.run(|m, b| b.finish(m))
+    }
+
     /// Execute `count` words already captured into staging.
     pub(crate) fn submit(&mut self, owner: u32, surface: u32, count: usize) -> Result<()> {
         let bytes = self.staging.as_ref();
@@ -328,7 +332,9 @@ impl Frames {
     /// written them, `width * 4` bytes a row.
     pub(crate) fn presented(&mut self) -> Result<(u32, u32, &[u8])> {
         let backend = &mut self.backend;
-        outcome(awake(&mut self.mmio, self.timeout, move |m| backend.presented(&*m)))
+        outcome(awake(&mut self.mmio, self.timeout, move |m| {
+            backend.presented(&*m)
+        }))
     }
 
     /// The linear copy of one plane, without device access.

@@ -175,3 +175,30 @@ fn persistent_indirect_stream_and_count_feed_mapped_feedback() {
         assert!(c.unmap_buffer(target));
     }
 }
+
+#[test]
+fn conditional_draws_validate_arguments_without_producing_vertices() {
+    use crate::Command::*;
+    let (mut c, mut s, _) = setup();
+    upload(&mut c, INDIRECT, 2, &[2, 1, 7, 0]);
+    upload(&mut c, ELEMENT, 3, &[5]);
+    c.begin_query(0x8914, 1);
+    c.end_query(0x8914);
+    c.begin_feedback(0);
+    c.submit(&mut s, BeginConditionalRender(1, 0x8e13));
+    // SAFETY: the program uses vertex IDs and both stores have checked ranges.
+    unsafe {
+        c.draw(&mut s, 0, 7, 2, None);
+        c.draw(&mut s, 0, 0, 1, Some((0x1405, null())));
+        c.draw_indirect(&mut s, 0, None, null(), None, 1, 0);
+        assert_eq!(c.take_error(), 0);
+        c.draw_indirect(&mut s, 0, None, null(), None, 2, 0);
+        assert_eq!(c.take_error(), INVALID_OPERATION);
+        c.draw(&mut s, 0, 0, 2, Some((0x1405, null())));
+        assert_eq!(c.take_error(), INVALID_OPERATION);
+        c.submit(&mut s, EndConditionalRender);
+        c.draw_indirect(&mut s, 0, None, null(), None, 1, 0);
+    }
+    c.end_feedback();
+    verify(&mut c, &[7, 8]);
+}

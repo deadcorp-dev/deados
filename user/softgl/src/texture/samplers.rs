@@ -78,6 +78,20 @@ impl Default for Sampling {
 }
 
 impl Sampling {
+    pub(super) fn rectangle() -> Self {
+        Self {
+            wrap: [EDGE; 2],
+            wrap_r: EDGE,
+            min: LINEAR,
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn valid_rectangle(&self) -> bool {
+        matches!(self.min, NEAREST | LINEAR)
+            && self.wrap.iter().all(|w| !matches!(*w, REPEAT | MIRROR))
+    }
+
     pub(super) fn set(&mut self, key: u32, param: SamplerValue) -> Result<(), u32> {
         let (n, v) = match param {
             SamplerValue::Integer(i) => (i as f32, i as u32),

@@ -78,6 +78,17 @@ impl RasterizerDesc {
         self.fill == WIREFRAME
     }
 
+    pub(super) fn stream_clip(self) -> deados_abi::graphics::StreamClip {
+        use deados_abi::graphics::StreamClip;
+        if self.cull == 1 {
+            StreamClip::D3d
+        } else if (self.cull == FRONT) == (self.ccw == 0) {
+            StreamClip::D3dCullClockwise
+        } else {
+            StreamClip::D3dCullCounterclockwise
+        }
+    }
+
     pub(super) fn aliased_lines(self) -> bool {
         self.multisample == 0 && self.antialiased_line == 0
     }

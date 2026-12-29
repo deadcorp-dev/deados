@@ -10,6 +10,70 @@ static CAPTURE: FrameApi = FrameApi {
     ..API
 };
 
+#[test]
+fn live_capture_samples_the_subrect_and_orders_patch_and_delete() {
+    static LIVE: FrameApi = FrameApi {
+        surface_sampling: || true,
+        ..CAPTURE
+    };
+    let _serial = begin();
+    let (mut c, mut s) = target();
+    s.enable_device(&LIVE);
+    c.bind_texture(TEX, 7);
+    c.parameter(TEX, 0x2801, 0x2601);
+    c.submit(&mut s, Clear(0x4100));
+    c.submit(&mut s, COPY);
+    let calls = take();
+    let [
+        Call::CreateSurface(16, 16),
+        Call::CreateSurface(6, 4),
+        Call::Submit(window, _),
+    ] = calls[..]
+    else {
+        panic!("{calls:?}");
+    };
+    c.submit(&mut s, Enable(TEX, true));
+    triangle(&mut c, &mut s, 0., [1.; 3]);
+    let calls = take();
+    let [Call::Submit(surface, ref flip)] = calls[..] else {
+        panic!("{calls:?}")
+    };
+    assert_ne!(window, surface);
+    let draws = commands(flip);
+    assert_eq!(draws[0].1[7], f::SURFACE_VIEW | window);
+    let uv: Vec<_> = draws[1]
+        .1
+        .chunks_exact(f::VERTEX_WORDS)
+        .map(|v| [v[5], v[6]].map(f32::from_bits))
+        .collect();
+    assert_eq!(uv, [[0.125, 0.8125], [0.875, 0.8125], [0.125, 0.3125]]);
+    c.submit(&mut s, CopyTexSubImage(TEX, 0, [1, 2], [4, 6, 3, 2]));
+    triangle(&mut c, &mut s, 0., [1.; 3]);
+    c.delete_texture(7);
+    let calls = take();
+    let [
+        Call::Submit(a, ref old),
+        Call::Submit(b, ref patch),
+        Call::Submit(d, ref new),
+        Call::ReleaseSurface(released),
+    ] = calls[..]
+    else {
+        panic!("{calls:?}");
+    };
+    assert_eq!((a, b, d, released), (window, surface, window, surface));
+    for draw in [old, new] {
+        assert_eq!(commands(draw)[0].1[7], f::SURFACE_VIEW | surface);
+    }
+    let state = commands(patch)[0].1;
+    assert_eq!(state[7], f::SURFACE_VIEW | window);
+    assert_eq!(state[3..5], [1 | 2 << 16, 4 | 4 << 16]);
+    assert!(frame::flush_device());
+    assert!(take().is_empty());
+    assert_eq!(c.take_error(), 0);
+    let stats = frame::frame_stats();
+    assert_eq!((stats.snapshots, stats.reads, stats.textures), (0, 0, 0));
+}
+
 fn setup() -> (crate::Context, crate::Surface, u32) {
     let (mut c, mut s) = target();
     s.enable_device(&CAPTURE);

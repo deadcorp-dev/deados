@@ -50,6 +50,7 @@ pub(super) const TEXTURE_UNITS: usize = 16;
 pub(super) const UNIFORM_COMPONENTS: usize = 2048;
 // A separate scalar at every component in both programmable stages.
 pub(super) const UNIFORM_LOCATIONS: usize = 2 * UNIFORM_COMPONENTS;
+const TEX_RECT: u32 = 0x8b63;
 const TEX_1D: u32 = 0x8b5d;
 const TEX: u32 = 0x8b5e;
 const SHADOW: u32 = 0x8b62;
@@ -65,7 +66,7 @@ fn buffer_sampler(ty: u32) -> bool {
 }
 
 fn is_sampler(ty: u32) -> bool {
-    matches!(ty, TEX_1D | TEX | SHADOW | TEX_MS) || buffer_sampler(ty)
+    matches!(ty, TEX_RECT | TEX_1D | TEX | SHADOW | TEX_MS) || buffer_sampler(ty)
 }
 
 type ShaderInputs<'a> = (&'a Textures, &'a crate::arrays::Buffers);
@@ -306,6 +307,7 @@ impl Executable {
                         | vm::Builtin::Dy
                         | vm::Builtin::Tex
                         | vm::Builtin::Tex1D
+                        | vm::Builtin::TexRect
                         | vm::Builtin::Shadow { .. },
                     ..
                 )
@@ -430,6 +432,7 @@ impl Executable {
                 };
                 let (ty, usage) = match op {
                     vm::Builtin::Tex => (TEX, SampleUse::Texture),
+                    vm::Builtin::TexRect => (TEX_RECT, SampleUse::Texture),
                     vm::Builtin::Tex1D => (TEX_1D, SampleUse::Texture),
                     vm::Builtin::Shadow { projected, .. } => {
                         (SHADOW, SampleUse::Shadow { projected })
@@ -444,9 +447,11 @@ impl Executable {
                     return None;
                 }
                 let k = self.vary.iter().position(|&(_, reg)| reg == uv)?;
-                let binding = crate::texture::TextureUnit {
-                    unit: stage.state.borrow().r[unit][0] as usize,
-                    line: ty == TEX_1D,
+                let unit = stage.state.borrow().r[unit][0] as usize;
+                let binding = if ty == TEX_RECT {
+                    crate::texture::TextureUnit::rectangle(unit)
+                } else {
+                    crate::texture::TextureUnit::ordinary(unit, ty == TEX_1D)
                 };
                 Some((pc, (binding, k, usage)))
             })
@@ -457,7 +462,7 @@ impl Executable {
     /// contain fragment inputs or values from a previous invocation.
     pub(super) fn pixel_expression(&self) -> Option<crate::PixelExpr> {
         use crate::{PixelExpr, PixelOp};
-        use vm::Builtin::{Add, Mul, Neg, Sub, Tex, Tex1D};
+        use vm::Builtin::{Add, Mul, Neg, Sub, Tex, Tex1D, TexRect};
         if self.writes_depth() || !self.outputs.single() {
             return None;
         }
@@ -490,7 +495,7 @@ impl Executable {
             values[i] = Some(match op {
                 // CoverageSource matches each sample instruction to a
                 // completed direct read before executing any arithmetic.
-                Op::Math(Tex | Tex1D, d, _, _) => (d, PixelExpr::sample(i + 1)),
+                Op::Math(Tex | Tex1D | TexRect, d, _, _) => (d, PixelExpr::sample(i + 1)),
                 Op::Mov(d, src) => (d, read(src)?),
                 Op::Shuffle(d, src, [r, g, b, a]) => {
                     (d, read(src)?.swizzle(r | g << 2 | b << 4 | a << 6))
@@ -527,7 +532,7 @@ impl Executable {
         let stage = &self.stages[1];
         let [
             Op::Jump(1),
-            Op::Math(vm::Builtin::Tex | vm::Builtin::Tex1D, dst, _, _),
+            Op::Math(vm::Builtin::Tex | vm::Builtin::Tex1D | vm::Builtin::TexRect, dst, _, _),
             Op::Mov(0, source),
             Op::Ret,
         ] = stage.code.ops.as_slice()
@@ -819,6 +824,10 @@ impl Programs {
         s.log = result.err().unwrap_or_default();
         Ok(())
     }
+    pub fn attached_shaders(&mut self, program: u32) -> Gl<&[u32]> {
+        Ok(&self.program(program)?.attached)
+    }
+
     pub fn attach(&mut self, program: u32, id: u32, attach: bool) -> Gl<()> {
         self.shader(id)?;
         let p = self.program(program)?;

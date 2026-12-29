@@ -239,7 +239,7 @@ impl CoverageSource {
             && (result.is_some()
                 || self.sample.is_none()
                 || self.words[3].is_none()
-                || (expr.prefix != 0 && self.words[2].is_none()))
+                || (expr.prefix != 0 && !self.word_prefix && self.words[2].is_none()))
             && let Some(report) = self.report_pixel
         {
             report(result.is_some());
@@ -260,12 +260,13 @@ impl CoverageSource {
         // Check both transports before submitting anything, including
         // after a rejection disabled one of them on a previous triangle.
         self.words[2 + usize::from(second.is_some())]?;
-        if expr.prefix != 0 {
+        let split = expr.prefix != 0 && !self.word_prefix;
+        if split {
             self.words[2]?;
         }
         // Each stage takes four requests per 256 covered pixels.
         let count: usize = first.rows.iter().map(|r| r.count_ones() as usize).sum();
-        let stages = if expr.prefix == 0 { 1 } else { 2 };
+        let stages = if split { 2 } else { 1 };
         if count == 0 || count.div_ceil(256) * 4 * stages > 4096 {
             return None;
         }
@@ -324,22 +325,20 @@ impl CoverageSource {
                 a[i] = pixel[c].to_bits();
                 b[i] = other[i][c].to_bits();
             }
-            let ops = &expr.ops[c];
-            let mut main = [[0; 2]; 8];
-            let chain = if expr.prefix == 0 {
-                ops
-            } else {
-                let (prefix, rest) = ops[..expr.count].split_at(expr.prefix);
-                let mut pre = [[0; 2]; 8];
-                pre[..prefix.len()].copy_from_slice(prefix);
+            let stages = crate::WordStages::new(expr.ops[c], expr.prefix, self.word_prefix);
+            if let Some(pre) = stages.pre {
                 self.words(base as u32, &pre, &b, None, &mut result)?;
                 // Preserve intermediate binary32 bits without converting
                 // through a render target. Keep the unused lanes at zero.
                 b[..indices.len()].copy_from_slice(&result[..indices.len()]);
-                main[..rest.len()].copy_from_slice(rest);
-                &main
-            };
-            self.words(base as u32, chain, &a, second.map(|_| &b), &mut result)?;
+            }
+            self.words(
+                base as u32,
+                &stages.main,
+                &a,
+                second.map(|_| &b),
+                &mut result,
+            )?;
             for (pixel, bits) in colors[base..].iter_mut().zip(result) {
                 pixel[c] = f32::from_bits(bits);
             }

@@ -191,7 +191,9 @@ pub unsafe extern "system" fn glFlush() {
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn glFinish() {
     current(|c, _| {
-        c.finish_commands();
+        if c.finish_commands() && !super::coverage::finish_streams() {
+            c.error(0x502);
+        }
     })
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]

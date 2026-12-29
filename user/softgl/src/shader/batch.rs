@@ -242,10 +242,10 @@ impl Runner<'_> {
                 Texture(unit, line) => {
                     let u = r[a];
                     let v = if line { splat_row(0.5) } else { r[b] };
-                    let binding = crate::texture::TextureUnit {
-                        unit: self.params.r[unit as usize][0] as usize,
+                    let binding = crate::texture::TextureUnit::ordinary(
+                        self.params.r[unit as usize][0] as usize,
                         line,
-                    };
+                    );
                     let Some(tex) = textures.sampler_at(binding) else {
                         let zero = splat_row(0.);
                         r[d] = zero;

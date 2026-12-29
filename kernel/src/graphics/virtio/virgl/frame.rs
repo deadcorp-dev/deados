@@ -4,6 +4,7 @@
 //! Gallium enums follow Mesa's p_defines.h, wire layouts virgl_protocol.h.
 use super::{BGRA, FLOAT4, R8, Z32, texture::RGBA};
 use crate::graphics::frame::{Command, State, half_bits};
+use deados_abi::graphics::StreamClip;
 use deados_abi::graphics::frame as f;
 
 pub mod compute;
@@ -110,11 +111,41 @@ const FS: u32 = 2;
 const VE: u32 = 0x80;
 const VE_FLOAT: u32 = VE + 1;
 const VS_DIRECTIONAL: u32 = VE_FLOAT + 1;
+const VE_STREAM: u32 = VS_DIRECTIONAL + 1;
+const VE_RESIDENT: u32 = VE_STREAM + 1;
+const VS_RESIDENT: u32 = VE_RESIDENT + 1;
+const VS_PULL: u32 = VS_RESIDENT + 2;
 const SAMPLER: u32 = 0x100;
 const BLEND: u32 = 0x400;
 const DSA: u32 = 0x500;
 const RS: u32 = 0x600;
 const CACHE: usize = 64;
+
+pub enum Positions<'a> {
+    Inline(&'a [u32]),
+    Resident(compute::stream::Positions, StreamClip),
+}
+
+// Each pair of position words occupies one float4 fetch. Ignore the
+// completion stamps in y and w. Both APIs invert Y for this framebuffer.
+// The GL depth interval is [-w,w], while D3D clips against [0,w].
+macro_rules! resident_vertex {
+    ($depth:literal) => {
+        concat!(
+            "VERT\nDCL IN[0..2]\nDCL OUT[0], POSITION\nDCL OUT[1], GENERIC[0]\n",
+            "DCL TEMP[0]\nMOV OUT[0].x, IN[0].xxxx\nMOV OUT[0].y, -IN[0].zzzz\n",
+            $depth,
+            "MOV OUT[0].w, IN[1].zzzz\nMOV OUT[1], IN[2]\nEND\n\0"
+        )
+        .as_bytes()
+    };
+}
+const RESIDENT_VS: [&[u8]; 2] = [
+    resident_vertex!("MOV OUT[0].z, IN[1].xxxx\n"),
+    resident_vertex!(
+        "ADD TEMP[0].z, IN[1].xxxx, -IN[1].zzzz\nADD OUT[0].z, TEMP[0].zzzz, IN[1].xxxx\n"
+    ),
+];
 
 fn surface_object(slot: usize, depth: bool) -> u32 {
     0x800 + 2 * slot as u32 + u32::from(depth)
@@ -518,6 +549,34 @@ impl<'a> Out<'a> {
     pub fn used(&self) -> usize {
         self.used
     }
+    pub fn resume(words: &'a mut [u32], used: usize) -> Option<Self> {
+        let mut out = Self::new(words);
+        if used > out.limit {
+            return None;
+        }
+        out.used = used;
+        Some(out)
+    }
+    /// Append the scanout copy in the primary context after the frame
+    /// encoder has left its private sub-context. No second submit header.
+    pub fn present(
+        &mut self,
+        slot: usize,
+        dst: super::Region,
+        screen: super::Region,
+        mask: Option<&super::CursorMask>,
+        cursor: &mut super::CursorCache,
+    ) -> Option<()> {
+        let mut tail = super::Stream {
+            words: self.words.get_mut(self.used..self.limit)?,
+            cursor,
+            used: 0,
+        };
+        tail.publish_frame(slot, dst, screen, mask)?;
+        self.used += tail.used;
+        Some(())
+    }
+
     pub fn remaining(&self) -> usize {
         self.limit - self.used
     }
@@ -623,24 +682,37 @@ impl<const N: usize> Default for Cache<N> {
 impl<const N: usize> Cache<N> {
     /// Returns the slot and whether the caller must (re)create it.
     fn lookup(&mut self, key: [u32; N], bound: &[Option<usize>]) -> (usize, Option<bool>) {
-        self.clock = self.clock.wrapping_add(1);
-        if let Some(i) = (0..CACHE).find(|&i| self.live >> i & 1 != 0 && self.keys[i] == key) {
-            self.stamps[i] = self.clock;
+        let (i, change) = self.select(&key, bound);
+        self.commit(i, key, change);
+        (i, change)
+    }
+
+    /// Selecting a victim does not promise that its replacement reached
+    /// a command buffer. Encoders that can roll back commit after success.
+    fn select(&self, key: &[u32; N], bound: &[Option<usize>]) -> (usize, Option<bool>) {
+        if let Some(i) = (0..CACHE).find(|&i| self.live >> i & 1 != 0 && &self.keys[i] == key) {
             return (i, None);
         }
+        let now = self.clock.wrapping_add(1);
         let i = (0..CACHE)
             .find(|&i| self.live >> i & 1 == 0)
             .unwrap_or_else(|| {
                 (0..CACHE)
                     .filter(|&i| !bound.contains(&Some(i)))
-                    .max_by_key(|&i| self.clock.wrapping_sub(self.stamps[i]))
+                    .max_by_key(|&i| now.wrapping_sub(self.stamps[i]))
                     .unwrap()
             });
         let evict = self.live >> i & 1 != 0;
-        self.keys[i] = key;
-        self.stamps[i] = self.clock;
-        self.live |= 1 << i;
         (i, Some(evict))
+    }
+
+    fn commit(&mut self, i: usize, key: [u32; N], change: Option<bool>) {
+        self.clock = self.clock.wrapping_add(1);
+        self.stamps[i] = self.clock;
+        if change.is_some() {
+            self.keys[i] = key;
+            self.live |= 1 << i;
+        }
     }
 }
 
@@ -707,12 +779,16 @@ struct Bound {
 pub enum CopyTarget {
     Surface(usize, u32, u32),
     Texture(usize),
+    ExistingTexture(usize),
 }
 
 /// Mirrors the host bindings of the private sub-context. It stays valid
 /// across packets and clients until the device is reset.
 #[derive(Default)]
 pub struct Encoder {
+    stream_layout: bool,
+    resident_programs: u8,
+    pull_programs: u8,
     started: bool,
     mip_programs: bool,
     directional_program: bool,
@@ -792,6 +868,9 @@ impl Encoder {
     /// Enter the sub-context and select the surface for following draws.
     pub fn begin(&mut self, out: &mut Out<'_>, slot: usize, width: u32, height: u32) -> Option<()> {
         Self::enter(out)?;
+        // A previous pass may have sampled this image. Unbind before
+        // making it writable again, including when it occupied unit one.
+        self.unbind_view(out, TEXTURES + slot)?;
         if self.bound.surface != Some((slot, width, height)) {
             out.packet(
                 5,
@@ -818,6 +897,7 @@ impl Encoder {
         out: &mut Out<'_>,
         slot: usize,
         kind: f::DepthFormat,
+        sampleable: bool,
     ) -> Option<()> {
         for depth in [false, true] {
             let format = surface_format(depth, kind);
@@ -832,10 +912,21 @@ impl Encoder {
                 ],
             )?;
         }
+        if sampleable {
+            Self::image_view(out, TEXTURES + slot, surface_resource(slot, false), 1, BGRA)?;
+        }
         Some(())
     }
 
-    pub fn release_surface(&mut self, out: &mut Out<'_>, slot: usize) -> Option<()> {
+    pub fn release_surface(
+        &mut self,
+        out: &mut Out<'_>,
+        slot: usize,
+        sampleable: bool,
+    ) -> Option<()> {
+        if sampleable {
+            self.release_view(out, TEXTURES + slot)?;
+        }
         if self.bound.surface.is_some_and(|s| s.0 == slot) {
             out.packet(5, 0, &[0, 0])?;
             self.bound.surface = None;
@@ -855,17 +946,20 @@ impl Encoder {
     }
 
     fn typed_view(out: &mut Out<'_>, slot: usize, levels: u32, format: u32) -> Option<()> {
+        Self::image_view(out, slot, texture_resource(slot), levels, format)
+    }
+
+    fn image_view(
+        out: &mut Out<'_>,
+        slot: usize,
+        resource: u32,
+        levels: u32,
+        format: u32,
+    ) -> Option<()> {
         let xyzw = 1 << 3 | 2 << 6 | 3 << 9;
         out.create(
             6,
-            &[
-                view(slot),
-                texture_resource(slot),
-                format,
-                0,
-                (levels - 1) << 8,
-                xyzw,
-            ],
+            &[view(slot), resource, format, 0, (levels - 1) << 8, xyzw],
         )
     }
 
@@ -883,7 +977,9 @@ impl Encoder {
             CopyTarget::Surface(slot, u, v) if slot < SURFACES && slot != source => {
                 (surface_resource(slot, false), u, v)
             }
-            CopyTarget::Texture(slot) if slot < TEXTURES => (texture_resource(slot), 0, 0),
+            CopyTarget::Texture(slot) | CopyTarget::ExistingTexture(slot) if slot < TEXTURES => {
+                (texture_resource(slot), 0, 0)
+            }
             _ => return None,
         };
         let src = surface_resource(source, false);
@@ -895,6 +991,11 @@ impl Encoder {
     }
 
     pub fn release_view(&mut self, out: &mut Out<'_>, slot: usize) -> Option<()> {
+        self.unbind_view(out, slot)?;
+        out.destroy(6, view(slot))
+    }
+
+    fn unbind_view(&mut self, out: &mut Out<'_>, slot: usize) -> Option<()> {
         if let Some((first, second)) = self.bound.views
             && (slot == first || second == Some(slot))
         {
@@ -903,7 +1004,7 @@ impl Encoder {
             out.packet(10, 0, &[1, 0, 0, 0][..3 + usize::from(second.is_some())])?;
             self.bound.views = None;
         }
-        out.destroy(6, view(slot))
+        Some(())
     }
 
     pub fn upload(
@@ -990,7 +1091,7 @@ impl Encoder {
                 if s.flags & f::FILTER_UNORM8 != 0 {
                     self.filter_program(out, s.combine())?;
                 }
-                self.state(out, &s, views)?;
+                self.state(out, &s, views, 0)?;
                 Some(0)
             }
             Command::Clear {
@@ -1015,6 +1116,7 @@ impl Encoder {
         out: &mut Out<'_>,
         s: &State,
         views: Option<(usize, Option<usize>)>,
+        cull: u32,
     ) -> Option<()> {
         let linear_mip = |word: u32| word >> f::MIP_SHIFT & 3 == f::MIP_LINEAR;
         let pair = f::texture_pair(s.combine());
@@ -1084,11 +1186,11 @@ impl Encoder {
             out.packet(13, 0, &[refs])?;
             self.bound.stencil_ref = Some(refs);
         }
-        // Depth clip and half-integer pixel centers, as in GL. The CPU has
-        // already culled, so both faces fill.
+        // Depth clip and half-integer pixel centers. Only resident
+        // positions can reach the device without CPU face selection.
         let scissor = s.flags & f::SCISSOR != 0;
         let offset = s.flags & f::OFFSET != 0;
-        let r0 = 2 | 1 << 29 | u32::from(scissor) << 14 | u32::from(offset) << 20;
+        let r0 = 2 | 1 << 29 | cull << 8 | u32::from(scissor) << 14 | u32::from(offset) << 20;
         let [factor, units] = if offset { s.offset } else { [0; 2] };
         let (i, create) = self.rs.lookup([r0, units, factor], &[self.bound.rs]);
         if let Some(evict) = create {
@@ -1297,6 +1399,152 @@ impl Encoder {
         Some(i)
     }
 
+    fn stream_cull(clip: StreamClip) -> u32 {
+        // The shader reverses Y for this top-down framebuffer. With
+        // FRONT_CCW clear the default D3D winding is PIPE_FACE_FRONT.
+        match clip {
+            StreamClip::D3dCullClockwise => 1,
+            StreamClip::D3dCullCounterclockwise => 2,
+            _ => 0,
+        }
+    }
+
+    /// Fetch all inputs in the vertex shader. No application address,
+    /// element array or vertex payload occurs in this packet.
+    pub fn pull_vertices(
+        &mut self,
+        out: &mut Out<'_>,
+        state: &State,
+        fetch: &compute::stream::VertexFetch,
+    ) -> Option<()> {
+        let combine = if fetch.texture.is_some() {
+            f::COMBINE_REPLACE
+        } else {
+            f::COMBINE_COLOR
+        };
+        if state.combine() != combine || out.remaining() < STATE_BUDGET + 1536 {
+            return None;
+        }
+        if state.flags & f::FILTER_UNORM8 != 0 {
+            self.filter_program(out, combine)?;
+        }
+        let views = fetch.texture.map(|slot| (slot, None));
+        self.state(out, state, views, Self::stream_cull(fetch.clip))?;
+        let variant = fetch.program();
+        let bit = 1 << variant;
+        fetch.bind(out, VS_PULL + variant as u32, self.pull_programs & bit == 0)?;
+        self.pull_programs |= bit;
+        // A vertex-id-only program consumes no attributes. Bind a
+        // constant-stride-zero source for the ordinary vertex layout
+        // so no previous draw's buffer offsets survive this one.
+        out.bind(5, VE)?;
+        out.packet(6, 0, &[0, 0, VBO])?;
+        let n = fetch.count;
+        out.packet(8, 0, &[0, n, 4, 0, 1, 0, 0, 0, 0, 0, n - 1, 0])?;
+        out.packet(34, 0, &[0, 0, 0, 0, 0])?;
+        out.packet(31, 0, &[VS, 0])?;
+        self.bound.color = f::VertexColor::Unorm8;
+        self.bound.directional = false;
+        self.vertices += u64::from(n);
+        self.draws += 1;
+        Some(())
+    }
+
+    /// Inline positions retain the existing projected-vertex path. A
+    /// resident draw transfers only the two referenced ranges on-device.
+    pub fn stream_colors(
+        &mut self,
+        out: &mut Out<'_>,
+        state: &State,
+        positions: Positions<'_>,
+        colors: &compute::stream::Colors,
+    ) -> Option<()> {
+        let n = colors.count;
+        let (stride, cull) = match &positions {
+            Positions::Inline(data) if data.len() == n as usize * 4 => (16, 0),
+            Positions::Resident(range, clip) if range.count == n => (32, Self::stream_cull(*clip)),
+            _ => return None,
+        };
+        if state.combine() != f::COMBINE_COLOR || out.remaining() < STATE_BUDGET {
+            return None;
+        }
+        self.state(out, state, None, cull)?;
+        let bytes = n * stride;
+        let rgba_bytes = n * 8;
+        if self.vbo + bytes + rgba_bytes > VBO_BYTES {
+            self.vbo = 0;
+        }
+        // VirGL requires distinct shader-buffer and vertex-buffer bind flags.
+        let copy = |out: &mut Out<'_>, dst, [step, offset, buffer]: [u32; 3]| {
+            out.packet(
+                17,
+                0,
+                &[VBO, 0, dst, 0, 0, buffer, 0, offset, 0, 0, step * n, 1, 1],
+            )
+        };
+        let (layout, shader) = match positions {
+            Positions::Inline(data) => {
+                if !self.stream_layout {
+                    out.create(
+                        5,
+                        &[VE_STREAM, 0, 0, 0, FLOAT4, 0, 0, 1, RGBA, 0, 0, 0, FLOAT4],
+                    )?;
+                    self.stream_layout = true;
+                }
+                out.inline_write(VBO, 0, [self.vbo, 0, bytes, 1], 0, data)?;
+                (VE_STREAM, VS)
+            }
+            Positions::Resident(range, clip) => {
+                if self.resident_programs == 0 {
+                    out.create(
+                        5,
+                        &[
+                            VE_RESIDENT,
+                            0,
+                            0,
+                            0,
+                            FLOAT4,
+                            16,
+                            0,
+                            0,
+                            FLOAT4,
+                            0,
+                            0,
+                            1,
+                            RGBA,
+                        ],
+                    )?;
+                }
+                let index = usize::from(clip != StreamClip::Gl);
+                let shader = VS_RESIDENT + index as u32;
+                if self.resident_programs & (1 << index) == 0 {
+                    out.shader(shader, 0, RESIDENT_VS[index])?;
+                    self.resident_programs |= 1 << index;
+                }
+                copy(out, self.vbo, range.binding())?;
+                (VE_RESIDENT, shader)
+            }
+        };
+        if self.bound.directional || shader != VS {
+            out.packet(31, 0, &[shader, 0])?;
+            self.bound.directional = false;
+        }
+        let rgba = self.vbo + bytes;
+        copy(out, rgba, colors.binding())?;
+        out.bind(5, layout)?;
+        out.packet(6, 0, &[stride, self.vbo, VBO, 8, rgba, VBO])?;
+        out.packet(8, 0, &[0, n, 4, 0, 1, 0, 0, 0, 0, 0, n - 1, 0])?;
+        out.bind(5, VE)?;
+        if shader != VS {
+            out.packet(31, 0, &[VS, 0])?;
+        }
+        self.bound.color = f::VertexColor::Unorm8;
+        self.vbo += bytes + rgba_bytes;
+        self.vertices += u64::from(n);
+        self.draws += 1;
+        Some(())
+    }
+
     fn triangles(
         &mut self,
         out: &mut Out<'_>,
@@ -1380,7 +1628,12 @@ pub enum Control {
     Link(u32),
     Unlink(u32),
     Free(u32),
-    /// Whole level-zero plane with tightly packed rows.
+    ReadBuffer {
+        id: u32,
+        start: u32,
+        bytes: u32,
+    },
+    /// Tightly packed level-zero plane or a prefix of a byte buffer.
     Transfer {
         id: u32,
         width: u32,
@@ -1453,6 +1706,11 @@ impl Control {
             Self::Link(id) => (0x202, 1, &[id, 0]),
             Self::Unlink(id) => (0x203, 1, &[id, 0]),
             Self::Free(id) => (0x102, 0, &[id, 0]),
+            Self::ReadBuffer { id, start, bytes } => {
+                // Keep each immutable range at its own backing offset.
+                // A later read must not clobber another sleeping reader.
+                (0x206, 1, &[start, 0, 0, bytes, 1, 1, start, 0, id, 0, 0, 0])
+            }
             Self::Transfer {
                 id,
                 width,
@@ -1503,16 +1761,217 @@ mod tests {
         }
     }
 
-    fn find(words: &[u32], header: u32) -> Option<&[u32]> {
-        let mut at = 0;
-        while at < words.len() {
-            let n = (words[at] >> 16) as usize;
-            if words[at] & 0xffff == header & 0xffff {
-                return Some(&words[at + 1..at + 1 + n]);
+    fn packets(mut words: &[u32], header: u32) -> impl Iterator<Item = &[u32]> {
+        core::iter::from_fn(move || {
+            while let Some((&tag, tail)) = words.split_first() {
+                let (body, next) = tail.split_at((tag >> 16) as usize);
+                words = next;
+                if tag & 0xffff == header & 0xffff {
+                    return Some(body);
+                }
             }
-            at += 1 + n;
+            None
+        })
+    }
+
+    fn find(words: &[u32], header: u32) -> Option<&[u32]> {
+        packets(words, header).next()
+    }
+
+    #[test]
+    fn indexed_fetch_checks_elements_and_binds_storage_without_copies() {
+        use compute::stream::{Job, Source, Streams};
+        let mut streams = Streams::default();
+        let mut ops = [[0; 2]; 8];
+        ops[0] = [30, 1];
+        let mut create = |owner, count| {
+            streams
+                .reserve(
+                    owner,
+                    &Job {
+                        count,
+                        patch: None,
+                        mask: None,
+                        second: None,
+                        first: None,
+                        source: 0,
+                        ops,
+                    },
+                )
+                .unwrap()
+                .id
+        };
+        let c = create(1, 5);
+        let p = create(1, 18);
+        let i = create(1, 4);
+        let other = create(2, 8);
+        let clip = StreamClip::D3d as u32;
+        let source = |id, start, width| Source::decode(&[p, 2, clip, id, start, width]);
+        assert!(source(i, 0, 1).is_none());
+        assert!(Source::decode(&[p, 2, clip, i, 0]).is_none());
+        let fetch = |src| streams.vertex_fetch(1, c, 1, 6, src, None);
+        let good = source(i, 2, 2).unwrap();
+        assert!(fetch(source(other, 0, 2).unwrap()).is_none());
+        assert!(fetch(source(i, u32::MAX, 2).unwrap()).is_none());
+        assert!(fetch(source(i, 3, 2).unwrap()).is_none());
+        assert!(fetch(source(i, 0, 4).unwrap()).is_none());
+        assert!(fetch(Source { id: other, ..good }).is_none());
+        assert!(
+            fetch(Source {
+                first_word: 15,
+                ..good
+            })
+            .is_none()
+        );
+        assert!(
+            fetch(Source {
+                indices: None,
+                ..good
+            })
+            .is_none()
+        );
+        let bounded = |pos, attr| Source::decode(&[p, 2, clip, i, 2, 2, pos, attr]).unwrap();
+        assert!(fetch(bounded(19, 4)).is_none());
+        assert!(fetch(bounded(14, 6)).is_none());
+        assert!(fetch(bounded(5, 3)).is_none());
+        assert!(fetch(bounded(14, 1)).is_none());
+        assert!(Source::decode(&[p, 2, clip, i, 2, 2, 14]).is_none());
+        let mut scratch = [0; 2048];
+        let mut out = Out::new(&mut scratch);
+        Encoder::default()
+            .pull_vertices(&mut out, &state(0, 0), &fetch(bounded(14, 3)).unwrap())
+            .unwrap();
+        let data = packets(out.words(), 12).find(|v| v[0] == 0).unwrap();
+        assert_eq!((data[3], data[5]), (3, 2));
+        let indexed = fetch(good).unwrap();
+        let mut encoder = Encoder::default();
+        let mut scratch = [0; 2048];
+        for first in [true, false] {
+            let mut out = Out::new(&mut scratch);
+            encoder
+                .pull_vertices(&mut out, &state(0, 0), &indexed)
+                .unwrap();
+            let words = out.words();
+            assert!(find(words, 9).is_none() && find(words, 17).is_none());
+            assert_eq!(find(words, 1 | 4 << 8).is_some(), first);
+            let constants = packets(words, 12).find(|v| v[0] == 0).unwrap();
+            assert_eq!((constants[3], constants[5]), (4, 4));
+            assert_eq!(&constants[7..], [2, 1, 65535]);
+            assert_eq!(find(words, 8).unwrap()[1], 6);
+            assert_eq!(packets(words, 34).last().unwrap(), [0; 5]);
+            assert_eq!(packets(words, 31).last().unwrap(), [VS, 0]);
+            assert_eq!(encoder.vbo, 0);
         }
-        None
+        let wide = streams
+            .vertex_fetch(1, c, 1, 3, source(i, 1, 4).unwrap(), None)
+            .unwrap();
+        let mut out = Out::new(&mut scratch);
+        encoder
+            .pull_vertices(&mut out, &state(0, 0), &wide)
+            .unwrap();
+        assert_eq!(&find(out.words(), 12).unwrap()[7..], [1, 0, u32::MAX]);
+        assert!(streams.vertex_fetch(1, c, 4, 6, good, Some(7)).is_none());
+        let uv = streams.vertex_fetch(1, c, 1, 6, good, Some(7)).unwrap();
+        let mut out = Out::new(&mut scratch);
+        assert!(encoder.pull_vertices(&mut out, &state(0, 0), &uv).is_none());
+        let mut textured = state(f::COMBINE_REPLACE << f::COMBINE_SHIFT, 0);
+        textured.texture = 42;
+        encoder.pull_vertices(&mut out, &textured, &uv).unwrap();
+        let words = out.words();
+        assert_eq!(find(words, 12).unwrap()[5], 2);
+        assert!(find(words, 9).is_none() && find(words, 17).is_none());
+        assert!(words.contains(&view(7)));
+        streams.release(1, i).unwrap();
+        assert!(streams.vertex_fetch(1, c, 1, 6, good, None).is_none());
+        assert!(streams.vertex_fetch(1, c, 1, 6, good, Some(7)).is_none());
+    }
+
+    #[test]
+    fn resident_vertices_copy_only_referenced_words_and_restore_layout() {
+        use compute::stream::{Job, Streams};
+        let mut streams = Streams::default();
+        let mut ops = [[0; 2]; 8];
+        ops[0] = [30, 1];
+        let job = Job {
+            patch: None,
+            mask: None,
+            second: None,
+            first: None,
+            count: 48,
+            source: 0,
+            ops,
+        };
+        let id = streams.reserve(9, &job).unwrap().id;
+        let colors = streams.colors(9, id, 42, 6).unwrap();
+        let mut encoder = Encoder::default();
+        let mut scratch = [0; 2048];
+        for (clip, face) in [
+            (StreamClip::D3dCullClockwise, 1),
+            (StreamClip::D3dCullCounterclockwise, 2),
+            (StreamClip::Gl, 0),
+        ] {
+            let mut out = Out::new(&mut scratch);
+            let range = streams.positions(9, id, 4, 6).unwrap();
+            let base = encoder.vbo;
+            encoder
+                .stream_colors(
+                    &mut out,
+                    &state(0, 0),
+                    Positions::Resident(range, clip),
+                    &colors,
+                )
+                .unwrap();
+            let words = out.words();
+            assert!(find(words, 9).is_none());
+            assert_eq!(find(words, 1 | 2 << 8).unwrap()[1] >> 8 & 3, face);
+            let mut copies = packets(words, 17);
+            let a = copies.next().unwrap();
+            assert_eq!((a[2], a[7], a[10]), (base, 32, 192));
+            let b = copies.next().unwrap();
+            assert_eq!((b[2], b[7], b[10]), (base + 192, 336, 48));
+            assert!(copies.next().is_none());
+            assert_eq!(find(words, 6).unwrap(), [32, base, VBO, 8, base + 192, VBO]);
+            assert_eq!(packets(words, 2 | 5 << 8).last().unwrap(), [VE]);
+            assert_eq!(packets(words, 31).last().unwrap(), [VS, 0]);
+            assert_eq!(encoder.vbo, base + 240);
+        }
+    }
+
+    #[test]
+    fn surface_view_borrows_color_storage_and_unbinds_before_write_or_destroy() {
+        let mut e = Encoder::default();
+        let mut words = vec![0; 4096];
+        let mut out = Out::new(&mut words);
+        let slot = 2;
+        let sample = TEXTURES + slot;
+        e.create_surface(&mut out, slot, f::DepthFormat::Float32, true)
+            .unwrap();
+        let created = find(out.words(), 1 | 6 << 8).unwrap();
+        assert_eq!(
+            &created[..5],
+            &[view(sample), surface_resource(slot, false), BGRA, 0, 0]
+        );
+        e.begin(&mut out, 1, 64, 48).unwrap();
+        let s = state(f::COMBINE_REPLACE << f::COMBINE_SHIFT, 0);
+        e.command(&mut out, &Command::State(s), Some((sample, None)))
+            .unwrap();
+        assert_eq!(find(out.words(), 10).unwrap(), [1, 0, view(sample)]);
+        let at = out.used();
+        e.begin(&mut out, slot, 64, 48).unwrap();
+        let switch = &out.words()[at..];
+        assert_eq!(find(switch, 10).unwrap(), [1, 0, 0]);
+        assert_eq!(switch[2] & 0xffff, 10);
+        assert_eq!(switch[6] & 0xffff, 5);
+        assert_eq!(e.bound.views, None);
+        e.begin(&mut out, 1, 64, 48).unwrap();
+        e.bound.views = Some((0, Some(sample)));
+        let at = out.used();
+        e.release_surface(&mut out, slot, true).unwrap();
+        let release = &out.words()[at..];
+        assert_eq!(find(release, 10).unwrap(), [1, 0, 0, 0]);
+        assert_eq!(find(release, 3 | 6 << 8).unwrap(), [view(sample)]);
+        assert_eq!(e.bound.views, None);
+        assert!(find(out.words(), 17).is_none());
     }
 
     #[test]
@@ -1526,6 +1985,7 @@ mod tests {
             CopyTarget::Surface(3, 0, 0),
             CopyTarget::Surface(SURFACES, 0, 0),
             CopyTarget::Texture(TEXTURES),
+            CopyTarget::ExistingTexture(TEXTURES),
         ] {
             assert!(Encoder::copy_color(&mut out, 3, rect, bad).is_none());
         }
@@ -1550,6 +2010,10 @@ mod tests {
             &find(out.words(), 1 | 6 << 8).unwrap()[..5],
             &[view(3), tex, BGRA, 0, 0]
         );
+        let mut out = Out::new(&mut words);
+        Encoder::copy_color(&mut out, 3, rect, CopyTarget::ExistingTexture(3)).unwrap();
+        assert_eq!(find(out.words(), 17).unwrap()[0], tex);
+        assert!(find(out.words(), 1 | 6 << 8).is_none());
     }
 
     #[test]
@@ -1616,7 +2080,7 @@ mod tests {
         let mut e = Encoder::default();
         let mut words = vec![0; 4096];
         let mut out = Out::new(&mut words);
-        e.create_surface(&mut out, 2, f::DepthFormat::Unorm24Stencil8)
+        e.create_surface(&mut out, 2, f::DepthFormat::Unorm24Stencil8, false)
             .unwrap();
         assert_eq!(out.words()[9], 20);
         e.begin(&mut out, 2, 64, 48).unwrap();
@@ -2410,6 +2874,36 @@ mod tests {
         assert_eq!(find(restore.words(), 12), None);
         assert_eq!(e.vertices, 9);
         assert_eq!(e.draws, 3);
+    }
+
+    #[test]
+    fn inline_present_matches_a_standalone_blit_after_leaving_the_frame_context() {
+        use super::super::{CursorCache, Op, Region};
+        let screen = Region::full(1024, 768);
+        let dst = Region {
+            x: 8,
+            y: 7,
+            width: 64,
+            height: 48,
+        };
+        let mut packet = [0; 512];
+        let n = Op::PublishFrame(2, dst, screen, None)
+            .encode(1, &mut packet)
+            .unwrap();
+        let mut words = [0; 512];
+        let mut out = Out::new(&mut words);
+        Encoder::enter(&mut out).unwrap();
+        Encoder::default().end(&mut out).unwrap();
+        let offset = out.used();
+        out.present(2, dst, screen, None, &mut CursorCache::default())
+            .unwrap();
+        assert_eq!(&out.words()[offset..], &packet[8..n]);
+        let before = out.used();
+        assert!(
+            out.present(SURFACES, dst, screen, None, &mut CursorCache::default())
+                .is_none()
+        );
+        assert_eq!(out.used(), before);
     }
 
     #[test]

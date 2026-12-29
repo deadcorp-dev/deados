@@ -313,6 +313,7 @@ impl Surface {
     pub(crate) fn discard_if_overwritten(&mut self, c: &Context, cmd: Command) {
         if matches!(cmd, Command::Clear(0x4100))
             && c.primitive == 0
+            && !c.queries.discard_render()
             && c.recording.is_none()
             && c.targets.draw == 0
             && c.flags & (crate::state::DISCARD | crate::state::SCISSOR) == 0
@@ -385,6 +386,7 @@ impl Surface {
             || c.primitive != 0
             || c.programs.active().is_some()
             || c.queries.samples_active()
+            || c.queries.discard_render()
             || c.flags
                 & !(CULL
                     | DEPTH

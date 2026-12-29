@@ -26,7 +26,8 @@ const _: () = assert!(size_of::<Block>() == 64);
 
 #[derive(Default)]
 pub(super) struct Store {
-    blocks: Vec<Block>,
+    blocks: Vec<core::cell::UnsafeCell<Block>>,
+    pub(super) pending: core::cell::Cell<Option<crate::stream::Stream>>,
     len: usize,
 }
 
@@ -45,19 +46,53 @@ impl Store {
         self.blocks
             .try_reserve_exact(n.saturating_sub(self.blocks.len()))
             .map_err(|_| OUT_OF_MEMORY)?;
-        self.blocks.resize(n, Block([0; 64]));
+        self.pending.take();
+        self.blocks
+            .resize_with(n, || core::cell::UnsafeCell::new(Block([0; 64])));
         self.len = len;
         Ok(())
     }
 
+    pub(super) fn stream_input<'a>(
+        &'a self,
+        resident: Option<&'a crate::stream::Stream>,
+        first: usize,
+        len: usize,
+    ) -> crate::stream::Input<'a> {
+        if let Some(stream) = resident {
+            return crate::stream::Input::Resident(stream, first);
+        }
+        let bytes = self.get(first * 4..(first + len) * 4).unwrap();
+        // SAFETY: the checked range starts on a word boundary within a
+        // 64-byte aligned block. All u32 bit patterns are valid.
+        crate::stream::Input::Host(unsafe { slice::from_raw_parts(bytes.as_ptr().cast(), len) })
+    }
+
     pub(super) fn as_mut_ptr(&mut self) -> *mut u8 {
+        self.resolve();
         self.blocks.as_mut_ptr().cast()
+    }
+
+    fn resolve(&self) {
+        if let Some(stream) = self.pending.take() {
+            // SAFETY: only exclusive access to an unmapped store can
+            // install a job. No CPU slice or mapping is exposed before
+            // this first access takes it. Blocks are 64-byte aligned.
+            let dst = unsafe {
+                slice::from_raw_parts_mut(
+                    self.blocks.as_ptr().cast_mut().cast::<u32>(),
+                    self.len / 4,
+                )
+            };
+            stream.resolve(dst);
+        }
     }
 
     // The Vec never moves its allocation during a mapping. All subranges
     // derive directly from its raw pointer. In particular a write must
     // not borrow unrelated bytes which a persistent client may be using.
     pub(super) fn get(&self, range: Range<usize>) -> Option<&[u8]> {
+        self.resolve();
         if range.start > range.end || range.end > self.len {
             return None;
         }
@@ -137,10 +172,9 @@ impl Context {
         if !self.outside() {
             return;
         }
-        // OpenGL 4.6 section 7.13. Bit 4 is reserved. The GPU consumes
-        // copied vertices and textures. No pending packet borrows buffer
-        // memory. Pixel pack and transform feedback writes execute on the
-        // CPU, so this orders them without waiting for unrelated draws.
+        // OpenGL 4.6 section 7.13. Bit 4 is reserved. The device queue
+        // orders storage, vertex and image consumers with GPU barriers.
+        // CPU access resolves pending writes at the point of use.
         if flags != u32::MAX && flags & !0xffef != 0 {
             return self.error(INVALID_VALUE);
         }
@@ -221,6 +255,32 @@ impl Context {
             let range = super::mapping::checked_range(start, size, b.bytes.len())?;
             if b.busy() || b.immutable && b.flags & DYNAMIC == 0 {
                 return Err(INVALID_OPERATION);
+            }
+            if range.is_empty() {
+                return Ok(fill(&mut []));
+            }
+            if range.len() == b.bytes.len() {
+                b.bytes.pending.take();
+            } else if range.start % 4 == 0
+                && range.len() % 4 == 0
+                && let Some(src) = b.bytes.pending.take()
+            {
+                let mut bytes = Vec::new();
+                if bytes.try_reserve_exact(range.len()).is_ok() {
+                    bytes.resize(range.len(), 0);
+                    fill(&mut bytes);
+                    let data = alloc::sync::Arc::new(bytes);
+                    if let Some(next) = src.patch(0, src.words(), range.start / 4, data.clone()) {
+                        b.bytes.pending.set(Some(next));
+                    } else {
+                        // fill may be called only once. Materialize the old
+                        // generation before applying the captured bytes.
+                        b.bytes.pending.set(Some(src));
+                        b.bytes.get_mut(range).unwrap().copy_from_slice(&data);
+                    }
+                    return Ok(());
+                }
+                b.bytes.pending.set(Some(src));
             }
             Ok(fill(b.bytes.get_mut(range).unwrap()))
         });

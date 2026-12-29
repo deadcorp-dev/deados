@@ -32,7 +32,7 @@ impl Context {
             return Ok(None);
         }
         let source = s
-            .window_snapshot(origin, image.size)
+            .window_source(origin, image.size, true)
             .map_err(|_| INVALID_OPERATION)?;
         Ok(source.and_then(|(api, src)| Capture::new(api, src, image.size)))
     }
@@ -56,7 +56,10 @@ impl Context {
             return self.error(INVALID_ENUM);
         };
         let n = level as usize;
-        if !valid_extent(n, [w, h], border) || slot.target == TEXTURE_1D && h != 1 {
+        if !valid_extent(n, [w, h], border)
+            || slot.target == TEXTURE_RECTANGLE && n != 0
+            || slot.target == TEXTURE_1D && h != 1
+        {
             return self.error(INVALID_VALUE);
         }
         if self.textures.object(slot).immutable {
@@ -113,7 +116,10 @@ impl Context {
         let Some(slot) = self.ordinary_slot(target) else {
             return;
         };
-        if level as usize >= LEVELS || offset.iter().chain(&size).any(|&v| v < 0) {
+        if level as usize >= LEVELS
+            || slot.target == TEXTURE_RECTANGLE && level != 0
+            || offset.iter().chain(&size).any(|&v| v < 0)
+        {
             return self.error(INVALID_VALUE);
         }
         let Some(image) = self.textures.object(slot).level(level as usize) else {
@@ -130,9 +136,9 @@ impl Context {
             && self.state.read != 0
             && let Some(copy) = image.capture.as_ref().filter(|c| c.writable())
         {
-            // Snapshot submits all users of the old view before changing
-            // this surface. Invalidate the view only after recording succeeds.
-            match s.window_snapshot(origin, dims) {
+            // Switching targets submits earlier users before the patch.
+            // Invalidate cached texture copies only after recording succeeds.
+            match s.window_source(origin, dims, true) {
                 Ok(Some((_, src))) => {
                     if copy.draw(src, image.size, offset.map(|n| n as usize), dims) {
                         self.textures.edit(slot);

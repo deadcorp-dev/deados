@@ -368,5 +368,5 @@ pub(super) static CHAIN_TABLE: [Method; 18] = [
     Method(unsupported2 as _),     // ResizeTarget
     Method(reject2 as _),          // GetContainingOutput
     Method(unsupported2 as _),     // GetFrameStatistics
-    Method(unsupported2 as _),     // GetLastPresentCount
+    Method(present_count as _),    // GetLastPresentCount
 ];

@@ -74,8 +74,15 @@ impl<'a> Multiple<'a> {
         let mut colors = Vec::new();
         let mut slots = active_registers(self.slots).peekable();
         while let Some(i) = slots.next() {
-            let mut surface =
-                frame::Frame::new(r, Some(i), self.planes, &mut [None, None], self.stats)?;
+            let mut surface = frame::Frame::new(
+                r,
+                Some(i),
+                self.planes,
+                &mut [None, None],
+                self.stats,
+                None,
+                None,
+            )?;
             for (v, screen) in &self.triangles {
                 if !surface.push(r, v, *screen) {
                     return None;

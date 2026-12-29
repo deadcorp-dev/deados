@@ -81,6 +81,9 @@ impl Context {
         if size.iter().any(|&v| v < 0) {
             return self.submit(s, Command::ListError(INVALID_VALUE));
         }
+        if self.recording.is_none() && self.queries.discard_render() {
+            return;
+        }
         let Some(image) = Image::capture(size.map(|v| v as usize), fetch) else {
             return self.image_oom();
         };
@@ -98,7 +101,7 @@ impl Context {
             0x84f9 => Access::ReadPacked,
             _ => return self.error(INVALID_ENUM),
         };
-        if !self.raster.valid || w == 0 || h == 0 {
+        if self.queries.discard_render() || !self.raster.valid || w == 0 || h == 0 {
             return;
         }
         let size = [w as usize, h as usize];
@@ -178,7 +181,7 @@ impl Context {
     }
 
     fn draw_image(&mut self, s: &mut Surface, image: &mut Image) {
-        if !self.outside() || !self.raster.valid {
+        if !self.outside() || self.queries.discard_render() || !self.raster.valid {
             return;
         }
         let empty = match image {

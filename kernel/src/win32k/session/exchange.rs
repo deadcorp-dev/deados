@@ -30,6 +30,8 @@ impl Default for Scene {
 pub struct Frame {
     pub(super) full: bool,
     pub(super) damage: Damage,
+    split: bool,
+    protected: Option<crate::graphics::virtio::Region>,
     leases: [Option<(u32, u32)>; WINDOWS],
     fence: u64,
 }
@@ -39,6 +41,8 @@ impl Default for Frame {
         Self {
             full: false,
             damage: Damage::default(),
+            split: false,
+            protected: None,
             leases: [None; WINDOWS],
             fence: 0,
         }
@@ -104,6 +108,13 @@ impl Scene {
         words
     }
 
+    /// Keep disjoint desktop updates on either side of a direct front.
+    /// The display collapses one frame into one transfer box, so submit
+    /// separate rectangles when the combined box would overwrite it.
+    pub fn protect(&mut self, region: crate::graphics::virtio::Region) -> bool {
+        self.frame.protect(region)
+    }
+
     pub fn frame(&self) -> &Frame {
         &self.frame
     }
@@ -112,6 +123,38 @@ impl Scene {
 impl Frame {
     pub fn fence(&self) -> u64 {
         self.fence
+    }
+
+    /// Only the exact retained rectangle checked before scene export
+    /// can be replaced while this publication is outstanding.
+    pub fn protects(&self, region: crate::graphics::virtio::Region) -> bool {
+        self.protected == Some(region)
+    }
+
+    fn protect(&mut self, region: crate::graphics::virtio::Region) -> bool {
+        self.protected = None;
+        let outside = |r: Rect| {
+            i64::from(r.right) <= i64::from(region.x)
+                || i64::from(r.bottom) <= i64::from(region.y)
+                || i64::from(r.left) >= i64::from(region.x) + i64::from(region.width)
+                || i64::from(r.top) >= i64::from(region.y) + i64::from(region.height)
+        };
+        let rects = self.damage.rectangles();
+        if self.full || !rects.iter().copied().all(outside) {
+            return false;
+        }
+        self.protected = Some(region);
+        self.split = rects
+            .iter()
+            .copied()
+            .reduce(|a, b| Rect {
+                left: a.left.min(b.left),
+                top: a.top.min(b.top),
+                right: a.right.max(b.right),
+                bottom: a.bottom.max(b.bottom),
+            })
+            .is_some_and(|r| !outside(r));
+        true
     }
 
     pub fn output_words(&self) -> usize {
@@ -136,6 +179,122 @@ mod tests {
             Some(0)
         }
         fn write(&mut self, _: u32, _: u32, _: u32) {}
+    }
+
+    #[test]
+    fn disjoint_composition_checks_the_combined_transfer_extent() {
+        let client = crate::graphics::virtio::Region {
+            x: 20,
+            y: 30,
+            width: 40,
+            height: 20,
+        };
+        let mut frame = Frame::default();
+        assert!(frame.protect(client));
+        let left = Rect {
+            left: 0,
+            top: 35,
+            right: 20,
+            bottom: 40,
+        };
+        frame.damage.add(left);
+        assert!(frame.protect(client));
+        assert!(!frame.split);
+        frame.damage.add(Rect {
+            left: 60,
+            right: 70,
+            ..left
+        });
+        assert!(frame.protect(client));
+        assert!(frame.split);
+        assert!(frame.protects(client));
+        let shifted = crate::graphics::virtio::Region { x: 21, ..client };
+        assert!(!frame.protects(shifted));
+        assert!(!frame.protect(shifted));
+        assert!(!frame.protects(client));
+        let mut frame = Frame::default();
+        frame.damage.add(Rect { right: 21, ..left });
+        assert!(!frame.protect(client));
+        assert!(
+            !Frame {
+                full: true,
+                ..Frame::default()
+            }
+            .protect(client)
+        );
+    }
+
+    #[test]
+    fn pending_swap_preserves_damage_and_requires_unchanged_footprints() {
+        session(|gui| {
+            let client = window(gui, 1, 20);
+            let other = window(gui, 2, 155);
+            gui.show(1, client, 5).unwrap();
+            gui.show(2, other, 5).unwrap();
+            let mut cursor = Cursor::new(320, 240).unwrap();
+            gui.present(&mut Screen, &mut cursor);
+            let retained = gui.swap_client(1, client, &cursor).unwrap();
+            let neighbor = gui.swap_client(2, other, &cursor).unwrap();
+            let dc = gui.acquire_dc(2, other).unwrap();
+            let patch = Rect {
+                left: 0,
+                top: 0,
+                right: 12,
+                bottom: 12,
+            };
+            gui.fill(2, dc, patch, 0x80000005).unwrap();
+            assert!(gui.pending_swap(&Screen, &cursor, retained));
+            assert!(!gui.pending_swap(&Screen, &cursor, neighbor));
+            assert!(!gui.clean_frame());
+            let mut scene = Scene::default();
+            gui.prepare_scene(&Screen, &cursor, &mut scene);
+            assert!(scene.protect(retained.region));
+            assert!(scene.frame().output_words() > 0);
+            assert!(!scene.protect(neighbor.region));
+            gui.release_dc(2, dc).unwrap();
+
+            // Even a disjoint visibility change invalidates this early proof.
+            gui.show(2, other, 0).unwrap();
+            assert!(gui.swap_client(1, client, &cursor) == Ok(retained));
+            assert!(!gui.pending_swap(&Screen, &cursor, retained));
+            gui.present(&mut Screen, &mut cursor);
+            assert!(gui.pending_swap(&Screen, &cursor, retained));
+            gui.invalidate_frame();
+            assert!(!gui.pending_swap(&Screen, &cursor, retained));
+        });
+    }
+
+    #[test]
+    fn only_a_live_protected_publication_permits_a_concurrent_swap() {
+        let client = crate::graphics::virtio::Region::full(32, 32);
+        let mut channel = crate::graphics::compositor::Channel::default();
+        channel.bind(7, 0);
+        assert!(!channel.protects(client));
+        let mut frame = Frame::default();
+        frame.damage.add(Rect {
+            left: 32,
+            top: 1,
+            right: 48,
+            bottom: 8,
+        });
+        assert!(frame.protect(client));
+        frame.fence = channel.begin().unwrap();
+        channel.publish(1, frame);
+        assert!(channel.protects(client));
+        assert!(channel.request(2));
+        assert!(channel.protects(client));
+        channel.retire(true);
+        assert!(channel.ready());
+        assert!(!channel.protects(client));
+        let frame = Frame {
+            fence: channel.begin().unwrap(),
+            full: true,
+            ..Frame::default()
+        };
+        channel.publish(3, frame);
+        assert!(!channel.protects(client));
+        channel.retire(false);
+        assert!(channel.idle());
     }
 
     #[test]
@@ -296,19 +455,24 @@ impl Session<'_> {
         cursor
             .begin_composite(self.width, self.height, shape, frame.full)
             .map_err(|_| ())?;
-        display.begin_frame();
         let rects = frame.damage.rectangles();
         let max_span = rects
             .iter()
             .map(|r| (r.right - r.left) as usize)
             .max()
             .unwrap_or(0);
-        if max_span <= 256 {
-            present_frame_rows::<256>(rects, display, cursor, &mut read)?;
-        } else {
-            present_frame_rows::<8192>(rects, display, cursor, &mut read)?;
+        // Keep the cursor composite and the publication fence common
+        // to every transfer. Consume each source row exactly once.
+        let chunk = if frame.split { 1 } else { rects.len().max(1) };
+        for group in rects.chunks(chunk) {
+            display.begin_frame();
+            if max_span <= 256 {
+                present_frame_rows::<256>(group, display, cursor, &mut read)?;
+            } else {
+                present_frame_rows::<8192>(group, display, cursor, &mut read)?;
+            }
+            display.finish_frame();
         }
-        display.finish_frame();
         Ok(())
     }
 }

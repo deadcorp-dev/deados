@@ -60,7 +60,7 @@ pub(in super::super) unsafe fn draw(
         format,
         kind,
     };
-    let Some(p) = layout.unpack(c, pixels) else {
+    let Some(p) = c.draw_pixel_address(pixels, layout.rows.extent, datum) else {
         return;
     };
     if p.is_null() && layout.rows.extent != 0 {

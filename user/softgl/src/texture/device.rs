@@ -136,6 +136,11 @@ impl Sampler<'_> {
             return None;
         }
         let levels = self.last + 1;
+        if levels == 1
+            && let Some(view) = base.capture.as_ref().and_then(|copy| copy.direct_view())
+        {
+            return Some((view, sampler));
+        }
         let format = if base.signed_rgtc() {
             f::TextureFormat::Rg32Float
         } else if base.rgtc() {

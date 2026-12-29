@@ -385,16 +385,22 @@ impl Context {
             let image = if name == 0 {
                 Attachment::Empty
             } else {
-                use crate::texture::{TEXTURE_1D, TEXTURE_2D, TEXTURE_2D_MULTISAMPLE};
+                use crate::texture::{
+                    TEXTURE_1D, TEXTURE_2D, TEXTURE_2D_MULTISAMPLE, TEXTURE_RECTANGLE,
+                };
                 if !matches!(
                     (line, kind),
-                    (true, TEXTURE_1D) | (false, TEXTURE_2D | TEXTURE_2D_MULTISAMPLE)
+                    (true, TEXTURE_1D)
+                        | (
+                            false,
+                            TEXTURE_2D | TEXTURE_RECTANGLE | TEXTURE_2D_MULTISAMPLE
+                        )
                 ) {
                     return Err(INVALID_ENUM);
                 }
                 if level < 0
                     || level > MAX_SIZE.ilog2() as i32
-                    || kind == TEXTURE_2D_MULTISAMPLE && level != 0
+                    || matches!(kind, TEXTURE_2D_MULTISAMPLE | TEXTURE_RECTANGLE) && level != 0
                 {
                     return Err(INVALID_VALUE);
                 }

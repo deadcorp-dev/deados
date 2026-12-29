@@ -253,9 +253,789 @@ def check_virgl_draw(log, vertices):
     print("Verified fenced VirGL readback, vertices", int(draw[1]))
 
 
+# Serial records use positional fields for the highest-rate events.
+# Keep the raw file intact for byte-offset correlation with host samples.
+PIPELINE_V1 = """
+ms queued displayed batches deferred chains peak_words waits allocated parked reused trimmed
+cached peak_cached uploads restores retries blocked resident peak_resident peak_sealed
+desktop_transfers desktop_overlaps desktop_waits desktop_async async_reads earlier_reads paired
+vertex_pairs paired_retired reversed shared_flushes saved_flushes scene_reads scene_batches
+flush_batches flush_reads idle_hints writes clears after_display protected_swaps pending_swaps
+auxiliary free_pages peak_streams peak_stream_bytes stream_hits stream_zeroed stream_denied
+""".split()
+PIPELINE_V2 = PIPELINE_V1 + ["dispatches", "grouped"]
+STREAM_V1 = {
+    "queued": "pid={} id={} source={} words={}",
+    "read": "pid={} id={} words={}",
+    "draw": "pid={} id={} vertices={} surface={} positions={} indices={} width={} storage={} texture={} reads={}",
+    "image": ("pid={} id={} first={} size={}x{} target={} texture={} queue={} reads={} "
+              "at={},{} pitch={} bgra={}"),
+}
+
+
+def packed_fields(body):
+    """Printable five-bit groups, low bits first. Check each line independently."""
+    if len(body) < 3 or body[-1] != "!":
+        raise RuntimeError("Truncated packed VirGL event")
+    values = []
+    total = shift = value = 0
+    for char in body[:-2]:
+        digit = ord(char) - 48
+        if not 0 <= digit < 64 or (shift == 60 and digit >= 16):
+            raise RuntimeError("Invalid packed VirGL digit")
+        total += digit + 1
+        value |= (digit & 31) << shift
+        if digit & 32:
+            shift += 5
+        else:
+            if shift and digit == 0:
+                raise RuntimeError("Redundant packed VirGL digit")
+            values.append(value)
+            shift = value = 0
+    if shift or ord(body[-2]) != 34 + total % 89:
+        raise RuntimeError("Damaged packed VirGL event")
+    return values
+
+
+def packed_event(match):
+    kind, body = match.groups()
+    values = packed_fields(body)
+    if kind == "s" and len(values) == 6:
+        return "deados: VirGL surface draw pid={} source={} surface={} size={}x{} queued reads={}".format(*values)
+    if kind == "f" and len(values) == 7:
+        return "deados: VirGL frame client={}x{} at {},{} fenced pid={} surface={} reads={}".format(*values)
+    names = {"q": "queued", "d": "draw", "i": "image", "r": "read"}
+    if kind not in names:
+        raise RuntimeError("Malformed packed VirGL event")
+    if kind == "i":
+        modes = ("deferred", "idle", "drained")
+        if len(values) < 8 or values[7] >= len(modes):
+            raise RuntimeError("Invalid scheduling field in packed image")
+        values[7] = modes[values[7]]
+    # Let the shared stream parser enforce the exact field counts.
+    return f"deados: VirGL stream1 {names[kind]} " + " ".join(map(str, values))
+
+
+def expand_graphics_trace(data):
+    """Expand before comparing event positions. Never mix raw and expanded offsets."""
+    # Keep every event on its own line. Preserve field order and the
+    # raw serial offsets used for host sampling. A terminator catches
+    # loss of even the last digits of the final field.
+    if "@vg3" in data:
+        data = re.sub(r"^@vg3([qdirsf])([^\r\n]*)", packed_event, data, flags=re.MULTILINE)
+    if "@vg" in data:
+        names = {"q": "queued", "d": "draw", "i": "image", "r": "read"}
+        data = re.sub(r"^@vg2([qdir]) ([^\r\n!]*)!(?=\r?$)",
+                      lambda m: f"deados: VirGL stream1 {names[m[1]]} {m[2]}", data, flags=re.MULTILINE)
+        if "@vg" in data:
+            raise RuntimeError("Unknown or incomplete short VirGL event")
+
+    def expand(match):
+        prefix, body = match.groups()
+        if prefix == "stream1":
+            kind, *values = body.split(" ")
+            template = STREAM_V1.get(kind)
+            if not template or len(values) != template.count("{}"):
+                raise RuntimeError("Unknown or incomplete stream1 event")
+            for i, value in enumerate(values):
+                if kind == "image" and i == 7:
+                    if value not in ("deferred", "idle", "drained"):
+                        raise RuntimeError("Unknown image scheduling mode")
+                elif not re.fullmatch(r"[0-9]+", value):
+                    raise RuntimeError("Malformed stream1 event")
+            return f"deados: VirGL stream {kind} " + template.format(*values)
+        if body.startswith("ms="):
+            return match[0]  # Legacy named counters.
+        if body.startswith("v3 "):
+            if len(values := packed_fields(body[3:])) != len(PIPELINE_V2):
+                raise RuntimeError("Wrong packed pipeline field count")
+            return f"deados: VirGL {prefix} " + " ".join(f"{k}={v}" for k, v in zip(PIPELINE_V2, values))
+        version, *values = body.split(" ")
+        keys = {"v1": PIPELINE_V1, "v2": PIPELINE_V2}.get(version)
+        if (not keys or len(values) != len(keys)
+                or not all(re.fullmatch(r"[0-9]+", v) for v in values)):
+            raise RuntimeError("Unknown or incomplete pipeline counters")
+        fields = " ".join(f"{k}={v}" for k, v in zip(keys, values))
+        return f"deados: VirGL {prefix} {fields}"
+
+    expanded = re.sub(r"^deados: VirGL (stream1|pipeline pid=[0-9]+) ([^\r\n]*)", expand, data, flags=re.MULTILINE)
+    # A truncated prefix must not hide a read from the legacy verifier.
+    if re.search(r"VirGL stream[0-9]", expanded):
+        raise RuntimeError("Unknown or incomplete compact stream record")
+    return expanded
+
+
+def stream_events(data, pid):
+    return list(re.finditer(
+        rf"VirGL stream (queued|draw|read) pid={pid} id=(\d+) "
+        r"([^\r\n]+?)(?: surface=(\d+) positions=(\d+) indices=(\d+) width=(\d+) storage=(\d+) texture=(\d+) reads=(\d+))?\r?$",
+        data, re.MULTILINE))
+
+
+def verify_rectangle_stream(data, pid, virgl, *, generations=False):
+    events = stream_events(data, pid)
+    marker = f"VirGL stream image pid={pid} "
+    if not virgl:
+        if events or marker in data:
+            raise RuntimeError("Unexpected rectangle stream on standard VGA")
+        return
+    jobs = 3 if generations else 1
+    ids = [e[2] for e in events]
+    if (len(events) != jobs or "0" in ids or len(set(ids)) != jobs
+            or any(e[1] != "queued" for e in events)):
+        raise RuntimeError(f"Expected {jobs} distinct dispatches and no stream reads")
+    sources = ["0", ids[0], "0"] if generations else ["0"]
+    for event, src in zip(events, sources):
+        if event[3] != f"source={src} words=512":
+            raise RuntimeError("Incorrect rectangle dispatch dependency")
+    writes = list(re.finditer(
+        rf"{marker}id=(\d+) first=(\d+) size=(\d+x\d+) target=(\d+) texture=(\d+) "
+        r"queue=(?:deferred|idle) reads=0 at=(\d+,\d+) pitch=(\d+) bgra=([01])\r?$",
+        data, re.MULTILINE))
+    if len(writes) != jobs + 1 or data.count(marker) != jobs + 1:
+        raise RuntimeError("Missing or blocking rectangle texture write")
+    texture = writes[0][5]
+    expected = [
+        (ids[0], "257", "4x2", "0", texture, "0,0", "4", "0"),
+        (ids[0], "13", "4x1", texture, texture, "0,1", "4", "0")]
+    if generations:
+        expected += [
+            (ids[1], "30", "2x1", texture, texture, "0,1", "2", "1"),
+            (ids[2], "23", "1x1", texture, texture, "3,1", "1", "0")]
+    actual = [w.groups() for w in writes]
+    if not 0 < int(texture) < 1 << 31 or actual != expected:
+        raise RuntimeError(f"Unexpected rectangle texture generations {actual}")
+    if events[0].end() > writes[0].start() or any(
+            not writes[i].end() <= events[i].start() < writes[i + 1].start()
+            for i in range(1, jobs)):
+        raise RuntimeError("Unordered rectangle dispatch and image writes")
+    print("Verified resident rectangle definition and row update without intermediate reads")
+
+
+def verify_worker(data, pid, primary):
+    workers = re.findall(r'debug A pid=(\d+) "GPU worker ready"', data)
+    retired = list(re.finditer(rf'debug A pid={pid} "worker_retired=1\\n"', data))
+    active = 1 + int(f'debug A pid={pid} "second_worker_words=1\\n"' in data)
+    if (len(workers) != active + len(retired) or str(pid) in workers
+            or len(set(workers)) != len(workers)):
+        raise RuntimeError("Missing or repeated independent compute worker")
+    displays = list(re.finditer(rf"VirGL frame client=64x64 at 200,200 fenced pid={pid} ", data))
+    if len(displays) < 2:
+        raise RuntimeError("Missing display interval")
+    seen = {"0", *(e[2] for e in primary)}
+    previous = 0
+    progress = {}
+    for i, worker in enumerate(workers):
+        jobs = stream_events(data, worker)
+        exited = data.find(f"desktop process exited pid={worker} status=0 mappings_retired=true")
+        if (not jobs or len(jobs) % 4 or exited < jobs[-1].end() or jobs[0].start() < previous):
+            raise RuntimeError("Missing worker output or clean worker teardown")
+        if i < len(retired):
+            if not exited < retired[i].start() < displays[0].start():
+                raise RuntimeError("Worker teardown did not precede the next launch")
+            previous = retired[i].end()
+        elif (exited <= displays[-1].end() or
+              not any(displays[0].start() < e.start() < displays[-1].start()
+                      for e in jobs if e[1] == "queued")):
+            raise RuntimeError("Missing overlapping GPU work")
+        for start in range(0, len(jobs), 4):
+            source = "0"
+            for e in jobs[start:start + 3]:
+                if e[1] != "queued" or e[2] in seen or e[3] != f"source={source} words=2048":
+                    raise RuntimeError("Invalid compute worker dependency or shared generation")
+                source = e[2]
+                seen.add(source)
+            e = jobs[start + 3]
+            if (e[1], e[2], e[3]) != ("read", source, "words=2048"):
+                raise RuntimeError("Invalid compute worker readback")
+        print(f"Verified worker PID {worker}, {len(jobs) // 4} chains and clean process exit")
+        if i >= len(retired):
+            progress[worker] = worker_progress(displays, [e.start() for e in jobs[3::4]])
+    return progress, len(workers)
+
+
+def worker_progress(displays, reads):
+    # Count completed reads separately for each active process. A busy
+    # peer must not hide a starved worker. Exclude setup and teardown.
+    i = completed = gap = longest = 0
+    for before, after in zip(displays, displays[1:]):
+        while i < len(reads) and reads[i] < before.end():
+            i += 1
+        start = i
+        while i < len(reads) and reads[i] < after.start():
+            i += 1
+        completed += i - start
+        gap = gap + 1 if i == start else 0
+        longest = max(longest, gap)
+    return dict(chains=len(reads), interval_reads=completed, max_empty_intervals=longest)
+
+
+def packet_counters(metrics):
+    keys = ("paired", "paired_retired", "reversed")
+    if any("vertex_pairs" in m for m in metrics):
+        keys += ("vertex_pairs",)
+    if not any(k in m for m in metrics for k in keys):
+        if any("dispatches" in m or "grouped" in m for m in metrics):
+            raise RuntimeError("Missing simultaneous 3D counters")
+        return ()  # Pre-pairing kernels.
+    for m in metrics:
+        if (any(k not in m for k in keys)
+                or not 0 <= m["reversed"] <= m["paired_retired"] <= m["paired"] <= m["batches"] // 2
+                or m["paired"] - m["paired_retired"] > 1
+                or m.get("vertex_pairs", 0) > m["paired"]
+                or m["paired"] and m["chains"] != 2):
+            raise RuntimeError("Invalid simultaneous 3D packet counts")
+    for a, b in zip(metrics, metrics[1:]):
+        if (b["reversed"] - a["reversed"] > b["paired_retired"] - a["paired_retired"]
+                or b.get("vertex_pairs", 0) - a.get("vertex_pairs", 0) > b["paired"] - a["paired"]
+                or b["paired"] - a["paired"] > b["batches"] - a["batches"]):
+            raise RuntimeError("Unaccounted simultaneous 3D packets")
+    if any("dispatches" in m or "grouped" in m for m in metrics):
+        keys += ("dispatches", "grouped")
+        for m in metrics:
+            if ("grouped" not in m or "dispatches" not in m
+                    or not 0 <= m["grouped"] <= min(m["deferred"], max(0, m["dispatches"] - 1))):
+                raise RuntimeError("Invalid grouped dispatch counters")
+        for a, b in zip(metrics, metrics[1:]):
+            if b["grouped"] - a["grouped"] > min(b[k] - a[k] for k in ("deferred", "dispatches")):
+                raise RuntimeError("Grouped dispatches exceed newly deferred work")
+    return keys
+
+
+def frame_timings(data, pid, frames):
+    times = {}
+    kinds = ("frame", "swap")
+    if re.search(rf'debug A pid={pid} "(?:GL (?:gap|draw) |phase_timing=)', data):
+        if data.count(f'debug A pid={pid} "phase_timing=1\\n"') != 1:
+            raise RuntimeError("Missing or repeated phase timing confirmation")
+        kinds += ("draw", "gap")
+    for kind in kinds:
+        reports = re.findall(rf'debug A pid={pid} "GL {kind} +us ((?:[0-9a-f]{{8}} ){{4}})"', data)
+        if len(reports) != 1:
+            raise RuntimeError(f"Missing or repeated {kind} timing")
+        n, median, high, peak = (int(value, 16) for value in reports[0].split())
+        if n != frames - 1 or not median <= high <= peak:
+            raise RuntimeError(f"Invalid {kind} timing {reports}")
+        times[kind + "_us"] = dict(p50=median, p95=high, p100=peak)
+    if times["frame_us"]["p100"] == 0:
+        raise RuntimeError("No elapsed frame time")
+    for phase in ("swap_us", "draw_us"):
+        if any(value > times["frame_us"][key] for key, value in times.get(phase, {}).items()):
+            raise RuntimeError(f"{phase} exceeds total frame time")
+    print("Guest timings in microseconds", times)
+    return times
+
+
+def verify_stream_overwrites(events):
+    if len(events) != 50:
+        raise RuntimeError(f"Expected 49 resident generations and one final read, got {len(events)} events")
+    original = events[0][1]
+    if events[0] != ("queued", original, "source=0 words=2048") or original == "0":
+        raise RuntimeError("Missing initial overwrite dispatch")
+    seen = {original, "0"}
+    for i, row in enumerate(events[1:-1], 1):
+        previous = events[i-1][1]
+        edit = "patch=23+3" if i % 2 else f"copy=1001+3 donor={previous}+23"
+        if row[1] in seen or row != ("queued", row[1], f"source={previous} words=2048 first=0 {edit}"):
+            raise RuntimeError(f"Unexpected repeated edit {i} {row}")
+        seen.add(row[1])
+    if events[-1] != ("read", events[-2][1], "words=2048"):
+        raise RuntimeError("Missing final overwrite consumer")
+
+
+def verify_stream_growth(events):
+    sizes = [2048 * n for n in (1, 2, 4, 8, 12, 16, 24, 32)]
+    if len(events) != 2 * len(sizes):
+        raise RuntimeError("Missing growing dispatches or unexpected transfers")
+    seen = {"0"}
+    for size, queued, read in zip(sizes, events[::2], events[1::2]):
+        generation = queued[1]
+        if (generation in seen or queued != ("queued", generation, f"source=0 words={size}")
+                or read != ("read", generation, f"words={size}")):
+            raise RuntimeError(f"Incorrect growing dispatch dependency {queued}, {read}")
+        seen.add(generation)
+
+
+def verify_resident(data, pid, events, gl, textured=False, frames=6):
+    """Match all transfers between the probe markers, including unrelated early reads."""
+    def between(begin, end):
+        start = data.find(f'debug A pid={pid} "{begin}=1\\n"')
+        stop = data.find(f'debug A pid={pid} "{end}=1\\n"', start)
+        if start < 0 or stop <= start:
+            raise RuntimeError(f"Missing resident test markers {begin} and {end}")
+        return [e for e in events if start < e.start() < stop]
+
+    def sequence(items):
+        return [(e[1], e[2], e[3]) for e in items]
+
+    if not textured:
+        tests = ([("variable_shift_program", "variable_shift_words", 512),
+                  ("subtract_program", "subtract_words", 512),
+                  ("select_program", "select_words", 512),
+                  ("choose_program", "choose_words", 512),
+                  ("invert_program", "invert_words", 512),
+                  ("compare_program", "compare_words", 512)] if gl else
+                 [("chain_shift", "chain_shift_words", 504), ("chain_signed", "chain_signed_words", 504),
+                  ("chain_subtract", "chain_subtract_words", 504),
+                  ("chain_invert", "chain_invert_words", 504),
+                  ("chain_select", "chain_select_words", 504),
+                  ("chain_choose", "chain_choose_words", 504),
+                  ("chain_less", "chain_less_words", 504), ("chain_ge", "chain_ge_words", 504)])
+        for begin, end, size in tests:
+            if f'debug A pid={pid} "{begin}=' not in data and f'debug A pid={pid} "{end}=' not in data:
+                continue
+            pair = sequence(between(begin, end))
+            if len(pair) != 3:
+                raise RuntimeError(f"Missing paired dispatches for {begin} {pair}")
+            first, final = pair[0][1], pair[1][1]
+            # FXC places the negated t1 first for subtraction.
+            a, b = ("0", first) if begin == "chain_subtract" else (first, "0")
+            if len({"0", first, final}) != 3 or pair != [
+                    ("queued", first, f"source=0 words={size} first=0 second=0+0"),
+                    ("queued", final, f"source={a} words={size} first=0 second={b}+0"),
+                    ("read", final, f"words={size}")]:
+                raise RuntimeError(f"Unexpected dependency for {begin} {pair}")
+            print(f"Verified {begin}, two {size}-word paired dispatches with one final read")
+
+    if not gl and not textured:
+        chain = sequence(between("chain_resources", "chain_words"))
+        if (len(between("chain_resources", "chain_event")) != 5
+                or len(between("chain_event", "chain_words")) != 2 or len(chain) != 7):
+            raise RuntimeError(f"Missing structured compute chain {chain}")
+        a, edit, merged, b, c = [job[1] for job in chain[:5]]
+        if len({"0", a, edit, merged, b, c}) != 6 or chain != [
+                ("queued", a, "source=0 words=528"),
+                ("queued", edit, f"source={a} words=504 first=17 patch=490+5"),
+                ("queued", merged, f"source={edit} words=504 first=0 copy=493+5 donor={a}+12"),
+                ("queued", b, f"source={a} words=528"),
+                ("queued", c, f"source={merged} words=504"),
+                ("read", b, "words=528"),
+                ("read", c, "words=17 first=487")]:
+            raise RuntimeError(f"Unexpected structured compute chain {chain}")
+        print("Verified VirGL shared generation, whole and patched slice dispatches, zero intermediate reads")
+        if f'debug A pid={pid} "chain_views=' in data or f'debug A pid={pid} "chain_view_words=' in data:
+            views = sequence(between("chain_views", "chain_view_words"))
+            if len(views) != 2:
+                raise RuntimeError(f"Missing structured view operations {views}")
+            y = views[0][1]
+            if len({"0", a, edit, merged, b, c, y}) != 7 or views != [
+                    ("queued", y, f"source={a} words=528 first=0 copy=11+504 donor={a}+17 transformed"),
+                    ("read", y, "words=528")]:
+                raise RuntimeError(f"Unexpected structured view dependency {views}")
+            print("Verified nonzero structured input and output offsets, no intermediate reads")
+            if f'debug A pid={pid} "chain_guard' in data:
+                guard = sequence(between("chain_guard", "chain_guard_words"))
+                if len(guard) != 2:
+                    raise RuntimeError(f"Missing guarded structured view operations {guard}")
+                z = guard[0][1]
+                if z in {"0", a, edit, merged, b, c, y} or guard != [
+                        ("queued", z, f"source={a} words=528 first=0 copy=11+481 donor={a}+17 transformed"),
+                        ("read", z, "words=528")]:
+                    raise RuntimeError(f"Unexpected guarded structured view dependency {guard}")
+                print("Verified 37 by 13 active lanes in one resident transform")
+                if f'debug A pid={pid} "chain_pair' in data:
+                    pair = sequence(between("chain_pair", "chain_pair_words"))
+                    if len(pair) != 2:
+                        raise RuntimeError(f"Missing paired structured view operations {pair}")
+                    joined = pair[0][1]
+                    if joined in {"0", a, edit, merged, b, c, y, z} or pair != [
+                            ("queued", joined, f"source={merged} words=504 first=0 second={a}+17"),
+                            ("read", joined, "words=504")]:
+                        raise RuntimeError(f"Unexpected paired structured view dependency {pair}")
+                    print("Verified 504 paired structured words with one final read")
+                    seen = {"0", a, edit, merged, b, c, y, z, joined}
+                    previous = "chain_pair_words"
+                    if f'debug A pid={pid} "chain_pair_view_words=' in data:
+                        partial = sequence(between(previous, "chain_pair_view_words"))
+                        if len(partial) != 2:
+                            raise RuntimeError(f"Missing paired UAV transform {partial}")
+                        new = partial[0][1]
+                        if new in seen or partial != [
+                                ("queued", new, f"source={a} words=528 first=0 copy=11+504 donor={merged}+0 second={a}+17 transformed"),
+                                ("read", new, "words=528")]:
+                            raise RuntimeError(f"Unexpected paired UAV dependency {partial}")
+                        seen.add(new)
+                        previous = "chain_pair_view_words"
+                        print("Verified 504 paired words in a 528-word UAV with one final read")
+                    if f'debug A pid={pid} "chain_upload_words=' in data:
+                        mixed = sequence(between(previous, "chain_upload_words"))
+                        if len(mixed) != 6:
+                            raise RuntimeError(f"Missing mixed structured operations {mixed}")
+                        j, k, l, m = (item[1] for item in mixed[:4])
+                        if len({j, k, l, m} - seen) != 4 or mixed != [
+                                ("queued", j, "source=0 words=504 first=0 second=0+1"),
+                                ("queued", k, f"source={j} words=504 first=0 second=0+0"),
+                                ("queued", l, f"source=0 words=504 first=0 second={k}+0"),
+                                ("queued", m, "source=0 words=504 first=0 second=0+0"),
+                                ("read", m, "words=504"),
+                                ("read", l, "words=504")]:
+                            raise RuntimeError(f"Unexpected mixed structured dependency {mixed}")
+                        print("Verified four mixed structured dispatches and two final branches")
+
+    if gl:
+        if f'debug A pid={pid} "pair_edit' in data:
+            partial = sequence(between("pair_edit", "pair_edit_words"))
+            if len(partial) != 5:
+                raise RuntimeError(f"Missing paired SSBO transform {partial}")
+            left, right, old, new = (item[1] for item in partial[:4])
+            if len({"0", left, right, old, new}) != 5 or partial != [
+                    ("queued", left, "source=0 words=512"),
+                    ("queued", right, "source=0 words=512"),
+                    ("queued", old, "source=0 words=512"),
+                    ("queued", new, f"source={old} words=512 first=0 copy=11+448 donor={left}+8 second={right}+24 transformed"),
+                    ("read", new, "words=512")]:
+                raise RuntimeError(f"Unexpected paired SSBO dependency {partial}")
+            print("Verified 448 paired words in a 512-word SSBO with one final read")
+        if f'debug A pid={pid} "view_programs=' in data or f'debug A pid={pid} "view_words=' in data:
+            view = sequence(between("view_programs", "view_words"))
+            if len(view) != 3:
+                raise RuntimeError(f"Missing guarded compute transform {view}")
+            old, new = view[0][1], view[1][1]
+            if len({"0", old, new}) != 3 or view != [
+                    ("queued", old, "source=0 words=512"),
+                    ("queued", new, f"source={old} words=512 transform=67+277"),
+                    ("read", new, "words=512")]:
+                raise RuntimeError(f"Unexpected guarded compute dependency {view}")
+            print("Verified 277 guarded lanes in one resident transform")
+        if f'debug A pid={pid} "shift_program=' in data or f'debug A pid={pid} "shift_words=' in data:
+            shift = sequence(between("shift_program", "shift_words"))
+            if len(shift) != 3:
+                raise RuntimeError(f"Missing disjoint buffer transform {shift}")
+            old, new = shift[0][1], shift[1][1]
+            if len({"0", old, new}) != 3 or shift != [
+                    ("queued", old, "source=0 words=512"),
+                    ("queued", new, f"source={old} words=512 first=0 copy=291+192 donor={old}+17 transformed"),
+                    ("read", new, "words=512")]:
+                raise RuntimeError(f"Unexpected disjoint buffer dependency {shift}")
+            print("Verified disjoint in-buffer transform with no temporary result")
+        if f'debug A pid={pid} "pair_views=' in data or f'debug A pid={pid} "pair_view_words=' in data:
+            pair = sequence(between("pair_views", "pair_view_words"))
+            if len(pair) != 4:
+                raise RuntimeError(f"Missing paired storage operations {pair}")
+            a, b, joined = (e[1] for e in pair[:3])
+            if len({"0", a, b, joined}) != 4 or pair != [
+                    ("queued", a, "source=0 words=512"),
+                    ("queued", b, "source=0 words=512"),
+                    ("queued", joined, f"source={a} words=443 first=17 second={b}+69"),
+                    ("read", joined, "words=443")]:
+                raise RuntimeError(f"Unexpected paired storage dependency {pair}")
+            print("Verified 443 paired storage words with one final read")
+        if f'debug A pid={pid} "pair_upload' in data:
+            uploads = sequence(between("pair_uploads", "pair_upload_words"))
+            if len(uploads) != 6:
+                raise RuntimeError(f"Missing mixed storage operations {uploads}")
+            a, b, c, d, joined = (e[1] for e in uploads[:5])
+            if len({"0", a, b, c, d, joined}) != 6 or uploads != [
+                    ("queued", a, "source=0 words=512 first=0 second=0+1"),
+                    ("queued", b, f"source={a} words=512 first=0 second=0+0"),
+                    ("queued", c, f"source=0 words=512 first=0 second={b}+0"),
+                    ("queued", d, "source=0 words=512 first=0 second=0+0"),
+                    ("queued", joined, f"source={d} words=512 first=0 second={c}+0"),
+                    ("read", joined, "words=512")]:
+                raise RuntimeError(f"Unexpected mixed storage dependency {uploads}")
+            print("Verified five mixed storage dispatches with one final read")
+        start = "stream_link"
+        if f'debug A pid={pid} "growth_stress=1\\n"' in data:
+            verify_stream_growth(sequence(between(start, "growth_stress")))
+            start = "growth_stress"
+            print("Verified eight growing streams with one final read each")
+        if f'debug A pid={pid} "overwrite_stress=1\\n"' in data:
+            verify_stream_overwrites(sequence(between(start, "overwrite_stress")))
+            start = "overwrite_stress"
+            print("Verified 24 repeated in-buffer edits and copies with one final read")
+        if f'debug A pid={pid} "range_stress=1\\n"' in data:
+            checks = between(start, "range_stress")
+            if len(checks) != 64 * 5:
+                raise RuntimeError(f"Incomplete compute range stress ({len(checks)} events)")
+            seen = {"0"}
+            for i in range(0, len(checks), 5):
+                group = checks[i:i+5]
+                a, b, c, d = (item[2] for item in group[:4])
+                if len({a,b,c,d} - seen) != 4 or sequence(group) != [
+                        ("queued", a, "source=0 words=65536"),
+                        ("queued", b, f"source={a} words=65536 first=0 patch=544+3"),
+                        ("queued", c, f"source={b} words=65536 first=0 copy=65533+3 donor={b}+544"),
+                        ("queued", d, f"source={c} words=65536"),
+                        ("read", d, "words=65536")]:
+                    raise RuntimeError(f"Incorrect dependency in compute range stress {sequence(group)}")
+                seen.update((a,b,c,d))
+            print("Verified 64 compute range chains with one final CPU transfer each")
+            start = "range_stress"
+        items = between(start, "stream_indices")
+        colors, positions, indices, width = 65536, 2048, 4096, "4"
+        draws = [12, 6, 6, 6, 12] * frames
+    else:
+        prefix = "uv" if textured else "packed"
+        items = between(prefix + "_resources", prefix + "_indices")
+        colors, positions, indices, width = 16384, 128, 64, "2"
+        draws = ([6, 12] if textured else []) + [6, 12, 3] * (2 if textured else 5)
+    inputs = 6 if gl else 4
+    if len(items) != inputs + 3 + len(draws):
+        raise RuntimeError(f"Unexpected vertex submissions or CPU transfers {sequence(items)}")
+    handles = [item[2] for item in items[:inputs]]
+    a, b, p, index = handles[-4:]
+    expected = [("queued", handles[0], f"source=0 words={colors}")]
+    if gl:
+        original, patch = handles[:2]
+        expected.extend([
+            ("queued", patch, f"source={original} words={colors} first=0 patch=544+3"),
+            ("queued", a, f"source={patch} words={colors} first=0 copy=65533+3 donor={patch}+544")])
+    expected.extend([("queued", b, f"source={a} words={colors}"),
+                     ("queued", p, f"source=0 words={positions}"),
+                     ("queued", index, f"source=0 words={indices}")])
+    expected.extend(("draw", b, f"vertices={n}") for n in draws)
+    expected.extend([("read", b, f"words={colors}"), ("read", p, f"words={positions}"),
+                     ("read", index, f"words={indices}")])
+    if len({"0", *handles}) != inputs + 1 or sequence(items) != expected:
+        raise RuntimeError(f"Unexpected vertex data dependencies {sequence(items)}")
+    commands = items[inputs:-3]
+    for i, (draw, count) in enumerate(zip(commands, draws)):
+        # A nonindexed culled triangle after each D3D pair also checks
+        # switching back from the indexed shader on the retained target.
+        source = ("0", "0") if count == 3 else (index, width)
+        if not draw[4] or draw[5] != p or (draw[6], draw[7]) != source or draw[8] != "1":
+            raise RuntimeError("Draw did not fetch its inputs directly from shader storage")
+        if (draw[9] != "0") != (textured or (gl and i % 5 != 0)):
+            raise RuntimeError("Unexpected texture binding on a resident draw")
+    reads = commands[0][10]
+    if any(draw[10] != reads for draw in commands):
+        raise RuntimeError("Unexpected surface read between resident draws")
+    path = data[items[0].start():items[-3].start()]
+    if f"VirGL snapshot pid={pid} " in path:
+        raise RuntimeError("Unexpected device snapshot during the resident pass")
+    view = 1 << 31
+    measurement = None
+    if gl:
+        metrics = []
+        images, captures = set(), set()
+        if path.count(f"VirGL stream image pid={pid} ") != 3 * frames:
+            raise RuntimeError("Expected two full writes and one subimage per frame")
+        if path.count(f"VirGL surface draw pid={pid} ") != frames:
+            raise RuntimeError("Expected one capture pass per frame")
+        for frame in range(frames):
+            start = frame * 5
+            group = commands[start:start + 5]
+            target, image = group[0][4], group[1][9]
+            if any(draw[4] != target for draw in group):
+                raise RuntimeError("Texture draw lost the first draw's target")
+            if image != group[2][9] or image != group[3][9] or image in images or not 0 < int(image) < view:
+                raise RuntimeError("Expected a fresh texture name and one in-place overwrite")
+            images.add(image)
+            offsets = (257, 2001) if frame % 2 else (2001, 257)
+            for i, offset in enumerate((*offsets, offsets[0] + 285)):
+                stores = re.findall(
+                    rf"VirGL stream image pid={pid} id=(\d+) first=(\d+) size=(\d+x\d+) "
+                    r"target=(\d+) texture=(\d+) queue=(deferred|idle|drained) reads=(\d+) at=(\d+,\d+) pitch=(\d+) bgra=(\d+)",
+                    data[group[i].end():group[i + 1].start()])
+                old = image if i else "0"
+                size, at = ("3x3", "23,7") if i == 2 else ("33x33", "0,0")
+                pitch, bgra = ("5", "1") if i == 2 else ("33", "0")
+                if (len(stores) != 1 or stores[0][:5] != (b, str(offset), size, old, image)
+                        or stores[0][6:] != (reads, at, pitch, bgra) or stores[0][5] == "drained"):
+                    raise RuntimeError(f"Unexpected compute-to-texture write {stores}")
+            source = str(int(group[4][9]) ^ view)
+            if not 0 < int(source) < view or source == target or source in captures:
+                raise RuntimeError("Expected a fresh, distinct live surface view")
+            captures.add(source)
+            flips = re.findall(
+                rf"VirGL surface draw pid={pid} source=(\d+) surface=(\d+) size=(\d+x\d+) queued reads=(\d+)",
+                data[group[3].end():group[4].start()])
+            if flips != [(target, source, "2x2", reads)]:
+                raise RuntimeError(f"Unexpected GL capture pass {flips}")
+            end = commands[start + 5].start() if frame + 1 < frames else items[-3].start()
+            presented = data[group[4].end():end].replace("\r\n", "\n")
+            fence = f"VirGL frame client=64x64 at 200,200 fenced pid={pid} surface={target} reads={reads}\n"
+            if presented.count(fence) != 1:
+                raise RuntimeError(f"Missing direct frame {frame + 1}")
+            reports = re.findall(rf"VirGL pipeline pid={pid} ([^\n]+)", presented)
+            if len(reports) != 1:
+                raise RuntimeError("Missing pipeline counters")
+            metrics.append({k: int(v) for k, v in re.findall(r"(\w+)=(\d+)", reports[0])})
+        for marker in ("present", "front", "neighbor_pixels"):
+            if f'debug A pid={pid} "{marker}=1\\n"' not in presented:
+                raise RuntimeError(f"Missing {marker} check after the last swap")
+        first, last = metrics[0], metrics[-1]
+        if any(m["queued"] != m["displayed"] or m["displayed"] != first["displayed"] + i
+               or m["displayed"] == 0 for i, m in enumerate(metrics)):
+            raise RuntimeError(f"Unconfirmed display fence: {metrics}")
+        if f"VirGL pool exit pid={pid} reclaimed=3 cached=0 resident=0" not in data:
+            raise RuntimeError("The process did not return its retained surface and texture pool")
+        for key in ("uploads", "writes", "allocated", "restores", "blocked", "resident", "peak_resident"):
+            if any(m[key] != first[key] for m in metrics):
+                raise RuntimeError(f"Unexpected {key} during steady state: {metrics}")
+        if any(not (0 <= m["cached"] <= m["resident"] <= m["peak_resident"] <= 1 << 30)
+               or m["resident"] == 0 for m in metrics):
+            raise RuntimeError(f"Invalid frame budget {metrics}")
+        if last["reused"] - first["reused"] != 2 * (frames - 1) or last["peak_cached"] > 16 << 20:
+            raise RuntimeError(f"Unexpected image or surface reuse: {metrics}")
+        intervals = sorted(b["ms"] - a["ms"] for a, b in zip(metrics, metrics[1:]))
+        if intervals[0] < 0:
+            raise RuntimeError("Display completion time went backwards")
+        print(f"Verified {frames} direct frames, {2*frames} full compute writes, {frames} subimages, zero snapshots")
+        percentiles = {f"p{p}": intervals[(p*len(intervals)-1)//100] for p in (50, 95, 100)}
+        print("Guest display intervals in ms", percentiles)
+        keys = ("ms", "batches", "deferred", "waits", "displayed", "allocated", "reused", "uploads", "restores",
+                "retries", "desktop_transfers", "desktop_overlaps", "desktop_waits", "desktop_async", "async_reads",
+                "writes", "clears", "after_display")
+        if any("peak_streams" in m for m in metrics):
+            keys += ("stream_hits", "stream_zeroed", "stream_denied")
+            if any(not 1 <= m["peak_streams"] <= 12 or not 0 < m["peak_stream_bytes"] <= 4 << 20
+                   or m["peak_stream_bytes"] % 2048 or m["stream_denied"] for m in metrics):
+                raise RuntimeError("Invalid stream arena usage or refused allocation")
+        if any("scene_batches" in m for m in metrics):
+            keys += ("scene_batches",)
+            if any(m["scene_batches"] > m["batches"] for m in metrics):
+                raise RuntimeError("Overlapping batches exceed total batches")
+        if any("earlier_reads" in m for m in metrics):
+            keys += ("earlier_reads",)
+            # At most one producer can be waiting at a frame boundary.
+            if any(m["earlier_reads"] > m["async_reads"] + 1 for m in metrics):
+                raise RuntimeError("Too many reads ahead of unrelated batches")
+        if any("scene_reads" in m for m in metrics):
+            keys += ("scene_reads",)
+            if any(m["scene_reads"] > m["async_reads"] for m in metrics):
+                raise RuntimeError("Overlapping reads exceed total reads")
+        if any("flush_batches" in m or "flush_reads" in m for m in metrics):
+            keys += ("flush_batches", "flush_reads")
+            if any(m["flush_batches"] > m["batches"] or m["flush_reads"] > m["async_reads"] for m in metrics):
+                raise RuntimeError("Flush overlap exceeds total transfers or batches")
+        if any("idle_hints" in m for m in metrics):
+            keys += ("idle_hints",)
+        if any("protected_swaps" in m for m in metrics):
+            keys += ("protected_swaps",)
+            if any(m["protected_swaps"] > m["displayed"] for m in metrics):
+                raise RuntimeError("Protected swaps exceed completed presentations")
+        keys += packet_counters(metrics)
+        if any("shared_flushes" in m or "saved_flushes" in m for m in metrics):
+            keys += ("shared_flushes", "saved_flushes")
+            if any(not 0 <= m["shared_flushes"] <= m["displayed"]
+                   or not m["shared_flushes"] <= m["saved_flushes"] <= m["desktop_async"]
+                   or bool(m["shared_flushes"]) != bool(m["saved_flushes"]) for m in metrics):
+                raise RuntimeError("Invalid shared visibility counters")
+        if any("pending_swaps" in m for m in metrics):
+            keys += ("pending_swaps",)
+            if any(m["protected_swaps"] + m["pending_swaps"] > m["displayed"] for m in metrics):
+                raise RuntimeError("Simultaneous swaps exceed completed presentations")
+        delta = {k: last[k] - first[k] for k in keys}
+        if any(m["desktop_async"] > m["desktop_transfers"] for m in metrics):
+            raise RuntimeError("Asynchronous transfers exceed all desktop transfers")
+        if any(a[k] > b[k] for a, b in zip(metrics, metrics[1:]) for k in keys):
+            raise RuntimeError("Pipeline counter went backwards")
+        if delta["desktop_async"] == 0:
+            raise RuntimeError("No asynchronous desktop publication between frames")
+        fps = 1000 * (frames - 1) / delta["ms"] if delta["ms"] else None
+        if fps is not None:
+            print(f"Guest display throughput {fps:.2f} frames/s")
+        peaks = {k: last[k] for k in ("chains", "peak_words", "peak_cached", "peak_resident", "peak_sealed")}
+        if "peak_streams" in last:
+            peaks.update(peak_streams=last["peak_streams"], peak_stream_bytes=last["peak_stream_bytes"])
+        if any("auxiliary" in m for m in metrics):
+            if any(m["auxiliary"] <= 0 or m["auxiliary"] % 4096 for m in metrics):
+                raise RuntimeError("Invalid auxiliary graphics storage")
+            peaks["auxiliary_bytes"] = max(m["auxiliary"] for m in metrics)
+            peaks["minimum_free_pages"] = min(m["free_pages"] for m in metrics)
+        print(f"VirGL steady state ({frames-1} frames)", delta, "peaks", peaks)
+        measurement = dict(direct_frames=frames, guest_interval_ms=percentiles, guest_fps=fps,
+                           steady_state=delta, peaks=peaks, initial=first, final=last)
+        if f'debug A pid={pid} "frame_timing=1\\n"' in presented:
+            measurement.update(frame_timings(presented, pid, frames))
+        elif re.search(r'GL (?:frame|swap|gap|draw) +us |phase_timing=', data):
+            raise RuntimeError("Unconfirmed timing results")
+    else:
+        if textured:
+            target = commands[1][4]
+            if (not 0 < int(commands[1][9]) < view or int(commands[2][9]) != view + int(target)
+                    or commands[0][4] != target or commands[0][9] != commands[1][9]
+                    or any(draw[4] == target for draw in commands[2:])):
+                raise RuntimeError("Unexpected D3D11 render-to-texture pass")
+            print("Verified live surface sampling with zero intermediate texture snapshots")
+        if textured:
+            commands = commands[-6:]
+            if len({draw[9] for draw in commands}) != 1:
+                raise RuntimeError("The redraw replaced an unchanged resident texture")
+        groups = [commands[i:i + 3] for i in range(0, len(commands), 3)]
+        targets = [group[0][4] for group in groups]
+        if not textured:
+            if len(set(targets)) != 2 or targets != [targets[i % 2] for i in range(5)]:
+                raise RuntimeError(f"Expected two rotating DXGI backings, got {targets}")
+            print("Verified four DXGI discard presents and alternating resident backings")
+        reports = []
+        initialization = []
+        for i, group in enumerate(groups):
+            if len({draw[4] for draw in group}) != 1:
+                raise RuntimeError("Adjacent draws did not retain the same GPU surface")
+            if i + 1 == len(groups):
+                break
+            presented = data[group[2].end():groups[i + 1][0].start()]
+            fence = f"VirGL frame client=64x48 at 120,120 fenced pid={pid} surface={targets[i]} reads={reads}\n"
+            if presented.replace("\r\n", "\n").count(fence) != 1:
+                raise RuntimeError("Missing or repeated DXGI display fence")
+            if i == 0:
+                marker = "uv_stream_present" if textured else "packed_present"
+                if (f'debug A pid={pid} "{marker}=1\\n"' not in presented
+                        or f'debug A pid={pid} "{prefix}_event=1\\n"' not in presented):
+                    raise RuntimeError("Expected direct DXGI presentation and event completion before the redraw")
+            if i == 3 and f'debug A pid={pid} "packed_rotation=1\\n"' not in presented:
+                raise RuntimeError("Missing DXGI discard rotation check")
+            report = re.findall(rf"VirGL pipeline pid={pid} ms=\d+ queued=(\d+) displayed=(\d+) ", presented)
+            if len(report) != 1 or report[0][0] != report[0][1] or int(report[0][1]) == 0:
+                raise RuntimeError(f"Unconfirmed DXGI display fence {report}")
+            reports.append(int(report[0][1]))
+            if not textured:
+                transfer = re.findall(rf"VirGL pipeline pid={pid} [^\n]*? writes=(\d+) clears=(\d+) ", presented)
+                if len(transfer) != 1:
+                    raise RuntimeError("Missing surface transfer counters")
+                initialization.append(tuple(map(int, transfer[0])))
+        if initialization:
+            writes, clears = initialization[0]
+            if clears == 0 or initialization != [(writes, clears + i) for i in range(4)]:
+                raise RuntimeError(f"Expected direct clears without intermediate plane uploads {initialization}")
+            print("Verified GPU clear on each DXGI backing without a steady-state CPU upload")
+            if between("packed_array", "packed_copies") or between("packed_copies", "packed_mips"):
+                raise RuntimeError("Unexpected compute transfer during subresource copies")
+            pattern = re.compile(
+                rf"VirGL surface copy pid={pid} source=(\d+) from=(\d+,\d+) size=(\d+x\d+) "
+                r"surface=(\d+) at=(\d+,\d+) reads=(\d+) writes=(\d+)\r?$", re.MULTILINE)
+            split = data.index(f'debug A pid={pid} "packed_copies=1\\n"')
+            copies = pattern.findall(data, commands[-1].end(), split)
+            if len(copies) != 4:
+                raise RuntimeError(f"Expected four resident subresource copies {copies}")
+            high, low, crop = (copies[j][3] for j in (0, 1, 3))
+            if len({"0", *targets, high, low, crop}) != 6 or copies != [
+                    (targets[-1], "0,0", "64x48", high, "0,0", reads, str(writes)),
+                    (high, "0,0", "64x48", low, "0,0", reads, str(writes)),
+                    (high, "26,7", "17x11", low, "12,21", reads, str(writes)),
+                    (low, "7,9", "32x24", crop, "0,0", reads, str(writes))]:
+                raise RuntimeError(f"Unexpected resident subresource dependencies {copies}")
+            print("Verified four GPU copies across array slices and mip levels with no CPU transfers")
+            if f'debug A pid={pid} "packed_clone' in data:
+                if between("packed_copies", "packed_clone") or between("packed_clone", "packed_clone_pixels"):
+                    raise RuntimeError("Unexpected compute transfer during array duplication")
+                end = data.index(f'debug A pid={pid} "packed_clone=1\\n"', split)
+                edits = pattern.findall(data, split, end)
+                if len(edits) != 3:
+                    raise RuntimeError(f"Expected three resident clone operations {edits}")
+                patch, full = edits[0][3], edits[2][3]
+                if len({"0", *targets, high, low, crop, patch, full}) != 8 or edits != [
+                        (low, "0,0", "64x48", patch, "0,0", reads, str(writes)),
+                        (high, "0,0", "9x7", patch, "40,3", reads, str(writes)),
+                        (low, "0,0", "64x48", full, "0,0", reads, str(writes))]:
+                    raise RuntimeError(f"Unexpected clone dependencies {edits}")
+                print("Verified resident array clone, partial and whole-level edits with no CPU transfers")
+        if any(a + 1 != b for a, b in zip(reports, reports[1:])):
+            raise RuntimeError(f"Missing consecutive DXGI presents {reports}")
+        if not re.search(rf"VirGL pool exit pid={pid} reclaimed=[1-9]\d* cached=0 resident=0\r?$",
+                         data, re.MULTILINE):
+            raise RuntimeError("DXGI frame resources survived process teardown")
+    varying = "UVs" if textured else "colors and UVs" if gl else "colors"
+    print(f"Verified VirGL {int(width)*8}-bit indices, positions ({positions} words), {varying} ({colors} words), "
+          f"{len(draws)} draw{'s' if len(draws) != 1 else ''}, direct presentation, zero intermediate reads")
+    return measurement
+
+
 def graphics(vm, stream, directory, mesh=False, reference=None, program="gl", capture_path=None,
              frames=None, coverage=None, virgl=False, readback_only=False, gl_arch="x64",
-             require_compute=False):
+             require_compute=False, stream_frames=6):
     """Launch a graphics probe on the guest desktop."""
     serial = directory / "serial.log"
     screen = directory / "triangle.ppm"
@@ -263,13 +1043,18 @@ def graphics(vm, stream, directory, mesh=False, reference=None, program="gl", ca
     scale = 4 if mesh else 11
     serial_start = 0
 
-    def wait(pattern, timeout=20, interval=.2):
+    def wait(pattern, timeout=20, interval=.2, *, start=0):
         deadline = time.monotonic() + timeout
+        regex = re.compile(pattern)
         while vm.poll() is None and time.monotonic() < deadline:
-            match = re.search(pattern, serial.read_bytes()[serial_start:].decode(errors="replace"))
+            match = regex.search(serial.read_bytes()[serial_start:].decode(errors="replace"), start)
             if match:
                 return match
             time.sleep(interval)
+        status = vm.poll()
+        if status is not None:
+            code = f"0x{status & 0xffffffff:08x}" if os.name == "nt" else str(status)
+            raise RuntimeError(f"QEMU PID {vm.pid} exited with status {code} before guest event {pattern}")
         raise RuntimeError(f"Missing guest event {pattern}")
 
     def input_command(command, delay=.25):
@@ -410,6 +1195,8 @@ def graphics(vm, stream, directory, mesh=False, reference=None, program="gl", ca
         return
     if reference is not None:
         expected = reference.read_text(encoding="ascii").splitlines()
+        # Leave room for slow TCG guests on the opt-in sustained probe.
+        stream_timeout = 60 + (stream_frames - 6) // 2 if "stream_words=1" in expected else 60
         if not expected or any(not re.fullmatch(r"\w+=1", line) for line in expected):
             raise RuntimeError("Check failing or malformed Windows graphics reference results")
         if program == "d3d" and "dxgi_occluded=1" in expected:
@@ -484,7 +1271,7 @@ def graphics(vm, stream, directory, mesh=False, reference=None, program="gl", ca
                 "stencil_colors=1", "blend_window=1", "storage_names=1", "compute_colors=1", "replay_colors=1", "pixel_colors=1",
                 "texture_colors=1", "list_colors=1", "interleaved_colors=1", "location_colors=1",
                 "binding_colors=1", "multi_colors=1", "immediate_colors=1", "transform_colors=1",
-                "lighting_colors=1", "bitmap_colors=1", "rectangle_colors=1", "copy_colors=1", "line_colors=1", "texbuffer_colors=1", "intattrib_colors=1",
+                "lighting_colors=1", "bitmap_colors=1", "rectangle_colors=1", "copy_colors=1", "line_colors=1", "recttex_colors=1", "texbuffer_colors=1", "intattrib_colors=1",
             )
         )
         capture_present = (twelve or ex or eight or legacy or split_gl or sampler_gl or large_gl) and not virgl
@@ -500,7 +1287,7 @@ def graphics(vm, stream, directory, mesh=False, reference=None, program="gl", ca
             # The D3D12 depth frame follows the texture and mip tests.
             # TCG may need several minutes to reach it under load.
             event = wait(rf'debug A pid={pid} "{marker}\\n"|desktop process exited pid={pid} ',
-                         300 if large_twelve else 60)
+                         300 if large_twelve else stream_timeout)
             if marker in event[0] and large_gl:
                 # Erase inside the client, then move off the left edge so
                 # that the VGA capture can compare every pixel.
@@ -557,6 +1344,8 @@ def graphics(vm, stream, directory, mesh=False, reference=None, program="gl", ca
                     if "once_gradient=1" in expected:
                         rows[16:20] = [strips("884024 588932 10b024 884024")] * 4
                         rows[20:24] = [strips("00e000 00e000 3ca800 0000ff")] * 4
+                elif split_gl and "stream_words=1" in expected:
+                    rows = [bytes.fromhex("ff00ff") * 32 + bytes.fromhex("116633") * 32] * 64
                 elif split_gl:
                     rows = [bytes.fromhex("ff0000") * 32 + bytes.fromhex("00ff00") * 32] * 64
                 else:
@@ -616,12 +1405,18 @@ def graphics(vm, stream, directory, mesh=False, reference=None, program="gl", ca
                 else:
                     request(stream, "screendump", filename=str(screen))
 
+            # Keep each screen comparison after the preceding frame.
+            frame_start = 0
+
             def check_frame(label):
+                nonlocal frame_start
                 # The resized suite runs the complete draw sequence for
                 # each API. Under TCG even the next small frame can take
                 # over a minute after checking the preceding large one.
                 timeout = 300 if resized else 60
-                event = wait(rf'debug A pid={pid} "{label}=1\\n"|desktop process exited pid={pid} ', timeout)
+                event = wait(rf'debug A pid={pid} "{label}=1\\n"|desktop process exited pid={pid} ',
+                             timeout, start=frame_start)
+                frame_start = event.end()
                 if f"{label}=1" in event[0]:
                     for _ in range(12):
                         capture_screen()
@@ -828,8 +1623,9 @@ def graphics(vm, stream, directory, mesh=False, reference=None, program="gl", ca
             if "cube_first=1" in event[0]:
                 wait_for_poses()
         exit_event = wait(rf"desktop process exited pid={pid} status=(\d+) mappings_retired=true",
-                          300 if readback_only or large_twelve or nine else 60)
+                          300 if readback_only or large_twelve or nine else stream_timeout)
         data = serial.read_bytes()[serial_start:].decode(errors="replace")
+        data = expand_graphics_trace(data)
         actual = re.findall(rf'debug A pid={pid} "([^"\\]+)\\n"', data)
         # WARP advertises the complete optional compute profile. DeadOS only
         # executes a subset, so require a negative answer on the guest.
@@ -869,6 +1665,15 @@ def graphics(vm, stream, directory, mesh=False, reference=None, program="gl", ca
         if program == "gl" and "texbuffer_detach_rejected=1" in expected:
             expected[expected.index("texbuffer_detach_rejected=1")] = "texbuffer_detach_range=1"
             buffer_differences.append("texbuffer_detach_range")
+        # OpenGL 3.1 section 3.8.1 requires INVALID_VALUE for a nonzero
+        # rectangle image level. Keep the driver's observed acceptance visible.
+        rect_level = program == "gl" and "recttex_level_accepted=1" in expected
+        if rect_level:
+            expected[expected.index("recttex_level_accepted=1")] = "recttex_level=1"
+        # ARB_texture_storage restricts rectangles to one immutable level.
+        rect_storage = program == "gl" and "rectstream_two_levels=1" in expected
+        if rect_storage:
+            expected[expected.index("rectstream_two_levels=1")] = "rectstream_levels=1"
         # ARB_direct_state_access distinguishes an invalid target enum
         # from a named object's incompatible effective target.
         line_differences = []
@@ -902,6 +1707,9 @@ def graphics(vm, stream, directory, mesh=False, reference=None, program="gl", ca
                 if f"{observed}=1" in expected:
                     expected[expected.index(f"{observed}=1")] = f"{required}=1"
                     replay_differences.append(required)
+        overshoot = program == "gl" and "attrib_uint_overshoot=1" in expected
+        if overshoot:
+            expected[expected.index("attrib_uint_overshoot=1")] = "attrib_uint_normalized=1"
         # Keep the Intel high-bit uniform readback discrepancy visible.
         high_zero = program == "gl" and "uniform_high_zero=1" in expected
         if high_zero:
@@ -939,11 +1747,47 @@ def graphics(vm, stream, directory, mesh=False, reference=None, program="gl", ca
             print("VirGL readback-only run. Desktop scanout was not checked.")
         elif program == "d3d" and not displayed:
             raise RuntimeError("DXGI back buffer did not reach the 1024x768 screen")
+        if "rectstream_image=1" in actual:
+            verify_rectangle_stream(data, pid, virgl, generations="rectstream_generation=1" in expected)
+        if "stream_words=1" in actual or "chain_words=1" in actual:
+            gl = "stream_words=1" in actual
+            events = stream_events(data, pid)
+            if not virgl and events:
+                raise RuntimeError("Unexpected resident buffer on standard VGA")
+            if require_compute:
+                loss = "VirGL injected loss after stream retirement detached=true"
+                if "recovery_words=1" in expected:
+                    reset = re.search(r"VirtIO-GPU recovered virgl=true discarded_handles=(\d+) discarded_batches=(\d+)", data)
+                    marker = data.find(f'debug A pid={pid} "recovery_words=1\\n"')
+                    if (not gl or not reset or len(events) < 2 or data.count(loss) != 1
+                            or not events[0].start() < data.index(loss) < reset.start() < marker < events[1].start()
+                            or events[0][1] != "queued" or events[0][3] != "source=0 words=2048"
+                            or not 0 < int(events[0][2]) <= int(reset[1]) < int(events[1][2])
+                            or int(reset[2]) == 0):
+                        raise RuntimeError("Missing or stale stream generation after device recovery")
+                    print("Verified injected loss, CPU reconstruction and a fresh VirGL generation")
+                elif loss in data or "VirtIO-GPU recovered" in data:
+                    raise RuntimeError("Unexpected device loss during normal hardware verification")
+                if "concurrent_words=1" in expected:
+                    verify_worker(data, pid, events)
+                verify_resident(data, pid, events, gl, frames=stream_frames)
+                if not gl:
+                    verify_resident(data, pid, events, gl, textured=True)
+        if not virgl and program == "gl" and "compute_colors=1" in actual:
+            if (re.search(rf'debug A pid={pid} "VirGL GL (?:compute|fused) ', data)
+                    or f"VirGL compute resident pair pid={pid} " in data):
+                raise RuntimeError("Unexpected device compute completion on standard VGA")
+            print("Verified OpenGL compute fallback without VirGL completion markers")
         if require_compute and program == "gl":
             paths = re.findall(rf'debug A pid={pid} "VirGL GL compute ([^"]+)"', data)
             if paths != ["uint", "indirect uint", "indirect float"]:
                 raise RuntimeError(f"Unexpected OpenGL compute submissions {paths}")
-            print("Verified VirGL OpenGL compute", ", ".join(paths))
+            fused = re.findall(rf'debug A pid={pid} "VirGL GL fused ([^"]+)"', data)
+            if fused != paths:
+                raise RuntimeError(f"Expected fused OpenGL compute {paths}, got {fused}")
+            if not re.search(rf"VirGL compute resident pair pid={pid} sequence=[1-9]\d*", data):
+                raise RuntimeError("Missing same-process VirGL result reuse for both inputs")
+            print("Verified VirGL OpenGL fused compute", ", ".join(paths))
         elif require_compute:
             # Markers come from the provider only after every component
             # and tile in the dispatch has passed its sequence check.
@@ -960,6 +1804,13 @@ def graphics(vm, stream, directory, mesh=False, reference=None, program="gl", ca
                 required.add("float paired structured")
             if not required.issubset(paths):
                 raise RuntimeError(f"Expected VirGL compute {sorted(required)}, got {paths}")
+            fused = re.findall(rf'debug A pid={pid} "VirGL fused ([^"]+)"', data)
+            for row, kind in (("weighted41_words", "float structured"),
+                              ("mixbits_words", "uint structured"), ("raw_mix_words", "uint raw")):
+                if f"{row}=1" in actual and kind not in fused:
+                    raise RuntimeError(f"Missing VirGL fused {kind} for {row}")
+            if fused:
+                print("Verified VirGL fused compute", ", ".join(sorted(fused)))
             print("Verified VirGL compute", ", ".join(sorted(paths)))
         if coverage and twelve:
             # D3D12 dispatch uses the shared D3D raw word path. Require
@@ -1487,6 +2338,8 @@ def graphics(vm, stream, directory, mesh=False, reference=None, program="gl", ca
                 tag, label = "Device frames", "OpenGL buffer textures"
             elif "intattrib_colors=1" in expected:
                 tag, label = "Device frames", "OpenGL integer vertex inputs"
+            elif "recttex_colors=1" in expected:
+                tag, label = "Device frames", "OpenGL rectangle texture sampling"
             elif "line_colors=1" in expected:
                 tag, label = "Device frames", "OpenGL 1D textures and shader sampling"
             elif "copy_colors=1" in expected:
@@ -1512,7 +2365,7 @@ def graphics(vm, stream, directory, mesh=False, reference=None, program="gl", ca
             elif "replay_colors=1" in expected:
                 tag, label = "Device frames", "OpenGL transform feedback replay"
             elif "compute_colors=1" in expected:
-                tag, label = "Device frames", "OpenGL shader storage as vertex colors"
+                tag, label = "Device frames", "OpenGL shader storage as vertex colors and texture coordinates"
             elif "storage_names=1" in expected:
                 tag, label = "Device frames", "OpenGL persistent vertex, index and pixel buffers"
             elif "affine_pixels=1" in expected:
@@ -1701,6 +2554,10 @@ def graphics(vm, stream, directory, mesh=False, reference=None, program="gl", ca
                 reads = str(passes + clipped)
                 expected_counts.update(presents="1", submits=reads, triangles=str(4*passes + 6*clipped),
                                        clears="0", reads=reads, promotions="1", textures="0")
+            elif "stream_words=1" in expected:
+                expected_counts.update(presents=str(stream_frames), direct=str(stream_frames),
+                                       submits=str(6*stream_frames+1), triangles=str(15*stream_frames+4), clears="0",
+                                       reads="1", promotions="1", textures="0", snapshots="0")
             elif any(key in expected for key in ("storage_names=1", "compute_colors=1", "replay_colors=1")):
                 # One read submits all four triangles.
                 expected_counts.update(presents="1", submits="1", triangles="4", clears="0",
@@ -1742,17 +2599,23 @@ def graphics(vm, stream, directory, mesh=False, reference=None, program="gl", ca
                     submits, triangles, reads, textures = "37", "74", "44", "18"
                 expected_counts.update(presents="1", submits=submits, triangles=triangles, clears=clears,
                                        reads=reads, promotions="1", textures=textures)
+            elif "rectstream_image=1" in expected:
+                expected_counts.update(presents="1", submits="2", triangles="4", clears="0",
+                                       reads="1", promotions="1", textures="0", snapshots="0")
+            elif "recttex_colors=1" in expected:
+                expected_counts.update(presents="1", submits="2", triangles="4", clears="0",
+                                       reads="2", promotions="1", textures="2", snapshots="0")
             elif "line_colors=1" in expected:
-                # Six quads and one triangle for the window copy. The
-                # sampling snapshot also flushes the pending second clear.
-                expected_counts.update(presents="1", submits="8", triangles="13", clears="2",
-                                       reads="5", promotions="1", textures="3", snapshots="2")
+                # The second clear now batches with the sampling quad.
+                expected_counts.update(presents="1", submits="7", triangles="13", clears="2",
+                                       reads="5", promotions="1", textures="3", snapshots="0")
             elif "copy_colors=1" in expected:
                 # Ten full copies and one patch each reverse rows with
-                # one triangle. Three sampling views, nine scissored fills
-                # and three textured quads require no texture uploads.
-                expected_counts.update(presents="1", submits="22", triangles="35", clears="4",
-                                       reads="13", promotions="1", textures="0", snapshots="14")
+                # one triangle. Each of three sampling draws can batch
+                # with earlier window commands now that binding a view
+                # no longer flushes the recorder to create a snapshot.
+                expected_counts.update(presents="1", submits="19", triangles="35", clears="4",
+                                       reads="13", promotions="1", textures="0", snapshots="0")
             elif "rectangle_colors=1" in expected:
                 # The two repeated color images share their uploads.
                 # Replaying the copy list must observe two different device
@@ -1929,12 +2792,14 @@ def graphics(vm, stream, directory, mesh=False, reference=None, program="gl", ca
             print("Verified", label, report[1])
         label = f"{program} {gl_arch}" if program == "gl" else program
         matched = (len(actual) - int(limited) - int(extended) - int(floored) - int(extra_level)
-                   - len(packed_differences) - len(line_differences) - len(indexed_differences)
+                   - len(packed_differences) - len(line_differences) - int(rect_level) - int(rect_storage) - len(indexed_differences)
                    - len(replay_differences) - len(buffer_differences) - int(high_zero)
-                   - len(uniform_differences))
+                   - len(uniform_differences) - int(overshoot))
         print(f"Matched {matched} Windows {label} results and verified process cleanup")
         if extra_level:
             print("WARP accepted a fifth mip at width eight. Verified E_INVALIDARG on DeadOS.")
+        if overshoot:
+            print("Windows exceeded 1.0 for UINT_MAX. Verified normalized uint vertex attributes on DeadOS.")
         if high_zero:
             print("Windows returned zero for 0xff000000. Verified all 32 uniform bits on DeadOS.")
         if uniform_differences:
@@ -1945,6 +2810,10 @@ def graphics(vm, stream, directory, mesh=False, reference=None, program="gl", ca
             print("Verified OpenGL buffer texture detachment separately for", ", ".join(buffer_differences))
         if indexed_differences:
             print("Verified OpenGL indexed buffer rules separately for", ", ".join(indexed_differences))
+        if rect_storage:
+            print("Windows accepted two immutable rectangle levels. Verified INVALID_OPERATION on DeadOS.")
+        if rect_level:
+            print("Windows accepted rectangle level one. Verified INVALID_VALUE on DeadOS.")
         if line_differences:
             print("Windows returned INVALID_ENUM on", ", ".join(line_differences),
                   "and DeadOS returned INVALID_OPERATION for the incompatible named targets.")
@@ -2050,6 +2919,66 @@ def verifier(distro, qemu, virgl=False):
     return [*distro, "python3", "-B", "scripts/verify_compositor.py"]
 
 
+def monitor_gpu(pid, output, serial):
+    # Correlate guest fences with the QEMU process. A busy 3D engine
+    # alone cannot distinguish SDL presentation from shader execution.
+    script = r"""
+$vm = Get-Process -Id __PID__ -ErrorAction Stop
+$null = $vm.Handle
+$last = ''
+$serial = '__SERIAL__'
+"Counters pid___PID__ include-zero-3d"
+while (!$vm.HasExited) {
+    $vm.Refresh()
+    $modules = ($vm.Modules.ModuleName | Where-Object {
+        $_ -match '^(ig.*icd|libvirgl|opengl32|nvoglv|atio|.*warp|mesa|gallium|.*llvmpipe|.*softpipe|.*swrast|.*swiftshader)'
+    }) -join ' '
+    if ($modules -ne $last) {
+        "Modules pid___PID__ $modules"
+        $last = $modules
+    }
+    # Bound the entire sampling call with serial byte offsets. This
+    # excludes boot, shutdown and interval-boundary samples offline.
+    $before = (Get-Item -LiteralPath $serial -ErrorAction SilentlyContinue).Length
+    # Record CPU and memory for this QEMU process at a known position
+    # in the trace. Keep idle 3D readings for the per-engine mean.
+    $vm.Refresh()
+    $stamp = [DateTime]::UtcNow.Ticks
+    $cpu = $vm.TotalProcessorTime.Ticks
+    $resident = $vm.WorkingSet64
+    $end = (Get-Item -LiteralPath $serial -ErrorAction SilentlyContinue).Length
+    if ($cpu -ne $null -and $resident -gt 0) {
+        "Host pid___PID__ $before $end $stamp $cpu $resident"
+    }
+    # Sample total host load in the same interval. Keep it separate
+    # from process CPU time and from the proof of QEMU GPU activity.
+    $paths = '\GPU Engine(*)\Utilization Percentage', '\Processor(_Total)\% Processor Time'
+    $samples = Get-Counter -Counter $paths -ErrorAction SilentlyContinue |
+        ForEach-Object { $_.CounterSamples | ForEach-Object {
+            if ($_.Status -in 0,1) {
+                if ($_.InstanceName -eq '_total') {
+                    "Load pid___PID__ $($_.CookedValue)"
+                } elseif ($_.InstanceName -like 'pid___PID___*' -and
+                          ($_.CookedValue -gt 0 -or ($_.CookedValue -eq 0 -and $_.InstanceName -like '*_engtype_3d'))) {
+                    "$($_.TimeStamp.ToUniversalTime().ToString('o')) $($_.InstanceName) $($_.CookedValue)"
+                }
+            }
+        } }
+    $after = (Get-Item -LiteralPath $serial -ErrorAction SilentlyContinue).Length
+    if ($samples) {
+        "Window pid___PID__ $before $after"
+        $samples
+    }
+    Start-Sleep -Milliseconds 500
+}
+"""
+    script = script.replace("__SERIAL__", str(serial.resolve()).replace("'", "''"))
+    return subprocess.Popen(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
+                             script.replace("__PID__", str(pid))],
+                            creationflags=subprocess.CREATE_NO_WINDOW,
+                            stdout=output, stderr=subprocess.STDOUT)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("iso", type=Path)
@@ -2058,11 +2987,18 @@ def main():
     workload.add_argument("--resize", action="store_true", help="Exercise Explorer corner sizing with USB input")
     workload.add_argument("--triangle", action="store_true", help="Exercise triangle.exe on a Gen6 development ISO")
     workload.add_argument("--paired-compare", action="store_true", help="Check standard runtime on a DevLink image")
+    parser.add_argument("--memory-mib", type=int, choices=(512, 768, 1024, 2048), default=2048,
+                        help="Guest RAM for graphics runs")
+    parser.add_argument("--stream-frames", type=int, default=6, choices=range(6, 3601, 2), metavar="N")
     parser.add_argument("--require-compute", action="store_true",
                         help="Require committed compute results from the VirGL2 device")
     parser.add_argument("--virgl", action="store_true", help="Use VirtIO VGA GL and require a fenced triangle readback")
+    parser.add_argument("--trace-dir", type=Path,
+                        help="Save a private serial trace per VM and sample Windows VirGL host counters")
     parser.add_argument("--readback-only", action="store_true",
                         help="Check VirGL D3D results and fences without capturing the SDL window")
+    parser.add_argument("--require-direct", action="store_true",
+                        help="Require every timed DxDiag D3D11 frame to present without readback")
     workload.add_argument("--dxgi-benchmark", action="store_true",
                           help="Run three visible D3D11 trials with VirGL and a temporary report disk")
     workload.add_argument("--standard-compare", action="store_true", help="Check standard runtime fallback")
@@ -2095,6 +3031,8 @@ def main():
         parser.error("VirGL screen comparison requires Linux Xvfb. Use --readback-only for local Windows QEMU.")
     if args.virgl and (args.d3d_capture or args.d3d_frames):
         parser.error("VirGL scanout has no QEMU surface for PNG capture")
+    if args.require_direct and not args.dxgi_benchmark:
+        parser.error("--require-direct requires --dxgi-benchmark")
     if args.dxgi_benchmark and not args.virgl:
         parser.error("--dxgi-benchmark requires --virgl")
     if args.virgl and (not (args.standard_compare or args.d3d_reference or args.d12_reference or args.d1_reference or args.d2_reference or args.d3_reference or args.d7_reference or args.d8_reference or args.d9_reference or args.gl_reference or args.dxgi_benchmark) or args.coverage):
@@ -2157,7 +3095,7 @@ def main():
         command = [
             args.qemu or "qemu-system-x86_64", "-machine", machine,
             "-accel", "kvm" if args.kvm else "tcg", "-cpu", "host" if args.kvm else "max",
-            "-smp", "2", "-m", "2048M" if run_graphics else "512M", *video,
+            "-smp", "2", "-m", f"{args.memory_mib}M" if run_graphics else "512M", *video,
             "-boot", "order=d",
             "-cdrom", str(args.iso.resolve(strict=True)), "-nic", "none",
             "-display", "sdl,gl=on" if args.virgl else "none",
@@ -2173,8 +3111,17 @@ def main():
         if args.resize or args.dxgi_benchmark:
             command += ["-device", "qemu-xhci,id=hc", "-device", "usb-kbd,bus=hc.0,port=1",
                         "-device", "usb-mouse,bus=hc.0,port=2"]
+        trace = None
+        if args.trace_dir:
+            args.trace_dir.mkdir(parents=True, exist_ok=True)
+            trace = Path(tempfile.mkdtemp(prefix="graphics-", dir=args.trace_dir))
+            print("Saving graphics trace in", trace, flush=True)
         with subprocess.Popen(command, startupinfo=startup) as vm:
+            monitor = None
             try:
+                if trace and os.name == "nt" and args.virgl:
+                    with (trace / "host-gpu.log").open("xb") as output:
+                        monitor = monitor_gpu(vm.pid, output, directory / "serial.log")
                 if os.name == "nt":
                     client = sockets.enter_context(listener.accept()[0])
                     listener.close()
@@ -2200,7 +3147,7 @@ def main():
                     if run_graphics:
                         shutdown = graphics(vm, stream, directory, args.mesh, reference, program,
                                             args.d3d_capture or args.suite_capture, args.d3d_frames, args.coverage,
-                                            args.virgl, args.readback_only, args.gl_arch, args.require_compute)
+                                            args.virgl, args.readback_only, args.gl_arch, args.require_compute, args.stream_frames)
                         if shutdown:
                             return
                     else:
@@ -2209,7 +3156,8 @@ def main():
                         from verify_dxgi import check
                         if vm.wait(timeout=30) != 0:
                             raise RuntimeError(f"QEMU exited with status {vm.returncode}")
-                        check((directory / "serial.log").read_text(errors="replace"), disk)
+                        check((directory / "serial.log").read_text(errors="replace"), disk,
+                              require_direct=args.require_direct)
                         return
                     if args.virgl and args.standard_compare:
                         check_virgl_draw((directory / "serial.log").read_text(errors="replace"), 132)
@@ -2226,6 +3174,15 @@ def main():
                     except subprocess.TimeoutExpired:
                         vm.kill()
                         vm.wait()
+                if monitor:
+                    try:
+                        monitor.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        monitor.kill()
+                        monitor.wait()
+                serial = directory / "serial.log"
+                if trace and serial.is_file():
+                    (trace / "serial.log").write_bytes(serial.read_bytes())
 
 
 if __name__ == "__main__":

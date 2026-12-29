@@ -19,15 +19,19 @@ macro_rules! proc {
 #[path = "gl_context/formats.rs"]
 mod formats;
 
-unsafe fn contains(names: *const u8, name: &[u8]) -> bool {
-    if names.is_null() {
-        return false;
-    }
+unsafe fn length(names: *const u8) -> usize {
     let mut n = 0;
     while unsafe { names.add(n).read_volatile() } != 0 {
         n += 1;
     }
-    unsafe { core::slice::from_raw_parts(names, n) }
+    n
+}
+
+unsafe fn contains(names: *const u8, name: &[u8]) -> bool {
+    if names.is_null() {
+        return false;
+    }
+    unsafe { core::slice::from_raw_parts(names, length(names)) }
         .split(|b| *b == b' ')
         .any(|v| v == name)
 }
@@ -145,6 +149,25 @@ pub extern "system" fn start() -> ! {
             ExitProcess(254)
         }
         glViewport(0, 0, 64, 64);
+        proc!(check, glGetStringi, (u32, u32) -> *const u8);
+        let mut count = 0;
+        glGetIntegerv(0x821d, &mut count);
+        let names = glGetString(0x1f03);
+        let all = !names.is_null()
+            && count > 0
+            && (0..count as u32).all(|i| {
+                let p = glGetStringi(0x1f03, i);
+                if p.is_null() {
+                    return false;
+                }
+                let name = core::slice::from_raw_parts(p, length(p));
+                !name.is_empty() && !name.contains(&b' ') && contains(names, name)
+            });
+        check("indexed_extensions", all && glGetError() == 0);
+        let end = glGetStringi(0x1f03, count as u32);
+        check("extension_end", end.is_null() && glGetError() == 0x501);
+        let bad = glGetStringi(0x1f00, 0);
+        check("extension_enum", bad.is_null() && glGetError() == 0x500);
         proc!(check, wglGetExtensionsStringARB, (Handle) -> *const u8);
         proc!(check, wglGetExtensionsStringEXT, () -> *const u8);
         proc!(check, wglCreateContextAttribsARB, (Handle, Handle, *const i32) -> Handle);

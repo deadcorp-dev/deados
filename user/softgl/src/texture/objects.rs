@@ -29,6 +29,7 @@ impl Textures {
                 let index = match target {
                     TEXTURE_BUFFER => self.current_buffer[self.unit],
                     TEXTURE_1D => self.current_line[self.unit],
+                    TEXTURE_RECTANGLE => self.current_rect[self.unit],
                     TEXTURE_2D => self.current[self.unit],
                     TEXTURE_2D_MULTISAMPLE => self.current_ms[self.unit],
                     _ => return Err(INVALID_ENUM),
@@ -54,6 +55,7 @@ impl Textures {
             Some(i) => &self.objects[i],
             None if slot.target == TEXTURE_2D => &self.default,
             None if slot.target == TEXTURE_1D => &self.default_line,
+            None if slot.target == TEXTURE_RECTANGLE => &self.default_rect,
             None if slot.target == TEXTURE_BUFFER => &self.default_buffer,
             None => &self.default_ms,
         }
@@ -64,6 +66,7 @@ impl Textures {
             Some(i) => &mut self.objects[i],
             None if slot.target == TEXTURE_2D => &mut self.default,
             None if slot.target == TEXTURE_1D => &mut self.default_line,
+            None if slot.target == TEXTURE_RECTANGLE => &mut self.default_rect,
             None if slot.target == TEXTURE_BUFFER => &mut self.default_buffer,
             None => &mut self.default_ms,
         }
@@ -92,12 +95,12 @@ impl Context {
         None
     }
 
-    // Commands applying to either ordinary target still exclude
+    // Commands applying to ordinary targets still exclude
     // multisample images and buffer views. A named command reports a target mismatch
     // as INVALID_OPERATION, while a bound call takes a target enum.
     pub(super) fn ordinary_slot(&mut self, texture: Texture) -> Option<Slot> {
         let slot = self.texture_slot(texture, None)?;
-        if !matches!(slot.target, TEXTURE_1D | TEXTURE_2D) {
+        if !matches!(slot.target, TEXTURE_1D | TEXTURE_RECTANGLE | TEXTURE_2D) {
             self.error(match texture {
                 Texture::Bound(_) => INVALID_ENUM,
                 Texture::Named(_) => INVALID_OPERATION,
@@ -111,14 +114,32 @@ impl Context {
         Some(self.texture_slot(texture, None)?.target)
     }
 
-    pub fn texture_matches(&mut self, texture: Texture, target: u32) -> bool {
-        self.texture_slot(texture, Some(target)).is_some()
+    // Rectangle and 2D textures share two-dimensional pixel transfers.
+    // Keep exact targets for commands such as compressed image replacement.
+    pub(super) fn plane_slot(&mut self, texture: Texture) -> Option<Slot> {
+        let slot = self.ordinary_slot(texture)?;
+        if slot.target == TEXTURE_1D {
+            self.error(match texture {
+                Texture::Bound(_) => INVALID_ENUM,
+                Texture::Named(_) => INVALID_OPERATION,
+            });
+            return None;
+        }
+        Some(slot)
+    }
+
+    pub fn image_target_matches(&mut self, texture: Texture, target: u32) -> bool {
+        if target == TEXTURE_2D {
+            self.plane_slot(texture).is_some()
+        } else {
+            self.texture_slot(texture, Some(target)).is_some()
+        }
     }
 
     pub fn create_textures(&mut self, target: u32, count: usize, emit: impl FnMut(usize, u32)) {
         if !matches!(
             target,
-            TEXTURE_1D | TEXTURE_2D | TEXTURE_2D_MULTISAMPLE | TEXTURE_BUFFER
+            TEXTURE_1D | TEXTURE_RECTANGLE | TEXTURE_2D | TEXTURE_2D_MULTISAMPLE | TEXTURE_BUFFER
         ) {
             return self.error(INVALID_ENUM);
         }
@@ -130,6 +151,7 @@ impl Context {
         let binding = match slot.target {
             TEXTURE_BUFFER => &mut t.current_buffer[unit],
             TEXTURE_1D => &mut t.current_line[unit],
+            TEXTURE_RECTANGLE => &mut t.current_rect[unit],
             TEXTURE_2D => &mut t.current[unit],
             _ => &mut t.current_ms[unit],
         };
@@ -156,6 +178,7 @@ impl Context {
         if id == 0 {
             for target in [
                 TEXTURE_1D,
+                TEXTURE_RECTANGLE,
                 TEXTURE_2D,
                 TEXTURE_2D_MULTISAMPLE,
                 TEXTURE_BUFFER,

@@ -1,5 +1,6 @@
 //! Parse a single std430 array assignment with optional scalar temporaries
 //! and an early return. Reject unsupported statements at compile time.
+use super::super::BOOL;
 use super::*;
 use crate::{
     arrays::STORAGE_SLOTS,
@@ -70,17 +71,15 @@ pub(in crate::shader) fn compile(src: &str) -> Result<Kernel> {
                 return Err("multiple compute guards unsupported");
             }
             p.expect("(")?;
-            let lhs = p.index(0)?;
-            let test = match p.next()? {
-                "<" => Comparison::Lt,
-                "<=" => Comparison::Le,
-                "==" => Comparison::Eq,
-                "!=" => Comparison::Ne,
-                ">=" => Comparison::Ge,
-                ">" => Comparison::Gt,
-                _ => return Err("expected unsigned comparison"),
+            let condition = p.expression(0, 0)?;
+            if condition.ty != BOOL {
+                return Err("expected unsigned comparison");
+            }
+            // The final mask is the guard itself. Keep its operands
+            // available to the existing bounds proof and CPU evaluator.
+            let Some(Node::Binary(Binary::Mask(test), lhs, rhs)) = p.kernel.nodes.pop() else {
+                return Err("expected unsigned comparison");
             };
-            let rhs = p.index(0)?;
             p.expect(")")?;
             let braces = p.take("{");
             p.expect("return")?;
@@ -346,11 +345,45 @@ impl<'s> Parser<'s> {
             self.expect(")")?;
             return Ok(v);
         }
+        if matches!(s, "~" | "-" | "+") {
+            // Bind above multiplication. Keep the recursion limit even
+            // for a long sequence of operators with no parentheses.
+            let operand = self.expression(9, depth + 1)?;
+            if operand.ty != UINT {
+                return Err("expected unsigned unary operand");
+            }
+            if s == "+" {
+                return Ok(operand);
+            }
+            let mask = self.push(UINT, Node::Constant(u32::MAX))?;
+            let op = if s == "~" { Binary::Xor } else { Binary::Mul };
+            return self.push(UINT, Node::Binary(op, operand.at, mask.at));
+        }
         if let Some(&(_, v)) = self.locals.iter().find(|(name, _)| *name == s) {
             return Ok(v);
         }
         if let Some(u) = self.kernel.uniforms.iter().find(|u| u.name == s) {
             return self.push(u.ty, Node::Uniform(u.location));
+        }
+        if s == "uint" && self.take("(") {
+            let mask = self.expression(0, depth + 1)?;
+            self.expect(")")?;
+            if mask.ty != BOOL {
+                return Err("expected unsigned comparison");
+            }
+            // Only a conversion to uint narrows the predicate to zero
+            // or one. Conditional selection uses the full mask.
+            let one = self.push(UINT, Node::Constant(1))?;
+            return self.push(UINT, Node::Binary(Binary::And, mask.at, one.at));
+        }
+        if matches!(s, "min" | "max") && self.peek() == Some("(") {
+            self.expect("(")?;
+            let a = self.index(depth + 1)?;
+            self.expect(",")?;
+            let b = self.index(depth + 1)?;
+            self.expect(")")?;
+            let op = if s == "min" { Binary::Min } else { Binary::Max };
+            return self.push(UINT, Node::Binary(op, a, b));
         }
         if s.starts_with("gl_") {
             let input = match s {
@@ -399,11 +432,17 @@ impl<'s> Parser<'s> {
                 ["|", ..] => (1, Binary::Or, 1),
                 ["^", ..] => (2, Binary::Xor, 1),
                 ["&", ..] => (3, Binary::And, 1),
-                ["<", "<", ..] => (4, Binary::Shl, 2),
-                [">", ">", ..] => (4, Binary::Shr, 2),
-                ["+", ..] => (5, Binary::Add, 1),
-                ["-", ..] => (5, Binary::Sub, 1),
-                ["*", ..] => (6, Binary::Mul, 1),
+                ["==", ..] => (4, Binary::Mask(Comparison::Eq), 1),
+                ["!=", ..] => (4, Binary::Mask(Comparison::Ne), 1),
+                ["<", "<", ..] => (6, Binary::Shl, 2),
+                [">", ">", ..] => (6, Binary::Shr, 2),
+                ["<", ..] => (5, Binary::Mask(Comparison::Lt), 1),
+                ["<=", ..] => (5, Binary::Mask(Comparison::Le), 1),
+                [">", ..] => (5, Binary::Mask(Comparison::Gt), 1),
+                [">=", ..] => (5, Binary::Mask(Comparison::Ge), 1),
+                ["+", ..] => (7, Binary::Add, 1),
+                ["-", ..] => (7, Binary::Sub, 1),
+                ["*", ..] => (8, Binary::Mul, 1),
                 _ => break,
             };
             if prec < min {
@@ -411,8 +450,20 @@ impl<'s> Parser<'s> {
             }
             self.words = &self.words[width..];
             let rhs = self.expression(prec + 1, depth + 1)?;
-            if lhs.ty != rhs.ty {
+            if lhs.ty != rhs.ty || lhs.ty == BOOL {
                 return Err("compute operand type mismatch");
+            }
+            if let Binary::Mask(test) = op {
+                if lhs.ty != UINT {
+                    return Err("expected unsigned comparison operands");
+                }
+                let (test, a, b) = match test {
+                    Comparison::Gt => (Comparison::Lt, rhs.at, lhs.at),
+                    Comparison::Le => (Comparison::Ge, rhs.at, lhs.at),
+                    _ => (test, lhs.at, rhs.at),
+                };
+                lhs = self.push(BOOL, Node::Binary(Binary::Mask(test), a, b))?;
+                continue;
             }
             let op = if lhs.ty == FLOAT {
                 match op {
@@ -425,6 +476,39 @@ impl<'s> Parser<'s> {
                 op
             };
             lhs = self.push(lhs.ty, Node::Binary(op, lhs.at, rhs.at))?;
+        }
+        if min == 0 && self.take("?") {
+            if lhs.ty != BOOL {
+                return Err("expected a conditional predicate");
+            }
+            let begin = self.kernel.nodes.len();
+            let yes = self.index(depth + 1)?;
+            self.expect(":")?;
+            let no = self.index(depth + 1)?;
+            // GLSL evaluates only the selected branch. Pure word arithmetic
+            // can be predicated, but neither a load nor its bounds check may
+            // execute speculatively. Locals evaluated before the test are safe.
+            if self.kernel.nodes[begin..]
+                .iter()
+                .any(|n| matches!(n, Node::Load(..)))
+            {
+                return Err("conditional storage load unsupported");
+            }
+            // Keep the repeated operand constant where possible. With
+            // mask = 0 or ~0, (mask & (x ^ k)) ^ k selects x on true.
+            // OR with k = ~yes instead selects x on false.
+            let simple =
+                |i: usize| matches!(self.kernel.nodes[i], Node::Constant(_) | Node::Uniform(_));
+            let (op, x, k) = if simple(yes) && !simple(no) {
+                let ones = self.push(UINT, Node::Constant(u32::MAX))?;
+                let key = self.push(UINT, Node::Binary(Binary::Xor, yes, ones.at))?;
+                (Binary::Or, no, key.at)
+            } else {
+                (Binary::And, yes, no)
+            };
+            let delta = self.push(UINT, Node::Binary(Binary::Xor, x, k))?;
+            let selected = self.push(UINT, Node::Binary(op, lhs.at, delta.at))?;
+            return self.push(UINT, Node::Binary(Binary::Xor, selected.at, k));
         }
         Ok(lhs)
     }

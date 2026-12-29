@@ -3,6 +3,19 @@ extern crate std;
 use super::*;
 use std::vec;
 
+#[test]
+fn packed_events_keep_full_width_counters_across_output_chunks() {
+    let boundaries = [0, 31, 32, 1023, 1024, u32::MAX as u64, u64::MAX];
+    assert_eq!(
+        std::format!("{}", TraceFields(&boundaries)),
+        "0OP1oOPP1oooooo3oooooooooooo?g!"
+    );
+    assert_eq!(std::format!("{}", TraceFields(&[7, 11, 8, 64])), "7;8P2c!");
+    let report = std::format!("{}", TraceFields(&[u64::MAX; 52]));
+    assert_eq!(&report[..52 * 13], "oooooooooooo?".repeat(52));
+    assert_eq!(&report[52 * 13..], "(!");
+}
+
 fn encode_draw(
     data: &[u32],
     texture: Option<virgl::Texture>,

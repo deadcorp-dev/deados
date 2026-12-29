@@ -7,6 +7,7 @@ mod layout;
 use layout::Layout;
 
 pub(super) const LINE: u32 = 0x0de0;
+const RECTANGLE: u32 = 0x84f5;
 pub(super) const PLANE: u32 = 0x0de1;
 
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
@@ -112,12 +113,29 @@ unsafe fn define(
     pixels: *const u8,
 ) {
     super::wgl::texture_update(expected == PLANE, |c| {
-        if target != expected {
+        if target != expected && !(expected == PLANE && target == RECTANGLE) {
             return c.error(0x500);
         }
         let Some(layout) = Layout::new(c, format, kind, w, h, false) else {
             return;
         };
+        if matches!(target, PLANE | RECTANGLE)
+            && level == 0
+            && border == 0
+            && internal == 0x8058
+            && matches!(format, 0x1908 | 0x80e1)
+            && kind == 0x1401
+            && c.unpack_rgba8(
+                target.into(),
+                [w, h],
+                pixels as usize,
+                &layout.rows,
+                None,
+                format == 0x80e1,
+            )
+        {
+            return;
+        }
         let Some(pixels) = layout.unpack(c, pixels) else {
             return;
         };
@@ -200,12 +218,27 @@ pub(super) unsafe fn upload(
     kind: u32,
     pixels: *const u8,
 ) {
-    if !c.texture_matches(target, expected) {
+    if !c.image_target_matches(target, expected) {
         return;
     }
     let Some(layout) = Layout::new(c, format, kind, w, h, false) else {
         return;
     };
+    if expected == PLANE
+        && level == 0
+        && matches!(format, 0x1908 | 0x80e1)
+        && kind == 0x1401
+        && c.unpack_rgba8(
+            target,
+            [w, h],
+            pixels as usize,
+            &layout.rows,
+            Some([x, y]),
+            format == 0x80e1,
+        )
+    {
+        return;
+    }
     let Some(pixels) = layout.unpack(c, pixels) else {
         return;
     };

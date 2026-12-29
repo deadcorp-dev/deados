@@ -7,6 +7,12 @@ struct Varyings {
     float4 position : SV_Position;
     float4 color : COLOR0;
 };
+Varyings packedVertex(Vertex v) {
+    Varyings o;
+    o.position = v.position;
+    o.color = v.color;
+    return o;
+}
 cbuffer Parameters : register(b0) {
     float4 scale;
     float4 offset;

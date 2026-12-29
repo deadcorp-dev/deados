@@ -325,6 +325,15 @@ impl<'a, B: Memory> Backend<'a, B> {
         Ok(())
     }
 
+    /// Wait through the current tail without giving up the active ring.
+    pub fn finish(&mut self, hw: &impl Registers) -> Outcome<()> {
+        self.live()?;
+        if self.active() {
+            self.wait(hw, self.ring.seqno())?;
+        }
+        Ok(())
+    }
+
     /// Wait for every submission, stop the ring and restore the registers
     /// `resume` found. Another RCS or copy engine user may then run.
     pub fn park(&mut self, hw: &mut impl Registers) -> Outcome<()> {
@@ -1128,7 +1137,10 @@ mod tests {
         assert_eq!(gt.read(ring::START), ring_address);
         assert_eq!(gt.read(ring::CONTROL), (RING_PAGES as u32 - 1) * 4096 | 1);
         assert!(backend.resume(&mut gt).is_ok());
+        assert!(backend.finish(&gt).is_ok());
+        assert!(backend.active());
         assert!(backend.park(&mut gt).is_ok());
+        assert!(backend.finish(&gt).is_ok());
         assert!(!backend.active());
         assert_eq!(gt.read(ring::CONTROL), 0);
         assert_eq!(Ring::snapshot(&gt), previous);

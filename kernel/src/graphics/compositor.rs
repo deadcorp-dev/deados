@@ -53,6 +53,20 @@ impl Channel {
         self.pending.is_none() && self.acquired.is_none()
     }
 
+    /// A client waiting to borrow the shared render target cannot
+    /// block the compositor itself or extend its original deadline.
+    pub fn wait_for_target(&self, owner: u32, now: u64, deadline: u64) -> bool {
+        !self.idle() && !self.owns(owner) && now < deadline
+    }
+
+    /// A pending wakeup has no damage proof yet. Once acquired, the
+    /// immutable transfer rectangles remain valid until retirement.
+    pub fn protects(&self, region: super::virtio::Region) -> bool {
+        self.acquired
+            .as_ref()
+            .is_some_and(|(_, frame)| frame.protects(region))
+    }
+
     pub fn stalled(&self, now: u64) -> Option<u32> {
         let since = self
             .acquired
@@ -108,6 +122,22 @@ impl Channel {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn target_wait_does_not_follow_coalesced_requests_past_the_deadline() {
+        let mut channel = Channel::default();
+        assert!(!channel.wait_for_target(9, 0, 64));
+        channel.bind(7, 1);
+        assert!(channel.wait_for_target(9, 1, 64));
+        assert!(!channel.wait_for_target(7, 1, 64));
+        assert!(channel.request(63));
+        assert!(!channel.wait_for_target(9, 64, 64));
+        channel.begin().unwrap();
+        assert!(!channel.wait_for_target(9, 2, 64));
+        channel.request(3);
+        channel.detach();
+        assert!(!channel.wait_for_target(9, 3, 64));
+    }
+
     #[test]
     fn stopped_image_load_does_not_consume_the_watchdog() {
         let mut channel = Channel::default();

@@ -15,7 +15,7 @@ pub(super) use queries::*;
 mod raster;
 pub(in crate::dxgi) use raster::draw12;
 mod raster_state;
-pub(super) use raster::Batch;
+pub(super) use raster::{Batch, Surface};
 pub(super) use raster_state::*;
 mod state;
 mod stream;
@@ -381,7 +381,7 @@ unsafe fn bind_shader(ctx: *mut Immediate, s: *mut ShaderObject, stage: Option<u
         if !compatible(ctx, s, SHADER_TABLE.as_ptr()) || !s.is_null() && (*s).id != id {
             return fault(ctx);
         }
-        if matches!(stage, Some(0..=2)) {
+        if matches!(stage, Some(0..=2)) && !(*ctx).batch.detached_only() {
             resolve_draws(ctx);
         }
         let state = &mut (*ctx).state;
@@ -662,7 +662,13 @@ pub(super) unsafe extern "system" fn set_targets(
             shape = Some(layout);
             next[i] = view;
         }
-        resolve_draws(ctx);
+        if (*ctx)
+            .batch
+            .detach_target(&(*ctx).state, &next, depth)
+            .is_none()
+        {
+            resolve_draws(ctx);
+        }
         let s = &mut (*ctx).state;
         // Only views sharing a slice and a mip conflict, in any stage.
         for source in s

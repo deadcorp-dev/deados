@@ -230,6 +230,102 @@ pub(super) unsafe extern "system" fn glGetVertexArrayIndexed64iv(
     })
 }
 
+// Floating generic attributes use the same current state and immediate
+// vertex path for all source widths. Only the N forms are normalized.
+macro_rules! float_scalars {
+    ($ty:ty,$one:ident,$two:ident,$three:ident,$four:ident) => {
+        pub(super) unsafe extern "system" fn $one(i: u32, x: $ty) {
+            command(Command::Attribute(i, [x as f32, 0., 0., 1.]))
+        }
+        pub(super) unsafe extern "system" fn $two(i: u32, x: $ty, y: $ty) {
+            command(Command::Attribute(i, [x as f32, y as f32, 0., 1.]))
+        }
+        pub(super) unsafe extern "system" fn $three(i: u32, x: $ty, y: $ty, z: $ty) {
+            command(Command::Attribute(i, [x as f32, y as f32, z as f32, 1.]))
+        }
+        pub(super) unsafe extern "system" fn $four(i: u32, x: $ty, y: $ty, z: $ty, w: $ty) {
+            command(Command::Attribute(
+                i,
+                [x as f32, y as f32, z as f32, w as f32],
+            ))
+        }
+    };
+}
+
+macro_rules! float_vector {
+    ($name:ident,$ty:ty,$n:literal,$convert:expr) => {
+        pub(super) unsafe extern "system" fn $name(index: u32, ptr: *const $ty) {
+            if ptr.is_null() {
+                return invalid();
+            }
+            // SAFETY: the caller supplies $n readable components, possibly unaligned.
+            let input = unsafe { ptr.cast::<[$ty; $n]>().read_unaligned() };
+            let mut values = [0., 0., 0., 1.];
+            values[..$n].copy_from_slice(&input.map($convert));
+            command(Command::Attribute(index, values))
+        }
+    };
+    ($name:ident,$ty:ty,$n:literal) => {
+        float_vector!($name, $ty, $n, |v| v as f32);
+    };
+}
+
+float_scalars!(
+    f32,
+    glVertexAttrib1f,
+    glVertexAttrib2f,
+    glVertexAttrib3f,
+    glVertexAttrib4f
+);
+float_scalars!(
+    f64,
+    glVertexAttrib1d,
+    glVertexAttrib2d,
+    glVertexAttrib3d,
+    glVertexAttrib4d
+);
+float_scalars!(
+    i16,
+    glVertexAttrib1s,
+    glVertexAttrib2s,
+    glVertexAttrib3s,
+    glVertexAttrib4s
+);
+float_vector!(glVertexAttrib1fv, f32, 1);
+float_vector!(glVertexAttrib2fv, f32, 2);
+float_vector!(glVertexAttrib3fv, f32, 3);
+float_vector!(glVertexAttrib4fv, f32, 4);
+float_vector!(glVertexAttrib1dv, f64, 1);
+float_vector!(glVertexAttrib2dv, f64, 2);
+float_vector!(glVertexAttrib3dv, f64, 3);
+float_vector!(glVertexAttrib4dv, f64, 4);
+float_vector!(glVertexAttrib1sv, i16, 1);
+float_vector!(glVertexAttrib2sv, i16, 2);
+float_vector!(glVertexAttrib3sv, i16, 3);
+float_vector!(glVertexAttrib4sv, i16, 4);
+float_vector!(glVertexAttrib4bv, i8, 4);
+float_vector!(glVertexAttrib4iv, i32, 4);
+float_vector!(glVertexAttrib4ubv, u8, 4);
+float_vector!(glVertexAttrib4usv, u16, 4);
+float_vector!(glVertexAttrib4uiv, u32, 4);
+
+// Use the same signed conversion as vertex arrays and current Windows
+// contexts. The minimum integer is clamped and zero maps to zero.
+float_vector!(glVertexAttrib4Nbv, i8, 4, |v| (v as f32 / i8::MAX as f32)
+    .max(-1.));
+float_vector!(glVertexAttrib4Nsv, i16, 4, |v| (v as f32 / i16::MAX as f32)
+    .max(-1.));
+float_vector!(glVertexAttrib4Niv, i32, 4, |v| (v as f32 / i32::MAX as f32)
+    .max(-1.));
+float_vector!(glVertexAttrib4Nubv, u8, 4, |v| v as f32 / u8::MAX as f32);
+float_vector!(glVertexAttrib4Nusv, u16, 4, |v| v as f32 / u16::MAX as f32);
+float_vector!(glVertexAttrib4Nuiv, u32, 4, |v| v as f32 / u32::MAX as f32);
+
+pub(super) unsafe extern "system" fn glVertexAttrib4Nub(index: u32, x: u8, y: u8, z: u8, w: u8) {
+    // SAFETY: all four bytes remain live through the synchronous copy.
+    unsafe { glVertexAttrib4Nubv(index, [x, y, z, w].as_ptr()) }
+}
+
 // OpenGL 3.0 pure integer inputs. Only the current value query returns
 // four components. Array properties use the same state as the float API.
 unsafe fn integer_query(index: u32, key: u32, out: *mut u32) {

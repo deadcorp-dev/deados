@@ -4,7 +4,13 @@ use core::{ffi::c_void, ptr};
 type GlSync = *mut c_void;
 
 pub(super) unsafe extern "system" fn glFenceSync(condition: u32, flags: u32) -> GlSync {
-    ptr::without_provenance_mut(current(|c, _| c.fence_sync(condition, flags)))
+    ptr::without_provenance_mut(current(|c, _| {
+        c.fence_sync_with(
+            condition,
+            flags,
+            crate::graphics_api::coverage::capture_fence,
+        )
+    }))
 }
 
 pub(super) unsafe extern "system" fn glIsSync(sync: GlSync) -> u8 {

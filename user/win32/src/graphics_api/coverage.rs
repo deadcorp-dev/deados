@@ -38,8 +38,29 @@ pub(crate) fn provider<const API: u8>() -> deados_softgl::CoverageSource {
         .with_linear(tiles::sample::<API, true>)
         .with_projective(tiles::sample::<API, false>)
         .with_projective_linear(tiles::sample::<API, true>, API == D3D)
-        .with_words(tiles::transform);
+        .with_words(tiles::transform)
+        .with_word_prefix(word_prefix());
     source
+}
+
+fn word_prefix() -> bool {
+    #[cfg(any(feature = "reference-coverage", feature = "gen6-coverage"))]
+    return false;
+    #[cfg(not(any(feature = "reference-coverage", feature = "gen6-coverage")))]
+    {
+        use core::sync::atomic::{AtomicU8, Ordering};
+        use deados_abi::{WORD_WRITE_SECOND, graphics::COMPUTE_WORDS};
+        // Only the packet format is immutable. Device readiness may change.
+        static FORMAT: AtomicU8 = AtomicU8::new(0);
+        match FORMAT.load(Ordering::Relaxed) {
+            0 => {
+                let ok = crate::d3dkmt::call(COMPUTE_WORDS, &[WORD_WRITE_SECOND]) == Ok(1);
+                FORMAT.store(1 + u8::from(ok), Ordering::Relaxed);
+                ok
+            }
+            v => v == 2,
+        }
+    }
 }
 
 /// VirGL exposes compute independently of the Gen6 rasterizer. A local
@@ -49,7 +70,63 @@ pub(crate) fn compute_words() -> Option<deados_softgl::CoverageSource> {
     if crate::d3dkmt::call(COMPUTE_WORDS, &[]) != Ok(1) {
         return None;
     }
-    Some(deados_softgl::CoverageSource::default().with_words(virgl_words))
+    Some(
+        deados_softgl::CoverageSource::default()
+            .with_words(virgl_words)
+            .with_stream(stream_call)
+            .with_word_prefix(word_prefix()),
+    )
+}
+
+use core::sync::atomic::AtomicU64;
+static STREAM_POSTED: AtomicU64 = AtomicU64::new(0);
+static STREAM_RETIRED: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn stream_call(args: &[u32]) -> Option<u32> {
+    use deados_abi::graphics as op;
+    let result = crate::d3dkmt::call(op::WORD_STREAM, args).ok()?;
+    if matches!(
+        args[0],
+        op::STREAM_RUN | op::STREAM_COPY | op::STREAM_PATCH | op::STREAM_DRAW | op::STREAM_IMAGE
+    ) {
+        posted();
+    }
+    Some(result)
+}
+
+pub(super) fn posted() {
+    STREAM_POSTED.fetch_add(1, core::sync::atomic::Ordering::Release);
+}
+
+/// Only posted work can require a device fence. Software-only contexts
+/// have no device transport. Completing an earlier capture cannot retire
+/// a concurrent submission that came after it.
+pub(crate) fn capture_fence() -> Result<Option<deados_softgl::stream::Fence>, ()> {
+    use core::sync::atomic::Ordering;
+    let posted = STREAM_POSTED.load(Ordering::Acquire);
+    if STREAM_RETIRED.load(Ordering::Acquire) >= posted {
+        return Ok(None);
+    }
+    let pending = deados_softgl::stream::Fence::capture(stream_call)?;
+    if pending.is_none() {
+        STREAM_RETIRED.fetch_max(posted, Ordering::Release);
+    }
+    Ok(pending)
+}
+
+/// Explicit finish also covers outputs whose last name disappeared.
+pub(crate) fn finish_streams() -> bool {
+    use core::sync::atomic::Ordering;
+    let fence = STREAM_POSTED.load(Ordering::Acquire);
+    if STREAM_RETIRED.load(Ordering::Acquire) >= fence {
+        return true;
+    }
+    if stream_call(&[deados_abi::graphics::STREAM_WAIT]) != Some(1) {
+        return false;
+    }
+    // Concurrent callers must never publish another thread's later work.
+    STREAM_RETIRED.fetch_max(fence, Ordering::Release);
+    true
 }
 
 fn virgl_words(
@@ -94,7 +171,7 @@ fn virgl_words(
 }
 
 /// Distinguish a fully committed transform from a successful first tile.
-pub(crate) fn report_virgl_words(raw: bool, paired: bool, floating: bool) {
+pub(crate) fn report_virgl_words(raw: bool, paired: bool, floating: bool, fused: bool) {
     use core::sync::atomic::{AtomicU32, Ordering};
     static REPORTED: AtomicU32 = AtomicU32::new(0);
     let kind = usize::from(raw) + 2 * usize::from(paired) + 4 * usize::from(floating);
@@ -110,6 +187,19 @@ pub(crate) fn report_virgl_words(raw: bool, paired: bool, floating: bool) {
     ];
     if REPORTED.fetch_or(1 << kind, Ordering::Relaxed) & (1 << kind) == 0 {
         unsafe { crate::OutputDebugStringA(labels[kind].as_ptr().cast()) }
+    }
+    if fused {
+        let bit = 1 << (kind + 8);
+        if REPORTED.fetch_or(bit, Ordering::Relaxed) & bit == 0 {
+            let labels: [&[u8]; 4] = [
+                b"VirGL fused uint structured\0",
+                b"VirGL fused uint raw\0",
+                b"VirGL fused float structured\0",
+                b"VirGL fused float raw\0",
+            ];
+            let index = 2 * usize::from(floating) + usize::from(raw);
+            unsafe { crate::OutputDebugStringA(labels[index].as_ptr().cast()) }
+        }
     }
 }
 
@@ -350,6 +440,8 @@ mod tiles {
                     41 => value.wrapping_shl(rhs),
                     60 => value | rhs,
                     82 => value.wrapping_mul(rhs),
+                    83 => value.max(rhs),
+                    84 => value.min(rhs),
                     85 => value.wrapping_shr(rhs),
                     87 => value ^ rhs,
                     128 | 184 => {

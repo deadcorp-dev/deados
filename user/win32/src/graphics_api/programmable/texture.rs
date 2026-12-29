@@ -140,7 +140,7 @@ pub(super) unsafe extern "system" fn glCopyTextureSubImage1D(
     w: i32,
 ) {
     current(|c, s| {
-        if c.texture_matches(Named(name), pixels::LINE) {
+        if c.image_target_matches(Named(name), pixels::LINE) {
             c.copy_sub_image(s, Named(name), level, [xoffset, 0], [x, y], [w, 1])
         }
     })
@@ -157,7 +157,7 @@ pub(super) unsafe extern "system" fn glCopyTextureSubImage2D(
     h: i32,
 ) {
     current(|c, s| {
-        if c.texture_matches(Named(name), pixels::PLANE) {
+        if c.image_target_matches(Named(name), pixels::PLANE) {
             c.copy_sub_image(s, Named(name), level, [xoffset, yoffset], [x, y], [w, h])
         }
     })

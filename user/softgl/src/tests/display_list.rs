@@ -601,3 +601,24 @@ fn nested_offset_commands_obey_the_reported_limit() {
     c.submit(&mut s, Call(1));
     assert_eq!(c.take_error(), 0x503);
 }
+
+#[test]
+fn conditional_replay_skips_cached_geometry_but_updates_current_state() {
+    let (mut c, mut s) = setup();
+    record(&mut c, &mut s, 1, 0., RED);
+    c.submit(&mut s, Call(1));
+    c.submit(&mut s, Clear(0x4100));
+    c.submit(&mut s, Normal([0., 1., 0.]));
+    let stats = s.list_stats();
+    c.begin_query(0x8914, 1);
+    c.end_query(0x8914);
+    c.submit(&mut s, BeginConditionalRender(1, 0x8e13));
+    assert!(!c.submit_grouped(&mut s, Call(1)));
+    assert_eq!(s.list_stats(), stats);
+    assert_eq!(c.normal, [1., 0., 0.]);
+    assert_eq!(s.pixels()[8 * 16 + 8], 0);
+    c.submit(&mut s, EndConditionalRender);
+    c.submit(&mut s, Call(1));
+    assert_eq!(s.pixels()[8 * 16 + 8], 0xff0000);
+    assert_eq!(c.take_error(), 0);
+}
