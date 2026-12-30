@@ -1,8 +1,42 @@
-//! Classic USER nonclient drawing adapted from the original nonclient owner.
+//! USER nonclient drawing for Classic and Windows 11.
 //! Insets and rendering share one session metric policy; applications do not
 //! draw captions, frame edges or the system close control themselves.
 use crate::win32k::gdi::{Font, Pixels, Rect, fill_rect};
 use deados_abi::{CAPTION_BUTTON_WIDTH, CAPTION_HEIGHT, FRAME_BORDER, SYSTEM_COLORS_RGB as COLORS};
+mod modern;
+
+pub const CLOSE: u32 = 1;
+pub const MAXIMIZE: u32 = 0x10000;
+pub const MINIMIZE: u32 = 0x20000;
+
+/// Horizontal inset of a rounded frame, measured from the nearest outer row.
+/// The shape stays inside the border so no client pixels are lost.
+pub const CORNER: [i32; 6] = [5, 3, 2, 1, 1, 0];
+
+pub fn button_rect(width: u32, modern: bool, button: u32) -> Rect {
+    if modern {
+        // Keep all three buttons reachable even on narrow tool windows.
+        let w = deados_abi::MODERN_BUTTON_WIDTH.min((width as i32 - 2).max(0) / 3);
+        let right = width as i32
+            - 1
+            - w * match button {
+                CLOSE => 0,
+                MAXIMIZE => 1,
+                _ => 2,
+            };
+        Rect {
+            left: right - w,
+            right,
+            top: 1,
+            bottom: FRAME_BORDER + CAPTION_HEIGHT,
+        }
+    } else if button == CLOSE {
+        close_rect(width)
+    } else {
+        size_rect(width, button == MAXIMIZE)
+    }
+}
+
 fn inset(r: Rect, n: i32) -> Rect {
     Rect {
         left: r.left + n,
@@ -195,7 +229,15 @@ fn size_button(
         box_rect(canvas, x + 1, y, 9, 8);
     }
 }
-pub fn additional_edges(canvas: &mut impl Pixels, caption: bool, border: usize, client_edge: bool) {
+pub fn additional_edges(
+    canvas: &mut impl Pixels,
+    caption: bool,
+    border: usize,
+    client_edge: bool,
+    appearance: deados_abi::Appearance,
+) {
+    let modern = appearance.modern();
+    let colors = deados_abi::system_colors_rgb(appearance);
     let (width, height) = canvas.dimensions();
     let base = border - if client_edge { 2 } else { 0 };
     let outer = Rect {
@@ -205,15 +247,20 @@ pub fn additional_edges(canvas: &mut impl Pixels, caption: bool, border: usize, 
         bottom: height as i32,
     };
     if !caption && base != 0 {
-        edge(canvas, outer, COLORS[6], COLORS[6]);
+        edge(canvas, outer, colors[6], colors[6]);
     }
     if client_edge {
         let mut area = inset(outer, base as i32);
         if caption {
             area.top += CAPTION_HEIGHT;
         }
-        let inner = edge(canvas, area, COLORS[16], COLORS[20]);
-        edge(canvas, inner, COLORS[21], COLORS[22]);
+        if modern {
+            let inner = edge(canvas, area, colors[16], colors[16]);
+            edge(canvas, inner, colors[5], colors[5]);
+        } else {
+            let inner = edge(canvas, area, colors[16], colors[20]);
+            edge(canvas, inner, colors[21], colors[22]);
+        }
     }
 }
 pub fn paint(
@@ -228,7 +275,11 @@ pub fn paint(
     size_buttons: u32,
     maximized: bool,
     size_pressed: u32,
+    appearance: deados_abi::Appearance,
+    rounded: bool,
+    hot: u32,
 ) {
+    let modern = appearance.modern();
     let (width, height) = canvas.dimensions();
     let outer = Rect {
         left: 0,
@@ -236,6 +287,135 @@ pub fn paint(
         right: width as i32,
         bottom: height as i32,
     };
+    let (caption, right) = if modern {
+        modern::paint(
+            canvas,
+            outer,
+            appearance,
+            active,
+            system_menu,
+            close_enabled,
+            size_buttons,
+            maximized,
+            rounded,
+            hot,
+            if close_pressed { CLOSE } else { size_pressed },
+        )
+    } else {
+        classic(
+            canvas,
+            outer,
+            active,
+            system_menu,
+            close_enabled,
+            close_pressed,
+            size_buttons,
+            maximized,
+            size_pressed,
+        )
+    };
+    let mut logical = deados_abi::LogicalFont {
+        height: if modern { -12 } else { -11 },
+        weight: if modern { 400 } else { 700 },
+        ..deados_abi::LogicalFont::default()
+    };
+    let face: &[u8] = if modern { b"Selawik" } else { b"Tahoma" };
+    for (out, byte) in logical.face.iter_mut().zip(face) {
+        *out = u16::from(*byte);
+    }
+    if let Ok(selection) = font.resolve(&logical) {
+        let cell = font.cell_height(selection).unwrap_or(16);
+        // The text owner clips to this actual caption rectangle, including
+        // the close control's reserved pixels, rather than a fixed title size.
+        struct Clip<'a, P: Pixels> {
+            pixels: &'a mut P,
+            rect: Rect,
+        }
+        impl<P: Pixels> Pixels for Clip<'_, P> {
+            fn dimensions(&self) -> (u32, u32) {
+                self.pixels.dimensions()
+            }
+            fn read(&self, x: u32, y: u32) -> Option<u32> {
+                if (x as i32) >= self.rect.left
+                    && (x as i32) < self.rect.right
+                    && (y as i32) >= self.rect.top
+                    && (y as i32) < self.rect.bottom
+                {
+                    self.pixels.read(x, y)
+                } else {
+                    None
+                }
+            }
+            fn write(&mut self, x: u32, y: u32, color: u32) {
+                if self.read(x, y).is_some() {
+                    self.pixels.write(x, y, color);
+                }
+            }
+            fn blend(&mut self, x: u32, y: u32, color: u32, coverage: u8) {
+                if (x as i32) >= self.rect.left
+                    && (x as i32) < self.rect.right
+                    && (y as i32) >= self.rect.top
+                    && (y as i32) < self.rect.bottom
+                {
+                    self.pixels.blend(x, y, color, coverage);
+                }
+            }
+        }
+        let mut title_left = caption.left + if modern { 7 } else { 2 };
+        let height = caption.bottom - caption.top;
+        if let Some(image) = icon.filter(|_| right - title_left >= 16) {
+            let ox = title_left;
+            let oy = caption.top + (height - 16) / 2;
+            for y in 0..16 {
+                for x in 0..16 {
+                    let pixel = image[y * 16 + x];
+                    let (px, py) = ((ox + x as i32) as u32, (oy + y as i32) as u32);
+                    let base = if pixel & 0x80000000 != 0 {
+                        canvas.read(px, py).unwrap_or(0) & 0x00ffffff
+                    } else {
+                        0
+                    };
+                    canvas.write(px, py, base ^ (pixel & 0x00ffffff));
+                }
+            }
+            title_left += if modern { 22 } else { 18 };
+        }
+        let rect = Rect {
+            left: title_left,
+            right,
+            ..caption
+        };
+        let mut clip = Clip {
+            pixels: canvas,
+            rect,
+        };
+        font.draw_selected(
+            &mut clip,
+            title,
+            rect.left,
+            caption.top + (height - cell) / 2,
+            selection,
+            if modern {
+                modern::ink(appearance, active)
+            } else {
+                COLORS[if active { 9 } else { 19 }]
+            },
+        );
+    }
+}
+
+fn classic(
+    canvas: &mut impl Pixels,
+    outer: Rect,
+    active: bool,
+    system_menu: bool,
+    close_enabled: bool,
+    close_pressed: bool,
+    size_buttons: u32,
+    maximized: bool,
+    size_pressed: u32,
+) -> (Rect, i32) {
+    let width = outer.right as u32;
     let inner = edge(canvas, outer, COLORS[20], COLORS[21]);
     let inner = edge(canvas, inner, COLORS[22], COLORS[16]);
     edge(canvas, inner, COLORS[15], COLORS[15]);
@@ -308,88 +488,7 @@ pub fn paint(
             }
         }
     }
-    let mut logical = deados_abi::LogicalFont {
-        height: -11,
-        weight: 700,
-        ..deados_abi::LogicalFont::default()
-    };
-    for (out, byte) in logical.face.iter_mut().zip(b"Tahoma") {
-        *out = u16::from(*byte);
-    }
-    if let Ok(selection) = font.resolve(&logical) {
-        let cell = font.cell_height(selection).unwrap_or(16);
-        // The text owner clips to this actual caption rectangle, including
-        // the close control's reserved pixels, rather than a fixed title size.
-        struct Clip<'a, P: Pixels> {
-            pixels: &'a mut P,
-            rect: Rect,
-        }
-        impl<P: Pixels> Pixels for Clip<'_, P> {
-            fn dimensions(&self) -> (u32, u32) {
-                self.pixels.dimensions()
-            }
-            fn read(&self, x: u32, y: u32) -> Option<u32> {
-                if (x as i32) >= self.rect.left
-                    && (x as i32) < self.rect.right
-                    && (y as i32) >= self.rect.top
-                    && (y as i32) < self.rect.bottom
-                {
-                    self.pixels.read(x, y)
-                } else {
-                    None
-                }
-            }
-            fn write(&mut self, x: u32, y: u32, color: u32) {
-                if self.read(x, y).is_some() {
-                    self.pixels.write(x, y, color);
-                }
-            }
-            fn blend(&mut self, x: u32, y: u32, color: u32, coverage: u8) {
-                if (x as i32) >= self.rect.left
-                    && (x as i32) < self.rect.right
-                    && (y as i32) >= self.rect.top
-                    && (y as i32) < self.rect.bottom
-                {
-                    self.pixels.blend(x, y, color, coverage);
-                }
-            }
-        }
-        let mut title_left = caption.left + 2;
-        if let Some(image) = icon.filter(|_| right - title_left >= 16) {
-            let ox = title_left;
-            let oy = caption.top + (CAPTION_HEIGHT - 1 - 16) / 2;
-            for y in 0..16 {
-                for x in 0..16 {
-                    let pixel = image[y * 16 + x];
-                    let (px, py) = ((ox + x as i32) as u32, (oy + y as i32) as u32);
-                    let base = if pixel & 0x80000000 != 0 {
-                        canvas.read(px, py).unwrap_or(0) & 0x00ffffff
-                    } else {
-                        0
-                    };
-                    canvas.write(px, py, base ^ (pixel & 0x00ffffff));
-                }
-            }
-            title_left += 18;
-        }
-        let rect = Rect {
-            left: title_left,
-            right,
-            ..caption
-        };
-        let mut clip = Clip {
-            pixels: canvas,
-            rect,
-        };
-        font.draw_selected(
-            &mut clip,
-            title,
-            rect.left,
-            caption.top + (CAPTION_HEIGHT - 1 - cell) / 2,
-            selection,
-            COLORS[if active { 9 } else { 19 }],
-        );
-    }
+    (caption, right)
 }
 
 #[cfg(test)]

@@ -11,6 +11,7 @@ struct SceneLayer {
     width: u32,
     offset: usize,
     paint_snapshot: Option<PaintSnapshot>,
+    rounded: bool,
     surface_color: u32,
     bounds: Rect,
     visible: Rect,
@@ -151,7 +152,27 @@ fn copy_scene_pixels(arena: &[u8], offset: usize, pixels: &mut [u32]) {
     }
 }
 
+// Both the compositor and hit testing use the unclipped outer bounds.
+fn corner_inset(bounds: Rect, y: i32) -> i32 {
+    let edge = (y - bounds.top).min(bounds.bottom - 1 - y);
+    frame::CORNER.get(edge as usize).copied().unwrap_or(0)
+}
+
 impl SceneLayer {
+    fn covers(&self, area: Rect) -> bool {
+        let v = self.visible;
+        if v.left > area.left || v.top > area.top || v.right < area.right || v.bottom < area.bottom
+        {
+            return false;
+        }
+        if !self.rounded {
+            return true;
+        }
+        let inset =
+            corner_inset(self.bounds, area.top).max(corner_inset(self.bounds, area.bottom - 1));
+        area.left >= self.bounds.left + inset && area.right <= self.bounds.right - inset
+    }
+
     fn offset(&self, x: i32, y: i32) -> usize {
         let local_x = (x - self.bounds.left) as usize;
         let local_y = (y - self.bounds.top) as usize;
@@ -159,6 +180,15 @@ impl SceneLayer {
     }
 
     fn composite_span(&self, arena: &[u8], y: i32, v: Rect, origin_x: i32, span: &mut [u32]) {
+        let mut v = v;
+        if self.rounded {
+            let inset = corner_inset(self.bounds, y);
+            v.left = v.left.max(self.bounds.left + inset);
+            v.right = v.right.min(self.bounds.right - inset);
+            if v.left >= v.right {
+                return;
+            }
+        }
         let start = (v.left - origin_x) as usize;
         let end = (v.right - origin_x) as usize;
         let offset = self.offset(v.left, y);
@@ -197,28 +227,29 @@ impl SceneLayer {
 }
 
 impl Window {
+    pub(super) fn rounded(self, modern: bool) -> bool {
+        modern
+            && self.caption
+            && !self.child
+            && !self.maximized
+            && self.width >= 32
+            && self.height >= 32
+    }
+
     pub(super) fn insets(self) -> (usize, usize, usize, usize) {
+        // A popup can be shorter than its caption. Clip the insets to the
+        // current surface and preserve the style for the next resize.
+        let (width, height) = (self.width as usize, self.height as usize);
+        let left = self.border.min(width);
+        let mut top = self.border;
         if self.caption {
-            (
-                self.border,
-                self.border
-                    + deados_abi::CAPTION_HEIGHT as usize
-                    + if self.menu_bar {
-                        deados_abi::MENU_BAR_HEIGHT as usize
-                    } else {
-                        0
-                    },
-                self.border,
-                self.border,
-            )
-        } else {
-            // A child may start with no surface until its parent lays it out.
-            // Keep the requested border intact for a subsequent resize.
-            let (width, height) = (self.width as usize, self.height as usize);
-            let left = self.border.min(width);
-            let top = self.border.min(height);
-            (left, top, self.border.min(width - left), self.border.min(height - top))
+            top += deados_abi::CAPTION_HEIGHT as usize;
+            if self.menu_bar {
+                top += deados_abi::MENU_BAR_HEIGHT as usize;
+            }
         }
+        let top = top.min(height);
+        (left, top, self.border.min(width - left), self.border.min(height - top))
     }
 }
 fn intersect(a: Rect, b: Rect) -> Rect {
@@ -490,17 +521,25 @@ impl Session<'_> {
         Ok(self.child_at(parent, screen, skip).map_or(parent, |w| w.id))
     }
 
+    fn hit_root(&self, window: Window, point: (i32, i32)) -> bool {
+        if !contains(self.clipped_bounds(window), point) {
+            return false;
+        }
+        if !window.rounded(self.appearance.modern()) {
+            return true;
+        }
+        let bounds = self.bounds(window);
+        let inset = corner_inset(bounds, point.1);
+        point.0 >= bounds.left + inset && point.0 < bounds.right - inset
+    }
+
     pub fn window_at_point(&self, point: (i32, i32)) -> u32 {
         let Some(mut w) = self
             .windows
             .iter()
             .flatten()
             .filter(|w| {
-                !w.child
-                    && w.visible
-                    && !w.minimized
-                    && w.enabled
-                    && contains(self.clipped_bounds(**w), point)
+                !w.child && w.visible && !w.minimized && w.enabled && self.hit_root(**w, point)
             })
             .max_by_key(|w| self.stack_key(**w))
             .copied()
@@ -520,9 +559,7 @@ impl Session<'_> {
         self.windows
             .iter()
             .flatten()
-            .filter(|w| {
-                !w.child && w.visible && !w.minimized && contains(self.clipped_bounds(**w), point)
-            })
+            .filter(|w| !w.child && w.visible && !w.minimized && self.hit_root(**w, point))
             .max_by_key(|w| self.stack_key(**w))
             .copied()
     }
@@ -790,6 +827,7 @@ impl Session<'_> {
                 width: window.width,
                 offset: window.offset,
                 paint_snapshot: window.paint_snapshot,
+                rounded: window.rounded(self.appearance.modern()),
                 surface_color: window.surface_color,
                 bounds,
                 visible,
@@ -1018,15 +1056,9 @@ impl Session<'_> {
             let span_len = (area.right - area.left) as usize;
             // Opaque BGRX layers fully beneath a covering window cannot affect
             // this rectangle, and a covering base needs no background fill.
-            let covered = layers.iter().rposition(|layer| {
-                layer.as_ref().is_some_and(|l| {
-                    let v = l.visible;
-                    v.left <= area.left
-                        && v.top <= area.top
-                        && v.right >= area.right
-                        && v.bottom >= area.bottom
-                })
-            });
+            let covered = layers
+                .iter()
+                .rposition(|layer| layer.as_ref().is_some_and(|l| l.covers(area)));
             let first = covered.unwrap_or(0);
             let mut active_count = 0;
             for (i, layer) in layers.iter().enumerate().skip(first) {
@@ -1126,6 +1158,51 @@ impl Session<'_> {
         Ok(changed)
     }
 
+    fn caption_button(&self, window: Window) -> Option<u32> {
+        if !window.caption || !window.system_menu {
+            return None;
+        }
+        let (x, y) = self.origin(window);
+        let (x, y) = (self.pointer.0 - x, self.pointer.1 - y);
+        // With no resize border, maximized buttons are reachable at
+        // the very top and right edges of the screen.
+        let (x, y) = if self.appearance.modern() && window.maximized && self.hit_root(window, self.pointer) {
+            (x.min(window.width as i32 - 2), y.max(1))
+        } else {
+            (x, y)
+        };
+        [frame::CLOSE, frame::MAXIMIZE, frame::MINIMIZE]
+            .into_iter()
+            .find(|&button| {
+                let r = frame::button_rect(window.width, self.appearance.modern(), button);
+                (button == frame::CLOSE || window.size_buttons != 0)
+                    && (r.left..r.right).contains(&x)
+                    && (r.top..r.bottom).contains(&y)
+            })
+    }
+
+    fn update_caption_hover(&mut self, target: Option<Window>) -> Result<bool, Error> {
+        let next = target
+            .filter(|w| w.caption && self.input_enabled(*w) && self.resize_hit(*w) == 0)
+            .and_then(|w| self.caption_button(w).map(|button| (w.id, button)));
+        if next == self.hot_caption {
+            return Ok(false);
+        }
+        let old = core::mem::replace(&mut self.hot_caption, next);
+        if let Some((id, _)) = old
+            && next.is_none_or(|(new, _)| new != id)
+            && let Some(w) = self.windows.iter().flatten().find(|w| w.id == id).copied()
+        {
+            self.repaint_frame(w)?;
+        }
+        if next.is_some()
+            && let Some(w) = target
+        {
+            self.repaint_frame(w)?;
+        }
+        Ok(true)
+    }
+
     fn dispatch_input(&mut self, event: Event) -> Result<bool, Error> {
         let mut changed = false;
         match event {
@@ -1193,21 +1270,12 @@ impl Session<'_> {
                         .find(|w| w.id == id)
                         .copied()
                         .ok_or(Error::Handle)?;
-                    let origin = self.origin(window);
-                    let r = crate::win32k::user::frame::size_rect(window.width, flag == 0x10000);
                     let inside = self.visible(window)
                         && self.input_enabled(window)
                         && window.size_buttons & flag != 0
-                        && contains(
-                            Rect {
-                                left: origin.0 + r.left,
-                                right: origin.0 + r.right,
-                                top: origin.1 + r.top,
-                                bottom: origin.1 + r.bottom,
-                            },
-                            self.pointer,
-                        );
+                        && self.caption_button(window) == Some(flag);
                     if up {
+                        self.hot_caption = None;
                         self.cancel_close()?;
                         if inside {
                             let command = if flag == 0x20000 {
@@ -1220,6 +1288,7 @@ impl Session<'_> {
                             self.send(window, 0x112, command, 0, 0)?;
                         }
                     } else if inside != was_inside {
+                        self.hot_caption = None;
                         self.size_press = Some((id, flag, inside));
                         self.repaint_frame(window)?;
                     }
@@ -1234,26 +1303,18 @@ impl Session<'_> {
                         .find(|w| w.id == id)
                         .copied()
                         .ok_or(Error::Handle)?;
-                    let origin = self.origin(window);
-                    let r = crate::win32k::user::frame::close_rect(window.width);
                     let inside = self.visible(window)
                         && self.input_enabled(window)
                         && window.close_enabled
-                        && contains(
-                            Rect {
-                                left: origin.0 + r.left,
-                                right: origin.0 + r.right,
-                                top: origin.1 + r.top,
-                                bottom: origin.1 + r.bottom,
-                            },
-                            self.pointer,
-                        );
+                        && self.caption_button(window) == Some(frame::CLOSE);
                     if up {
+                        self.hot_caption = None;
                         self.cancel_close()?;
                         if inside {
                             self.send(window, 0x10, 0, 0, 0)?;
                         }
                     } else if inside != was_inside {
+                        self.hot_caption = None;
                         self.close_press = Some((id, inside));
                         self.repaint_frame(window)?;
                     }
@@ -1305,6 +1366,9 @@ impl Session<'_> {
                 let hit = self
                     .top_at(self.pointer)
                     .map(|w| self.hit_child(w, self.pointer));
+                if self.appearance.modern() {
+                    changed |= self.update_caption_hover(hit.filter(|_| captured.is_none()))?;
+                }
                 if let Some(window) = captured.or(hit) {
                     if !self.input_enabled(window) {
                         self.buttons = p.buttons;
@@ -1366,57 +1430,15 @@ impl Session<'_> {
                         && window.caption
                         && self.pointer.1 < origin.1 + top as i32
                     {
-                        let r = crate::win32k::user::frame::close_rect(window.width);
                         let local = (self.pointer.0 - origin.0, self.pointer.1 - origin.1);
                         if down {
-                            if window.system_menu
-                                && contains(
-                                    Rect {
-                                        left: r.left,
-                                        top: r.top,
-                                        right: r.right,
-                                        bottom: r.bottom,
-                                    },
-                                    local,
-                                )
-                            {
-                                if window.close_enabled {
+                            if let Some(button) = self.caption_button(window) {
+                                if button == frame::CLOSE && window.close_enabled {
                                     self.close_press = Some((window.id, true));
                                     self.repaint_frame(window)?;
                                     changed = true;
-                                }
-                            } else if window.system_menu
-                                && window.size_buttons != 0
-                                && [true, false].into_iter().any(|max| {
-                                    let r =
-                                        crate::win32k::user::frame::size_rect(window.width, max);
-                                    contains(
-                                        Rect {
-                                            left: r.left,
-                                            top: r.top,
-                                            right: r.right,
-                                            bottom: r.bottom,
-                                        },
-                                        local,
-                                    )
-                                })
-                            {
-                                let max = {
-                                    let r =
-                                        crate::win32k::user::frame::size_rect(window.width, true);
-                                    contains(
-                                        Rect {
-                                            left: r.left,
-                                            top: r.top,
-                                            right: r.right,
-                                            bottom: r.bottom,
-                                        },
-                                        local,
-                                    )
-                                };
-                                let flag = if max { 0x10000 } else { 0x20000 };
-                                if window.size_buttons & flag != 0 {
-                                    self.size_press = Some((window.id, flag, true));
+                                } else if window.size_buttons & button != 0 {
+                                    self.size_press = Some((window.id, button, true));
                                     self.repaint_frame(window)?;
                                     changed = true;
                                 }

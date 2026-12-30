@@ -188,7 +188,7 @@ impl Bar {
             }
             let mut r = Rect::default();
             GetClientRect(h, &mut r);
-            FillRect(dc, &r, GetSysColorBrush(15));
+            FillRect(dc, &r, GetSysColorBrush(if geometry::modern() { 30 } else { 15 }));
             SetBkMode(dc, 1);
             for i in 0..self.len {
                 let item = &self.items[i];

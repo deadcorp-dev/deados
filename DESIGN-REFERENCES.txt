@@ -1,5 +1,16 @@
 DeadOS design-reference credits
 
+The optional Windows 11 appearance references LiberNT revision
+d1bcdd6df88ba66184735262b5d0dc9ec03cdcc5. The centered task cells,
+tray reservation and running indicators follow the design of
+base/shell/explorer/traywnd.cpp and taskswnd.cpp (ReactOS Explorer,
+Thomas Weidenmueller, Katayama Hirofumi MZ and Ahmed ARIF). The
+46-pixel caption controls, hover feedback and both palettes reference
+base/shell/shellframe/window.cpp and theme.cpp (LiberNT Shell Frame,
+Ahmed ARIF). These sources are LGPL-2.1-or-later. DeadOS renders its own
+Rust artwork and frame geometry with its retained surfaces and fonts.
+No LiberNT implementation, binaries or theme assets are incorporated.
+
 The AMD64 SMP bring-up references LiberNT revision
 `8987d721ced02111ca356d3199dc5979a975d9db`, specifically
 `hal/halx86/acpi/madt.c`, `hal/halx86/smp/amd64/{spinup.c,lowstub.c,apentry.S}`,

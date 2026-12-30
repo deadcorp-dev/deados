@@ -35,6 +35,18 @@ pub fn window() -> Handle {
     unsafe { WINDOW }
 }
 
+pub fn appearance() -> deados_abi::Appearance {
+    unsafe { (&*(&raw const CURRENT)).as_ref().map_or_else(Default::default, |p| p.appearance) }
+}
+
+pub fn modern() -> bool {
+    appearance().modern()
+}
+
+pub fn centered() -> bool {
+    unsafe { (&*(&raw const CURRENT)).as_ref().is_some_and(Preferences::centered) }
+}
+
 pub fn current() -> Preferences {
     unsafe {
         (&*(&raw const CURRENT))
@@ -84,6 +96,12 @@ fn item_at(x: i32, y: i32) -> Option<usize> {
         .then_some(item)
 }
 
+fn desktop_ink(prefs: &Preferences) -> u32 {
+    let rgb = branding::wallpaper::COLORS[prefs.color];
+    let light = (rgb >> 16 & 255) + (rgb >> 8 & 255) + (rgb & 255) > 3 * 128;
+    if prefs.background == 0 && light { 0 } else { 0xffffff }
+}
+
 // Classic caption and menu fonts, aligned to the work area. See
 // licenses/reactos/NOTICE.md for the desktop version layout reference.
 unsafe fn paint_version(dc: Handle, client: &Rect, prefs: &Preferences) {
@@ -94,15 +112,8 @@ unsafe fn paint_version(dc: Handle, client: &Rect, prefs: &Preferences) {
     build
         .push("Build ")
         .push(option_env!("DEADOS_RELEASE_ID").unwrap_or("unversioned-development-build"));
-    let rgb = branding::wallpaper::COLORS[prefs.color];
-    let light = (rgb >> 16 & 255) + (rgb >> 8 & 255) + (rgb & 255) > 3 * 128;
-    let ink = if prefs.background == 0 && light {
-        0
-    } else {
-        0xffffff
-    };
-    let old_color = unsafe { SetTextColor(dc, ink) };
-    let mut bottom = client.bottom - crate::HEIGHT - INSET;
+    let old_color = unsafe { SetTextColor(dc, desktop_ink(prefs)) };
+    let mut bottom = client.bottom - deados_abi::taskbar_height(prefs.appearance.modern()) - INSET;
     // Lay out from the bottom so neither line relies on a fixed font height.
     for (text, font) in [
         (build.as_units(), unsafe { GetStockObject(17) }),
@@ -229,7 +240,12 @@ unsafe fn paint(window: Handle) {
                         DT_SINGLELINE | DT_VCENTER | 1 | DT_NOPREFIX,
                     );
                 }
-                SetTextColor(dc, GetSysColor(14));
+                let ink = if SELECTED == Some(index) {
+                    GetSysColor(14)
+                } else {
+                    desktop_ink(&p)
+                };
+                SetTextColor(dc, ink);
                 DrawTextW(
                     dc,
                     units.as_ptr(),

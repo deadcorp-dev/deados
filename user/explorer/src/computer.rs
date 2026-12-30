@@ -958,6 +958,10 @@ pub(crate) fn open_documents() {
     }
 }
 
+pub(crate) fn window() -> Handle {
+    unsafe { WINDOW }
+}
+
 pub(crate) fn explore() {
     ensure_window();
     unsafe {

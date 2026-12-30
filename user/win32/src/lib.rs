@@ -483,7 +483,6 @@ struct Class {
     cursor: Handle,
     name: [u16; 256],
     procedure: Option<WindowProc>,
-    background: u32,
     brush: Handle,
     window_extra: usize,
     style: u32,
@@ -540,7 +539,6 @@ static mut CLASSES: [Class; CLASS_CAPACITY] = [Class {
     cursor: 0,
     name: [0; 256],
     procedure: None,
-    background: 0xf0f0f0,
     brush: 0,
     window_extra: 0,
     style: 0,
@@ -731,6 +729,8 @@ pub unsafe extern "system" fn GetSystemMetrics(index: i32) -> i32 {
         2 | 3 | 9 | 10 => 16,
         11 | 12 => 32,
         49 | 50 => 16,
+        20 if geometry::modern() => abi::MODERN_BUTTON_WIDTH,
+        21 if geometry::modern() => abi::CAPTION_HEIGHT,
         20 | 21 => abi::CAPTION_BUTTON_WIDTH,
         28 | 34 => window::MINIMUM_TRACK.x,
         29 | 35 => window::MINIMUM_TRACK.y,
@@ -754,7 +754,7 @@ pub unsafe extern "system" fn AdjustWindowRectEx(
 
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn GetSysColor(index: i32) -> u32 {
-    abi::system_color(index as u32)
+    abi::system_color(index as u32, geometry::appearance())
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn GetSysColorBrush(index: i32) -> Handle {
@@ -816,11 +816,6 @@ unsafe fn register_class_ex(class: *const WindowClass, ansi: bool) -> u16 {
                     brush: class.background,
                     window_extra: class.window_extra as usize,
                     style: class.style,
-                    background: if class.background & 0x80000000 != 0 {
-                        GetSysColor((class.background & 255) as i32)
-                    } else {
-                        GetSysColor(15)
-                    },
                 });
             }
             return index as u16 + 1;
@@ -865,7 +860,9 @@ pub unsafe extern "system" fn CreateWindowExW(
         };
         (
             screen.right.saturating_sub(x).min(screen.right),
-            (screen.bottom - abi::TASKBAR_HEIGHT).saturating_sub(y).min(screen.bottom),
+            geometry::work_height(screen.bottom)
+                .saturating_sub(y)
+                .min(screen.bottom),
         )
     } else {
         (0, 0)
@@ -941,7 +938,12 @@ pub unsafe extern "system" fn CreateWindowExW(
         } else {
             0
         },
-        background: class.background,
+        // Preserve the system brush identity across appearance changes.
+        background: if class.brush & 0x80000000 != 0 {
+            class.brush as u32
+        } else {
+            0x8000000f
+        },
         parent: relation as u64,
         class_style: class.style & 0x28,
         reserved: 0,

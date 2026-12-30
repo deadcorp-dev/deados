@@ -146,13 +146,31 @@ const _: () = {
     assert!(core::mem::offset_of!(NonClientMetrics, padded_border) == 500);
 };
 
+fn caption_font(font: abi::LogicalFont) -> abi::LogicalFont {
+    if geometry::modern() {
+        let mut face = [0; 32];
+        face[..7].copy_from_slice(&wide::<7>("Selawik"));
+        abi::LogicalFont {
+            face,
+            height: -12,
+            weight: 400,
+            ..font
+        }
+    } else {
+        abi::LogicalFont {
+            weight: 700,
+            ..font
+        }
+    }
+}
+
 fn nonclient<F: Copy>(param: u32, font: F, caption: F) -> NonClientMetrics<F> {
     NonClientMetrics {
         size: param,
         border: 1,
         scroll_width: 16,
         scroll_height: 16,
-        caption_width: abi::CAPTION_BUTTON_WIDTH,
+        caption_width: unsafe { GetSystemMetrics(20) },
         caption_height: abi::CAPTION_HEIGHT,
         caption,
         small_width: abi::CAPTION_BUTTON_WIDTH,
@@ -181,7 +199,7 @@ pub(super) unsafe fn ansi_nonclient(param: u32, data: *mut c_void) -> i32 {
         return 0;
     }
     let font = desktop_font();
-    let caption = abi::LogicalFont { weight: 700, ..font };
+    let caption = caption_font(font);
     let metrics = nonclient(param, bitmap::FontA::from_logical(&font), bitmap::FontA::from_logical(&caption));
     unsafe {
         core::ptr::copy_nonoverlapping((&raw const metrics).cast::<u8>(), data.cast(), param as usize);
@@ -257,7 +275,7 @@ pub unsafe extern "system" fn SystemParametersInfoW(
             unsafe { SetLastError(87) };
             return 0;
         }
-        let metrics = nonclient(param, font, abi::LogicalFont { weight: 700, ..font });
+        let metrics = nonclient(param, font, caption_font(font));
         unsafe {
             core::ptr::copy_nonoverlapping(
                 (&raw const metrics).cast::<u8>(),

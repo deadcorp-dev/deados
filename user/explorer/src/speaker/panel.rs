@@ -71,7 +71,7 @@ pub fn open(owner: Handle) {
     unsafe {
         let x = ((at.left + at.right - WIDTH) / 2)
             .clamp(0, (GetSystemMetrics(SM_CXSCREEN) - WIDTH).max(0));
-        let y = (GetSystemMetrics(SM_CYSCREEN) - crate::HEIGHT - HEIGHT).max(0);
+        let y = (GetSystemMetrics(SM_CYSCREEN) - crate::bar_height() - HEIGHT).max(0);
         let previous = GetForegroundWindow();
         let h = CreateWindowExW(
             WS_EX_TOOLWINDOW | 8,

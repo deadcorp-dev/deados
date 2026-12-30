@@ -64,8 +64,11 @@ BEGIN
     CONTROL "&Color:", 106, "Static", 0x50000000, 189, 176, 54, 10
     CONTROL "", 107, "ComboBox", 0x50210003, 189, 187, 54, 72
     CONTROL "Screen savers are not implemented in this build.", 110, "Static", 0x40000080, 14, 40, 228, 12
-    CONTROL "Classic appearance is active.", 111, "Static", 0x40000080, 14, 40, 228, 12
-    CONTROL "Change the desktop color on the Background tab.", 112, "Static", 0x40000080, 14, 52, 228, 12
+    CONTROL "&Windows and taskbar", 111, "Static", 0x40000000, 18, 147, 120, 10
+    CONTROL "", 112, "ComboBox", 0x40210003, 18, 160, 120, 52
+    CONTROL "Taskbar a&lignment", 114, "Static", 0x40000000, 150, 147, 90, 10
+    CONTROL "", 115, "ComboBox", 0x40210003, 150, 160, 90, 42
+    CONTROL "", 113, "Static", 0x40000080, 18, 183, 224, 26
     CONTROL "Display:", 120, "Static", 0x40000080, 13, 112, 230, 10
     CONTROL "", 121, "Static", 0x40000080, 13, 124, 230, 10
     CONTROL "", 123, "ComboBox", 0x40210003, 22, 160, 114, 164

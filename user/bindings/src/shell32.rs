@@ -170,6 +170,10 @@ pub const HOST_SLEEP: u32 = 15;
 pub const HOST_BLUETOOTH: u32 = 17;
 pub const HOST_CAMERA: u32 = 16;
 pub const HOST_PROJECT: u32 = 18;
+/// Apply Classic (0), Windows 11 Light (1) or Windows 11 Dark (2). Returns one on success.
+pub const HOST_APPEARANCE: u32 = 19;
+/// Copy the task's 16x16 AND/XOR pixels to the registered host.
+pub const HOST_TASK_PIXELS: u32 = 20;
 
 /// DROPFILES, followed by a double-NUL-terminated file list.
 #[repr(C)]

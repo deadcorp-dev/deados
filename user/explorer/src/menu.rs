@@ -197,15 +197,13 @@ pub fn show(owner: Handle) -> i32 {
         if ROOT.is_null() {
             return 0;
         }
-        TrackPopupMenu(
-            ROOT,
-            0x100 | 0x20,
-            crate::paint::START.left,
-            TOP,
-            0,
-            owner,
-            ptr::null(),
-        )
+        let start = crate::paint::start(owner);
+        let (align, x) = if crate::desktop::centered() {
+            (4, (start.left + start.right) / 2)
+        } else {
+            (0, start.left)
+        };
+        TrackPopupMenu(ROOT, 0x100 | 0x20 | align, x, TOP, 0, owner, ptr::null())
     }
 }
 pub fn set_top(top: i32) {
@@ -266,7 +264,7 @@ pub fn destroy() {
 pub fn show_context(owner: Handle, x: i32, y: i32) {
     unsafe {
         let task = crate::paint::task_at(owner, x, y);
-        let start = crate::paint::contains(crate::paint::START, x, y);
+        let start = crate::paint::contains(crate::paint::start(owner), x, y);
         let popup = GetSubMenu(
             RESOURCE,
             if start {

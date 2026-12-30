@@ -101,7 +101,8 @@ unsafe fn draw(window: Handle, tabs: &Tabs) {
         let old = if font != 0 { SelectObject(dc, font) } else { 0 };
         let rects = geometry(dc, tabs, client.bottom);
         SetTextColor(dc, GetSysColor(18));
-        SetBkColor(dc, GetSysColor(15));
+        let modern = geometry::modern();
+        SetBkMode(dc, 1);
         FillRect(
             dc,
             &Rect {
@@ -122,7 +123,8 @@ unsafe fn draw(window: Handle, tabs: &Tabs) {
                     bottom: r.bottom - i32::from(!selected),
                     ..*r
                 };
-                FillRect(dc, r, GetSysColorBrush(15));
+                let face = if !modern { 15 } else if selected { 30 } else { 12 };
+                FillRect(dc, r, GetSysColorBrush(face));
                 FillRect(
                     dc,
                     &Rect {

@@ -3,10 +3,10 @@ use crate::{
     drivers::input::Event,
     win32k::{
         gdi::{Clipped, Font, Pixels, Rect as DrawRect, Surface, fill_rect},
-        user::Cursor,
+        user::{Cursor, frame},
     },
 };
-use deados_abi::{Create, Message, Rect};
+use deados_abi::{Appearance, Create, Message, Rect};
 mod drawing;
 #[cfg(test)]
 mod measurements;
@@ -79,6 +79,7 @@ struct Window {
     title: [u16; 64],
     title_len: usize,
     surface_color: u32,
+    system_background: Option<u8>,
 }
 #[derive(Clone, Copy)]
 struct Timer {
@@ -172,6 +173,8 @@ pub struct Session<'a> {
     pointer: (i32, i32),
     pointers: pointer::Pointers,
     shell: shell::Host,
+    appearance: Appearance,
+    hot_caption: Option<(u32, u32)>,
     keys: [bool; 256],
     caps_lock: bool,
     pressed_keys: [u64; 4],
@@ -2229,6 +2232,26 @@ mod tests {
     }
 
     #[test]
+    fn captioned_popup_can_start_with_an_empty_client_and_resize() {
+        session(|gui| {
+            let popup = gui.create(1, Create {
+                style: 0x82ca0000, width: 64, height: 24, ..Create::default()
+            }, &[]).unwrap();
+            assert_eq!(gui.client_rect(1, popup).unwrap().bottom, 0);
+            for (width, height) in [(0, 0), (1, 1), (64, 24), (160, 96)] {
+                gui.move_window(1, popup, deados_abi::MoveWindow {
+                    x: 1, y: 1, width, height, repaint: 1,
+                }).unwrap();
+                let client = gui.client_rect(1, popup).unwrap();
+                let edges = deados_abi::FRAME_BORDER * 2;
+                assert_eq!(client.right, (width - edges).max(0));
+                assert_eq!(client.bottom, (height - edges - deados_abi::CAPTION_HEIGHT).max(0));
+            }
+            gui.destroy(1, popup).unwrap();
+        });
+    }
+
+    #[test]
     fn empty_bordered_child_recovers_its_insets_after_layout() {
         session(|gui| {
             let parent = gui
@@ -2369,6 +2392,167 @@ mod tests {
             );
         });
     }
+    fn registered_bar(gui: &mut Session<'_>) -> u32 {
+        let bar = gui
+            .create(
+                1,
+                Create {
+                    x: 0,
+                    y: 212,
+                    width: 320,
+                    height: 28,
+                    style: 0x80000000,
+                    exstyle: 0x08000008,
+                    ..Default::default()
+                },
+                &[],
+            )
+            .unwrap();
+        gui.register_shell(1, bar, 0x8100).unwrap();
+        bar
+    }
+
+    #[test]
+    fn appearance_is_host_only_and_failed_resize_preserves_the_original_scene() {
+        session(|gui| {
+            let client = window(gui, 2, 20);
+            let bar = registered_bar(gui);
+            assert_eq!(gui.set_appearance(2, Appearance::Light), Err(Error::Owner));
+            // The original bar fits alongside the client, the taller one cannot.
+            assert_eq!(gui.set_appearance(1, Appearance::Light), Err(Error::Capacity));
+            assert!(!gui.appearance().modern());
+            assert_eq!(gui.taskbar().unwrap().top, 212);
+            assert_eq!(gui.window_rect(2, client).unwrap().bottom, 84);
+            gui.destroy(2, client).unwrap();
+            gui.set_appearance(1, Appearance::Light).unwrap();
+            assert_eq!(gui.taskbar().unwrap().top, 192);
+            gui.destroy(1, bar).unwrap();
+            assert_eq!(gui.set_appearance(1, Appearance::Classic), Err(Error::Handle));
+            assert_eq!(gui.surface_space(gui.arena.len(), None), Ok(0));
+        });
+    }
+
+    #[test]
+    fn appearance_refreshes_existing_panels_children_and_stock_brushes() {
+        let mut arena = std::vec![0; 160000];
+        let mut scratch = [0; 8192];
+        let font = Font::from_files(crate::win32k::gdi::font::files(), &mut scratch).unwrap();
+        let mut gui = Session::new(&mut arena, font, 320, 240);
+        registered_bar(&mut gui);
+        let panel = window(&mut gui, 2, 20);
+        let child = gui
+            .create(
+                2,
+                Create {
+                    parent: panel.into(),
+                    style: 0x40000000,
+                    width: 30,
+                    height: 20,
+                    background: 0x8000000f,
+                    ..Default::default()
+                },
+                &[],
+            )
+            .unwrap();
+        for id in [panel, child] {
+            gui.show(2, id, 5).unwrap();
+            gui.paint_state(2, id, 2).unwrap();
+        }
+        // Leave room for only the bar and parent. A child repaint must
+        // also fit before any colors, placements or pending paints change.
+        while gui.queued + 2 < gui.queue.len() {
+            gui.post(2, Message { message: 0x8002, ..Message::default() }).unwrap();
+        }
+        assert_eq!(gui.set_appearance(1, Appearance::Light), Err(Error::Queue));
+        assert!(!gui.appearance().modern());
+        assert_eq!(gui.taskbar().unwrap().top, 212);
+        assert!(!gui.paint_state(2, panel, 0).unwrap());
+        while gui.receive(2).is_some() {}
+
+        let dc = gui.acquire_dc(2, child).unwrap();
+        let area = gui.client_rect(2, child).unwrap();
+        for (style, face, paper) in [
+            (Appearance::Light, 0xf3f3f3, 0xffffff),
+            (Appearance::Dark, 0x202020, 0x191919),
+            (Appearance::Classic, 0xc8d0d4, 0xffffff),
+        ] {
+            gui.set_appearance(1, style).unwrap();
+            for id in [panel, child] {
+                assert!(gui.paint_state(2, id, 2).unwrap());
+            }
+            let background = |id| gui.windows[gui.index(2, id).unwrap()].unwrap().surface_color;
+            assert_eq!(background(child), color(face));
+            assert_eq!(background(panel), color(0x123456));
+            gui.fill(2, dc, area, 0x8000000f).unwrap();
+            assert_eq!(gui.pixel(2, dc, (0, 0), None).unwrap(), face);
+            gui.fill(2, dc, area, 0x80000005).unwrap();
+            assert_eq!(gui.pixel(2, dc, (0, 0), None).unwrap(), paper);
+        }
+        gui.release_dc(2, dc).unwrap();
+    }
+
+    #[test]
+    fn appearance_reflows_maximized_windows_and_switches_live_caption_targets() {
+        let mut arena = std::vec![0; 500000];
+        let mut scratch = [0; 8192];
+        let font = Font::from_files(crate::win32k::gdi::font::files(), &mut scratch).unwrap();
+        let mut gui = Session::new(&mut arena, font, 320, 240);
+        registered_bar(&mut gui);
+        let id = gui
+            .create(
+                2,
+                Create {
+                    x: 20,
+                    y: 30,
+                    width: 210,
+                    height: 80,
+                    style: 0x00cb0000,
+                    ..Default::default()
+                },
+                &[65],
+            )
+            .unwrap();
+        gui.show(2, id, 3).unwrap();
+        assert_eq!(gui.window_rect(2, id).unwrap().bottom, 212);
+        gui.set_appearance(1, Appearance::Light).unwrap();
+        assert_eq!(gui.window_rect(2, id).unwrap().bottom, 192);
+        assert_eq!(gui.window_at_point((0, 0)), id);
+        // Default processing of WM_NCACTIVATE owns the caption state.
+        dispatch_caption_defaults(&mut gui, 2);
+        assert_eq!(caption_pixel(&gui, 2, id), 0xf3f3f3);
+        gui.set_appearance(1, Appearance::Dark).unwrap();
+        assert_eq!(caption_pixel(&gui, 2, id), 0x202020);
+        gui.caption_activation(2, id, false, true).unwrap();
+        assert_eq!(caption_pixel(&gui, 2, id), 0x282828);
+        gui.caption_activation(2, id, true, true).unwrap();
+        assert_eq!(gui.window_rect(2, id).unwrap().bottom, 192);
+        assert!(!core::iter::from_fn(|| gui.receive(2)).any(|m| m.message == 5));
+        gui.show(2, id, 9).unwrap();
+        assert_eq!(gui.window_rect(2, id).unwrap().bottom, 110);
+        assert_eq!(gui.window_at_point((20, 30)), 0);
+        let client = gui.client_rect(2, id).unwrap();
+        while gui.receive(2).is_some() {}
+        // Inside modern Maximize, but well to the left of the classic buttons.
+        gui.input(pointer(-1, 79, 0)).unwrap();
+        assert_eq!(gui.hot_caption, Some((id, frame::MAXIMIZE)));
+        gui.input(pointer(0, 0, 1)).unwrap();
+        gui.input(pointer(0, 0, 0)).unwrap();
+        assert!(
+            core::iter::from_fn(|| gui.receive(2))
+                .any(|m| m.message == 0x112 && m.wparam == 0xf030)
+        );
+        gui.input(pointer(50, 0, 1)).unwrap();
+        assert_eq!(gui.close_press, Some((id, true)));
+        gui.set_appearance(1, Appearance::Classic).unwrap();
+        gui.input(pointer(0, 0, 0)).unwrap();
+        assert!(gui.hot_caption.is_none() && gui.close_press.is_none());
+        assert!(!core::iter::from_fn(|| gui.receive(2)).any(|m| m.message == 0x10));
+        assert_eq!(gui.window_at_point((20, 30)), id);
+        assert_eq!(gui.client_rect(2, id).unwrap().bottom, client.bottom);
+        assert_eq!(gui.taskbar().unwrap().top, 212);
+        assert_eq!(gui.foreground_window(), id);
+    }
+
     #[test]
     fn classic_size_buttons_cancel_restore_and_keep_minimized_windows_enumerable() {
         let mut arena = std::vec![0; 400000];
@@ -3239,8 +3423,11 @@ mod tests {
 fn color(value: u32) -> u32 {
     ((value & 255) << 16) | (value & 0xff00) | ((value >> 16) & 255)
 }
-pub fn system_color(index: u32) -> u32 {
-    deados_abi::system_color(index)
+fn brush_rgb(index: u8, appearance: Appearance) -> u32 {
+    deados_abi::system_colors_rgb(appearance)
+        .get(index as usize)
+        .copied()
+        .unwrap_or(0)
 }
 impl<'a> Session<'a> {
     pub fn new(arena: &'a mut [u8], font: Font<'a>, width: u32, height: u32) -> Self {
@@ -3286,6 +3473,8 @@ impl<'a> Session<'a> {
             last_input: 0,
             pointers: pointer::Pointers::new(),
             shell: shell::Host::default(),
+            appearance: Appearance::Classic,
+            hot_caption: None,
             last_click: None,
         }
     }
@@ -3319,12 +3508,13 @@ impl<'a> Session<'a> {
         }
         Ok(index)
     }
+    fn paint_queued(&self, owner: u32, window: u64) -> bool {
+        self.queue[..self.queued].iter().flatten().any(|q| {
+            q.owner == owner && q.message.window == window && q.message.message == 15
+        })
+    }
     fn enqueue(&mut self, owner: u32, message: Message) -> Result<(), Error> {
-        if message.message == 15
-            && self.queue[..self.queued].iter().flatten().any(|q| {
-                q.owner == owner && q.message.window == message.window && q.message.message == 15
-            })
-        {
+        if message.message == 15 && self.paint_queued(owner, message.window) {
             return Ok(());
         }
         if self.queued == self.queue.len() {
@@ -3641,15 +3831,15 @@ impl<'a> Session<'a> {
         if child && create.parent == 0 {
             return Err(Error::Handle);
         }
-        let borderless = border == 0 && (child || create.style & 0x80000000 != 0);
-        if create.width < if child || borderless { 0 } else { 32 }
-            || create.height < if caption { 48 } else { 0 }
+        let popup = create.style & 0x80000000 != 0;
+        if create.width < if child || popup { 0 } else { 32 }
+            || create.height < if caption && !popup { 48 } else { 0 }
             || create.width > 8192
             || create.height > 8192
             || create.x.unsigned_abs() > 8192
             || create.y.unsigned_abs() > 8192
             || title.len() > 64
-            || !borderless
+            || !popup && !(child && border == 0)
                 && !(child && !caption && (create.width == 0 || create.height == 0))
                 && (create.width as usize <= border * 2
                     || create.height as usize
@@ -3686,6 +3876,8 @@ impl<'a> Session<'a> {
         }
         let mut name = [0; 64];
         name[..title.len()].copy_from_slice(title);
+        let system_background =
+            (create.background & 0x80000000 != 0).then_some(create.background as u8);
         let window = Window {
             id,
             owner,
@@ -3713,7 +3905,7 @@ impl<'a> Session<'a> {
             queue_thread,
             creator_thread,
             child,
-            popup: create.style & 0x80000000 != 0,
+            popup,
             transparent: create.exstyle & 0x20 != 0,
             unpainted: child && create.exstyle & 0x20 != 0 && border == 0 && !client_edge && !caption,
             region: None,
@@ -3729,7 +3921,9 @@ impl<'a> Session<'a> {
             paint_snapshot: None,
             title: name,
             title_len: title.len(),
-            surface_color: color(create.background),
+            system_background,
+            surface_color: system_background
+                .map_or_else(|| color(create.background), |index| brush_rgb(index, self.appearance)),
         };
         // An empty child or popup has geometry and an HWND but needs no pixels
         // until its first nonempty placement.
@@ -3753,7 +3947,7 @@ impl<'a> Session<'a> {
                 right: create.width,
                 bottom: create.height,
             },
-            color(create.background),
+            window.surface_color,
         );
         if caption {
             crate::win32k::user::frame::paint(
@@ -3768,9 +3962,12 @@ impl<'a> Session<'a> {
                 window.size_buttons,
                 window.maximized,
                 0,
+                self.appearance,
+                window.rounded(self.appearance.modern()),
+                0,
             );
         }
-        crate::win32k::user::frame::additional_edges(&mut surface, caption, border, client_edge);
+        frame::additional_edges(&mut surface, caption, border, client_edge, self.appearance);
         self.windows[index] = Some(window);
         Ok(id)
     }
@@ -3838,7 +4035,8 @@ impl<'a> Session<'a> {
                             x: 0,
                             y: 0,
                             width: self.width as i32,
-                            height: (self.height as i32 - deados_abi::TASKBAR_HEIGHT).max(48),
+                            height: (self.height as i32 - deados_abi::taskbar_height(self.appearance.modern()))
+                                .max(48),
                             repaint: 1,
                         },
                     )?;
@@ -4132,6 +4330,9 @@ impl<'a> Session<'a> {
         self.index(owner, id)?;
         self.pointers.destroy(id);
         self.remove_shell_window(id);
+        if self.hot_caption.is_some_and(|(target, _)| target == id) {
+            self.hot_caption = None;
+        }
         if self.close_press.is_some_and(|(pressed, _)| pressed == id)
             || self.size_press.is_some_and(|(pressed, _, _)| pressed == id)
         {
@@ -4415,7 +4616,7 @@ impl<'a> Session<'a> {
                 right: window.width as i32 - window.border as i32,
                 bottom: (y + deados_abi::MENU_BAR_HEIGHT as usize) as i32,
             },
-            deados_abi::SYSTEM_COLORS_RGB[4],
+            deados_abi::system_colors_rgb(self.appearance)[4],
         );
         Ok(())
     }
@@ -4589,7 +4790,7 @@ impl<'a> Session<'a> {
     pub fn fill(&mut self, owner: u32, id: u32, rect: Rect, brush: u32) -> Result<(), Error> {
         let (dc, w) = self.dc_window(owner, id)?;
         let value = if brush & 0x80000000 != 0 {
-            color(system_color(brush & 255))
+            brush_rgb(brush as u8, self.appearance)
         } else {
             self.object(owner, brush, 2)?.value
         };
@@ -4781,6 +4982,11 @@ impl<'a> Session<'a> {
                 self.size_press
                     .filter(|(id, _, inside)| *id == window.id && *inside)
                     .map_or(0, |(_, flag, _)| flag),
+                self.appearance,
+                window.rounded(self.appearance.modern()),
+                self.hot_caption
+                    .filter(|(id, _)| *id == window.id)
+                    .map_or(0, |(_, button)| button),
             );
         }
         crate::win32k::user::frame::additional_edges(
@@ -4788,6 +4994,7 @@ impl<'a> Session<'a> {
             window.caption,
             window.border,
             window.client_edge,
+            self.appearance,
         );
         Ok(())
     }

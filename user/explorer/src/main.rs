@@ -31,8 +31,22 @@ mod speaker;
 use win32::text::wide;
 use win32::*;
 
-/// Classic single-row taskbar at 96 DPI.
-pub const HEIGHT: i32 = 28;
+fn bar_height() -> i32 {
+    deados_abi::taskbar_height(desktop::modern())
+}
+
+fn apply_appearance(appearance: deados_abi::Appearance) -> bool {
+    unsafe {
+        if shell32::SHDesktopService(shell32::HOST_APPEARANCE, appearance as usize, 0) != 1 {
+            return false;
+        }
+        network::close();
+        speaker::panel::close();
+        HOT = Press::None;
+        menu::set_top(GetSystemMetrics(SM_CYSCREEN) - deados_abi::taskbar_height(appearance.modern()));
+    }
+    true
+}
 
 // Both shell surfaces redraw in full. Retaining their old overlap during
 // a resize can leave a second build label or clock at the former edge.
@@ -57,6 +71,7 @@ unsafe fn resize_shell(window: Handle, y: i32, width: i32, height: i32) {
 enum Press {
     None,
     Start,
+    Explorer,
     Task(Handle),
     Desktop,
     UsbStorage,
@@ -64,6 +79,7 @@ enum Press {
     Network,
     Speaker,
 }
+static mut HOT: Press = Press::None;
 static mut PRESSED: Press = Press::None;
 static mut INSIDE: bool = false;
 static mut START_TRACKING: bool = false;
@@ -139,12 +155,12 @@ pub fn open_start(owner: Handle) {
             return;
         }
         START_TRACKING = true;
-        InvalidateRect(owner, &paint::START, 0);
+        InvalidateRect(owner, core::ptr::null(), 0);
     }
     let command = menu::show(owner);
     unsafe {
         START_TRACKING = false;
-        InvalidateRect(owner, &paint::START, 0);
+        InvalidateRect(owner, core::ptr::null(), 0);
     }
     menu::invoke(command);
 }
@@ -159,7 +175,9 @@ fn refresh_usb(window: Handle) {
 }
 
 fn hit(window: Handle, x: i32, y: i32) -> Press {
-    if paint::contains(paint::START, x, y) {
+    if desktop::modern() {
+        paint::modern::hit(window, x, y)
+    } else if paint::contains(paint::START, x, y) {
         Press::Start
     } else if let Some(button) = paint::tray_hit(window, x, y) {
         button
@@ -218,8 +236,8 @@ unsafe extern "system" fn taskbar(
                 speaker::panel::close();
                 let width = GetSystemMetrics(SM_CXSCREEN);
                 let height = GetSystemMetrics(SM_CYSCREEN);
-                menu::set_top(height - HEIGHT);
-                resize_shell(window, height - HEIGHT, width, HEIGHT);
+                menu::set_top(height - bar_height());
+                resize_shell(window, height - bar_height(), width, bar_height());
                 0
             }
             WM_CREATE => {
@@ -279,21 +297,7 @@ unsafe extern "system" fn taskbar(
                 let dc = BeginPaint(window, &mut ps);
                 if !dc.is_null() {
                     let pressed = if INSIDE { PRESSED } else { Press::None };
-                    paint::paint(
-                        window,
-                        dc,
-                        START_TRACKING || pressed == Press::Start,
-                        if let Press::Task(w) = pressed {
-                            w
-                        } else {
-                            core::ptr::null_mut()
-                        },
-                        pressed == Press::Desktop,
-                        pressed == Press::UsbStorage,
-                        pressed == Press::Battery,
-                        pressed == Press::Network || network::visible(),
-                        pressed == Press::Speaker || speaker::panel::visible(),
-                    );
+                    paint::paint(window, dc, pressed, HOT, START_TRACKING);
                 }
                 EndPaint(window, &ps);
                 0
@@ -309,7 +313,26 @@ unsafe extern "system" fn taskbar(
                 }
                 0
             }
+            0x2a3 => {
+                HOT = Press::None;
+                InvalidateRect(window, core::ptr::null(), 0);
+                0
+            }
             0x200 => {
+                if desktop::modern() && PRESSED == Press::None {
+                    let (x, y) = win32::gui::coordinates(lparam);
+                    let hot = hit(window, x, y);
+                    if HOT != hot {
+                        HOT = hot;
+                        TrackMouseEvent(&mut MouseTracking {
+                            size: size_of::<MouseTracking>() as u32,
+                            flags: 2, // TME_LEAVE
+                            window,
+                            hover_time: 0,
+                        });
+                        InvalidateRect(window, core::ptr::null(), 0);
+                    }
+                }
                 if PRESSED != Press::None {
                     let (x, y) = win32::gui::coordinates(lparam);
                     let inside = hit(window, x, y) == PRESSED;
@@ -332,6 +355,7 @@ unsafe extern "system" fn taskbar(
                 if inside {
                     match press {
                         Press::Start => open_start(window),
+                        Press::Explorer => computer::explore(),
                         Press::Task(task) => {
                             if GetForegroundWindow() == task && IsIconic(task) == 0 {
                                 ShowWindow(task, 6);
@@ -460,9 +484,9 @@ pub extern "system" fn start() -> ! {
         {
             ExitProcess(1)
         }
-        let preferences = preferences::Preferences::load();
+        let mut preferences = preferences::Preferences::load();
         display::restore_mode(preferences.mode);
-        desktop::install(preferences);
+        desktop::install(preferences.clone());
         let (width, height) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
         // Create shell icons before other normal windows, without activation
         // or a taskbar entry. The desktop work area stays below applications.
@@ -477,9 +501,9 @@ pub extern "system" fn start() -> ! {
             core::ptr::null(),
             WS_POPUP,
             0,
-            height - HEIGHT,
+            height - bar_height(),
             width,
-            HEIGHT,
+            bar_height(),
             null,
             null,
             instance,
@@ -488,7 +512,7 @@ pub extern "system" fn start() -> ! {
         if window.is_null() {
             ExitProcess(2)
         }
-        if !menu::create(instance, height - HEIGHT) {
+        if !menu::create(instance, height - bar_height()) {
             ExitProcess(3)
         }
         if shell32::SHDesktopService(
@@ -501,6 +525,14 @@ pub extern "system" fn start() -> ! {
         }
         if shell32::SHDesktopService(shell32::HOST_DESKTOP, desktop::window() as usize, 0) == 0 {
             ExitProcess(3)
+        }
+        if !apply_appearance(preferences.appearance) {
+            // A saved style can outgrow the current session's surface arena.
+            if !preferences.appearance.modern() || !apply_appearance(deados_abi::Appearance::Classic) {
+                ExitProcess(3);
+            }
+            preferences.appearance = deados_abi::Appearance::Classic;
+            desktop::install(preferences);
         }
         refresh_usb(window);
         desktop::show_installer();

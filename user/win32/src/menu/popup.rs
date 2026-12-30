@@ -464,17 +464,18 @@ unsafe fn paint(pointer: *mut Track, dc: Handle) -> Result<(), u32> {
         .ok_or(8u32)?;
     let mut pixels = Vec::new();
     pixels.try_reserve_exact(length).map_err(|_| 8u32)?;
-    pixels.resize(length, 0x00d4d0c8);
+    let colors = abi::system_colors_rgb(geometry::appearance());
+    pixels.resize(length, colors[4]);
     for y in 0..current.height {
         for x in 0..current.width {
             pixels[(y * current.width + x) as usize] = if y == 0 || x == 0 {
-                abi::SYSTEM_COLORS_RGB[20]
+                colors[20]
             } else if x == current.width - 1 || y == current.height - 1 {
-                abi::SYSTEM_COLORS_RGB[21]
+                colors[21]
             } else if x == current.width - 2 || y == current.height - 2 {
-                abi::SYSTEM_COLORS_RGB[16]
+                colors[16]
             } else {
-                abi::SYSTEM_COLORS_RGB[4]
+                colors[4]
             };
         }
     }
@@ -497,20 +498,18 @@ unsafe fn paint(pointer: *mut Track, dc: Handle) -> Result<(), u32> {
                     right: current.width - 8,
                     bottom: y + 1,
                 },
-                0x00808080,
+                colors[16],
             );
         } else {
             if current.selected == Some(index) {
-                fill(&mut pixels, current.width, current.height, rect, 0x000a246a);
+                fill(&mut pixels, current.width, current.height, rect, colors[13]);
             }
             let ink = if item.flags & 1 != 0 {
-                0x00808080
+                colors[17]
+            } else if current.selected == Some(index) {
+                colors[14]
             } else {
-                if current.selected == Some(index) {
-                    0xffffff
-                } else {
-                    0
-                }
+                colors[7]
             };
             let mark = item.checks[usize::from(item.flags & 8 != 0)];
             if mark != 0 {
@@ -612,7 +611,7 @@ unsafe fn paint(pointer: *mut Track, dc: Handle) -> Result<(), u32> {
                     right: current.width / 2 + 4,
                     bottom: y + 2,
                 },
-                0x00808080,
+                colors[16],
             );
         }
     }

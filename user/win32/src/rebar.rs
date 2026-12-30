@@ -338,7 +338,7 @@ pub(crate) unsafe extern "system" fn procedure(h: Handle, msg: u32, w: usize, l:
                 let dc = BeginPaint(h, &mut ps);
                 if dc != 0 {
                     let brush = if color == u32::MAX {
-                        GetSysColorBrush(15)
+                        GetSysColorBrush(if geometry::modern() { 30 } else { 15 })
                     } else {
                         CreateSolidBrush(color)
                     };

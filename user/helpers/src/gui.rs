@@ -25,6 +25,18 @@ pub const fn rect(x: i32, y: i32, width: i32, height: i32) -> Rect {
     }
 }
 
+/// The primary work area follows the shell's selected taskbar height.
+pub fn work_height() -> i32 {
+    let mut work = Rect::default();
+    unsafe {
+        if SystemParametersInfoW(0x30, 0, (&raw mut work).cast(), 0) != 0 {
+            work.bottom - work.top
+        } else {
+            GetSystemMetrics(1)
+        }
+    }
+}
+
 pub fn client(window: Handle) -> Rect {
     let mut area = Rect::default();
     unsafe { GetClientRect(window, &mut area) };
@@ -150,7 +162,7 @@ impl Window<'_> {
                 title.as_ptr(),
                 style,
                 (GetSystemMetrics(0) - (size.right - size.left)).max(0) / 2,
-                (GetSystemMetrics(1) - 28 - (size.bottom - size.top)).max(0) / 2,
+                (work_height() - (size.bottom - size.top)).max(0) / 2,
                 size.right - size.left,
                 size.bottom - size.top,
                 null_mut(),

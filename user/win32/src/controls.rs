@@ -627,20 +627,24 @@ unsafe fn paint_button(window: Handle, record: Window) {
             EndPaint(window, &paint);
             return;
         }
-        let mut face = rect;
-        if matches!(record.style & 0xf, 1 | 15) {
-            face = edge(dc, face, 6, 6);
-        }
+        let default = matches!(record.style & 0xf, 1 | 15);
         let pressed = record.state & 1 != 0;
-        face = if pressed {
-            edge(dc, face, 16, 20)
+        if geometry::modern() {
+            let border = if default && record.style & 0x08000000 == 0 { 13 } else { 16 };
+            let face = edge(dc, rect, border, border);
+            fill(dc, face, if pressed { 12 } else { 22 });
         } else {
-            edge(dc, face, 20, 21)
-        };
-        if !pressed {
-            edge(dc, face, 22, 16);
-        } else {
-            edge(dc, face, 21, 22);
+            let mut face = rect;
+            if default {
+                face = edge(dc, face, 6, 6);
+            }
+            if pressed {
+                face = edge(dc, face, 16, 20);
+                edge(dc, face, 21, 22);
+            } else {
+                face = edge(dc, face, 20, 21);
+                edge(dc, face, 22, 16);
+            }
         }
         let mut text = [0; 512];
         let count = display_text(&record.text[..record.text_len], false, &mut text);

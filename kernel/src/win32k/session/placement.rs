@@ -22,7 +22,7 @@ impl Session<'_> {
         self.height = height;
         self.pointer.0 = self.pointer.0.clamp(0, width as i32 - 1);
         self.pointer.1 = self.pointer.1.clamp(0, height as i32 - 1);
-        let work_height = (height as i32 - deados_abi::TASKBAR_HEIGHT).max(48);
+        let work_height = (height as i32 - deados_abi::taskbar_height(self.appearance.modern())).max(48);
         for i in 0..WINDOWS {
             let Some(mut old) = self.windows[i].filter(|w| !w.child) else {
                 continue;
@@ -119,6 +119,14 @@ impl Session<'_> {
         owner: u32,
         moves: &[deados_abi::Placement],
     ) -> Result<(), Error> {
+        self.place_batch(moves, |_| owner)
+    }
+
+    pub(super) fn place_batch(
+        &mut self,
+        moves: &[deados_abi::Placement],
+        owner_of: impl Fn(usize) -> u32,
+    ) -> Result<(), Error> {
         if moves.len() > deados_abi::MAX_MOVES {
             return Err(Error::Capacity);
         }
@@ -127,6 +135,7 @@ impl Session<'_> {
         let mut parent = None;
         let check = (|| {
             for item in moves {
+                let owner = owner_of(used);
                 let (index, offset, bytes) = self.admit_move(owner, item.window, item.position)?;
                 let window = self.windows[index].as_mut().unwrap();
                 let group = if window.child { window.parent } else { 0 };
@@ -151,7 +160,8 @@ impl Session<'_> {
         check?;
         // No callback, allocation or present can intervene between this
         // preflight and the identical sequence of arena reservations.
-        for item in moves {
+        for (i, item) in moves.iter().enumerate() {
+            let owner = owner_of(i);
             self.move_window(owner, item.window, item.position)?;
         }
         Ok(())
@@ -172,17 +182,16 @@ impl Session<'_> {
             ..old
         }
         .insets();
-        let borderless = (old.child || old.popup) && old.border == 0;
         if placement.repaint & !(MOVE_REPAINT | MOVE_DISCARD | MOVE_CLIENT_ONLY) != 0
             || placement.repaint & MOVE_CLIENT_ONLY != 0
                 && (old.child || old.menu_bar || old.client_edge || old.maximized)
             || placement.x.unsigned_abs() > 8192
             || placement.y.unsigned_abs() > 8192
-            || width < if old.child || borderless { 0 } else { 32 }
+            || width < if old.child || old.popup { 0 } else { 32 }
             || height < 0
             || width > 8192
             || height > 8192
-            || !borderless
+            || !old.popup && !(old.child && old.border == 0)
                 && !(old.child && !old.caption && (width == 0 || height == 0))
                 && (width as usize <= left + right || height as usize <= top + bottom)
         {

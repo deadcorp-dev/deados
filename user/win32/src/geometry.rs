@@ -70,6 +70,15 @@ pub unsafe extern "system" fn PtInRect(rect: *const Rect, point: Point) -> i32 {
 
 // HMONITOR is opaque. Mode changes preserve the identity of DISPLAY1.
 pub(super) const PRIMARY: Handle = 0x10001;
+pub(super) fn appearance() -> abi::Appearance {
+    abi::Appearance::from_id(native(abi::SCREEN, abi::SCREEN_APPEARANCE, 0, 0)).unwrap_or_default()
+}
+pub(super) fn modern() -> bool {
+    appearance().modern()
+}
+pub(super) fn work_height(height: i32) -> i32 {
+    (height - abi::taskbar_height(modern())).max(0)
+}
 pub(super) fn screen() -> Option<Rect> {
     let dims = native(abi::SCREEN, 0, 0, 0);
     let (right, bottom) = (dims as i32, (dims >> 32) as i32);
@@ -156,7 +165,7 @@ unsafe fn monitor_info(monitor: Handle, info: *mut MonitorInfo, extended: usize)
         size: size as u32,
         monitor: r,
         work: deados_bindings::Rect {
-            bottom: (r.bottom - abi::TASKBAR_HEIGHT).max(0),
+            bottom: work_height(r.bottom),
             ..r
         },
         flags: 1,

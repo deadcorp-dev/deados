@@ -433,6 +433,8 @@ pub(super) unsafe fn paint(w: Handle) {
             let width = area.right;
             let grid = Grid::new(area, b);
             let split = split(area, b);
+            // The command strip shares the menu band above the address panel.
+            fill(dc, rect(0, 0, width, 32), 4);
             for y in [0, 32, TOP - 2] {
                 edge(dc, rect(0, y, width, 2), true);
             }
@@ -480,7 +482,7 @@ pub(super) unsafe fn paint(w: Handle) {
                     }
                     continue;
                 }
-                art::icon(dc, id, r.left + 3 + d, r.top + 2 + d, !enabled, false);
+                art::tool(dc, id, r.left + 3 + d, r.top + 2 + d, !enabled, down);
                 if r.right - r.left > 30 {
                     let label = rect(r.left + 29 + d, r.top + d, r.right - r.left - 31, 28);
                     if !enabled {

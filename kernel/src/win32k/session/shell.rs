@@ -50,6 +50,98 @@ impl Session<'_> {
         Ok(())
     }
 
+    pub fn appearance(&self) -> Appearance {
+        self.appearance
+    }
+
+    /// The bar and maximized surfaces compete for the same arena. Reserve
+    /// shrinking windows first and check every allocation and notification
+    /// before publishing a different work area or repainting any frames.
+    pub fn set_appearance(&mut self, owner: u32, appearance: Appearance) -> Result<(), Error> {
+        use deados_abi::{MAX_MOVES, MoveWindow, Placement};
+        let bar = self.host(Some(owner))?;
+        let height = deados_abi::taskbar_height(appearance.modern());
+        let work = self.height as i32 - height;
+        if work < 0 {
+            return Err(Error::Geometry);
+        }
+        // The two Windows 11 palettes share geometry. Changing only
+        // colors must not resize windows or post extra WM_SIZE messages.
+        let resize = bar.height as i32 != height;
+        if appearance == self.appearance && !resize {
+            return Ok(());
+        }
+        let mut moves = [Placement::default(); MAX_MOVES];
+        let mut owners = [0; MAX_MOVES];
+        let mut n = 0;
+        for shrinking in [true, false].into_iter().filter(|_| resize) {
+            for w in self.windows.iter().flatten() {
+                let (y, h) = if w.id == bar.id {
+                    (work, height)
+                } else if w.maximized && !w.child && w.caption {
+                    (0, work.max(48))
+                } else {
+                    continue;
+                };
+                if (h < w.height as i32) != shrinking {
+                    continue;
+                }
+                *moves.get_mut(n).ok_or(Error::Capacity)? = Placement {
+                    window: w.id,
+                    position: MoveWindow {
+                        x: 0,
+                        y,
+                        width: self.width as i32,
+                        height: h,
+                        repaint: 0,
+                    },
+                };
+                owners[n] = w.owner;
+                n += 1;
+            }
+        }
+        // Surface fills and user-mode controls share the palette. Schedule
+        // full erases for visible children as well as their parents. Show
+        // already invalidates hidden or minimized windows on restoration.
+        let mut repaint = [false; WINDOWS];
+        let mut required = n.saturating_sub(1); // WM_SIZE for each resized application
+        for (i, entry) in self.windows.iter().enumerate() {
+            let Some(w) = *entry else { continue };
+            repaint[i] = w.id == bar.id
+                || (w.maximized && !w.child && w.caption)
+                || (w.id != self.shell.desktop && !w.message_only && self.visible(w));
+            if repaint[i] && !self.paint_queued(w.owner, u64::from(w.id)) {
+                required += 1;
+            }
+        }
+        if self.queued + required > self.queue.len() {
+            return Err(Error::Queue);
+        }
+        self.place_batch(&moves[..n], |i| owners[i])?;
+        self.appearance = appearance;
+        self.hot_caption = None;
+        self.close_press = None;
+        self.size_press = None;
+        for (i, paint) in repaint.into_iter().enumerate() {
+            let Some(w) = self.windows[i].as_mut() else { continue };
+            if let Some(index) = w.system_background {
+                w.surface_color = brush_rgb(index, appearance);
+            }
+            let w = *w;
+            self.repaint_frame(w)?;
+            if resize && w.id != bar.id && w.maximized && !w.child && w.caption {
+                let client = self.client_rect(w.owner, w.id)?;
+                let size = i64::from(client.right | (client.bottom << 16));
+                self.send(w, 5, 2, size, 0)?;
+            }
+            if paint {
+                self.windows[i].as_mut().unwrap().full_paint = true;
+                self.send(w, 15, 0, 0, 0)?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn shell_desktop(&self) -> u32 {
         self.shell.desktop
     }

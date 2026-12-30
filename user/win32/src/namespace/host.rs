@@ -100,6 +100,7 @@ pub unsafe extern "system" fn SHDesktopService(
         | deados_bindings::shell32::HOST_DESKTOP
         | deados_bindings::shell32::HOST_USB_DRIVES
         | deados_bindings::shell32::HOST_BRIGHTNESS
+        | deados_bindings::shell32::HOST_APPEARANCE
         | deados_bindings::shell32::HOST_PROJECT
         | deados_bindings::shell32::HOST_SLEEP
         | deados_bindings::shell32::HOST_BLUETOOTH
@@ -113,6 +114,12 @@ pub unsafe extern "system" fn SHDesktopService(
         deados_bindings::shell32::HOST_AUDIO => native(
             abi::SHELL_HOST,
             abi::SHELL_AUDIO,
+            parameter as u64,
+            data as u64,
+        ),
+        deados_bindings::shell32::HOST_TASK_PIXELS if data != 0 => native(
+            abi::SHELL_HOST,
+            abi::SHELL_TASK_ICON,
             parameter as u64,
             data as u64,
         ),

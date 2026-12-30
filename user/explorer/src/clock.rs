@@ -1,6 +1,18 @@
-//! The shell clock's classic en-US, one-line local time.
+//! Local time and date in the shell's en-US format.
 use win32::text::Text;
 use win32::{GetLocalTime, SystemTime};
+
+pub fn date() -> Text<16> {
+    let mut time = SystemTime::default();
+    unsafe { GetLocalTime(&mut time) };
+    let mut text = Text::new();
+    text.number(time.month.into())
+        .push("/")
+        .number(time.day.into())
+        .push("/")
+        .number(time.year.into());
+    text
+}
 
 pub fn time() -> Text<16> {
     let mut time = SystemTime::default();

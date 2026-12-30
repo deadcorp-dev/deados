@@ -577,7 +577,7 @@ unsafe extern "system" fn dialog(window: Handle, message: u32, wp: usize, lp: is
                     MoveWindow(
                         window,
                         10,
-                        (GetSystemMetrics(1) - 28 - height - 10).max(0),
+                        (crate::geometry::work_height(GetSystemMetrics(1)) - height - 10).max(0),
                         width,
                         height,
                         0,

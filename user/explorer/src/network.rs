@@ -7,7 +7,7 @@ pub fn auto_connect() {
         wifi::tick();
     }
 }
-use crate::{HEIGHT, paint};
+use crate::paint;
 use alloc::format;
 use branding::{classic::Icon, colorref};
 use core::{
@@ -354,7 +354,7 @@ fn origin(height: i32) -> (i32, i32) {
     unsafe {
         (
             (GetSystemMetrics(SM_CXSCREEN) - WIDTH - 2).max(0),
-            (GetSystemMetrics(SM_CYSCREEN) - HEIGHT - height).max(0),
+            (GetSystemMetrics(SM_CYSCREEN) - crate::bar_height() - height).max(0),
         )
     }
 }
@@ -647,8 +647,9 @@ fn draw(dc: Handle, data: Snapshot) {
         let details = DETAILS;
         let mode = SetBkMode(dc, 1);
         let text = GetSysColor(8);
-        let secondary = colorref(83, 83, 83);
-        let link = colorref(0, 68, 155);
+        let dark = crate::desktop::appearance() == deados_abi::Appearance::Dark;
+        let secondary = if dark { colorref(200, 200, 200) } else { colorref(83, 83, 83) };
+        let link = if dark { GetSysColor(26) } else { colorref(0, 68, 155) };
         let paper = GetSysColor(5);
         let face = GetSysColor(15);
         let inner = paint::edge(dc, rect(0, 0, WIDTH, h), 20, 21);
@@ -934,7 +935,7 @@ fn draw(dc: Handle, data: Snapshot) {
             },
             footer,
             false,
-            if hot { colorref(0, 0, 255) } else { link },
+            if hot && dark { text } else if hot { colorref(0, 0, 255) } else { link },
             1,
         );
         if let Some(action) = FOCUS {

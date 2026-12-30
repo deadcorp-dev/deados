@@ -430,9 +430,10 @@ pub(crate) unsafe fn scrollbar(
             && height <= 8192
             && pixels.try_reserve_exact(width * height).is_ok()
         {
+            let colors = abi::system_colors_rgb(geometry::appearance());
             for y in 0..height {
                 for x in 0..width {
-                    pixels.push(abi::SYSTEM_COLORS_RGB[if (x + y) & 1 == 0 { 15 } else { 20 }]);
+                    pixels.push(colors[if (x + y) & 1 == 0 { 15 } else { 20 }]);
                 }
             }
             dib(dc, strip.left, strip.top, width, height, &pixels);

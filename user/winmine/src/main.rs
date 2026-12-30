@@ -79,7 +79,7 @@ unsafe fn restart(window: Handle, preset: usize) {
                 .min((GetSystemMetrics(0) - (r.right - r.left)).max(0)),
             position
                 .top
-                .min((GetSystemMetrics(1) - 28 - (r.bottom - r.top)).max(0)),
+                .min((gui::work_height() - (r.bottom - r.top)).max(0)),
             r.right - r.left,
             r.bottom - r.top,
             1,

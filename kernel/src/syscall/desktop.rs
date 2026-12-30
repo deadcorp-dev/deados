@@ -696,6 +696,7 @@ pub(crate) fn call(world: &mut World, slot: usize, frame: &Context) -> Result<Op
         abi::SCREEN if a == 2 && world.display.virgl() => 3,
         abi::SCREEN if a == 2 && world.display.virtio_gpu() => 2,
         abi::SCREEN if a == 2 => u64::from(world.display.intel_panel()),
+        abi::SCREEN if a == abi::SCREEN_APPEARANCE => world.gui.appearance() as u64,
         abi::SCREEN if a == abi::SCREEN_DIAGNOSTICS => {
             if c != size_of::<abi::DisplayDiagnostics>() as u64 || b & 3 != 0 || b == 0 {
                 return Ok(Some(0));
@@ -1206,6 +1207,16 @@ pub(crate) fn call(world: &mut World, slot: usize, frame: &Context) -> Result<Op
             abi::SHELL_DESKTOP if c == 0 => u64::from(
                 world.gui.register_shell_desktop(owner, u32::try_from(b).map_err(|_| ())?).is_ok(),
             ),
+            abi::SHELL_APPEARANCE if c == 0 => {
+                if let Some(appearance) = abi::Appearance::from_id(b)
+                    && world.gui.set_appearance(owner, appearance).is_ok()
+                {
+                    world.present_desktop();
+                    1
+                } else {
+                    0
+                }
+            }
             abi::SHELL_POS => {
                 let rect = world.gui.taskbar().map_err(|_| ())?;
                 world.write(slot, b, &rect)?;

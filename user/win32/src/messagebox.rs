@@ -125,6 +125,9 @@ unsafe fn icon(dc: Handle, state: &State) {
             );
         }
         DeleteObject(brush);
+        // Fixed-color icon artwork needs black on yellow and white on
+        // red or blue independently of the session selection colors.
+        let ink = GetStockObject(if state.icon == 0x30 { 4 } else { 0 });
         if state.icon == 0x10 {
             for n in 0..15 {
                 for left in [x + 8 + n, x + 22 - n] {
@@ -136,7 +139,7 @@ unsafe fn icon(dc: Handle, state: &State) {
                             right: left + 3,
                             bottom: y + 11 + n,
                         },
-                        GetSysColorBrush(14),
+                        ink,
                     );
                 }
             }
@@ -157,7 +160,7 @@ unsafe fn icon(dc: Handle, state: &State) {
                                 right: x + 13 + column * 2,
                                 bottom: y + 11 + row as i32 * 2,
                             },
-                            GetSysColorBrush(if state.icon == 0x30 { 18 } else { 14 }),
+                            ink,
                         );
                     }
                 }

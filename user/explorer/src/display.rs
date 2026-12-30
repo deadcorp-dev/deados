@@ -1,5 +1,6 @@
 //! Classic display properties: real wallpaper preview, tested video modes,
 //! transactional Apply/Cancel and a timed mode-change confirmation.
+use deados_abi::Appearance;
 use crate::{
     desktop,
     preferences::{NAMES, Preferences},
@@ -27,7 +28,11 @@ const PROJECT: i32 = 133;
 const APPLY: i32 = 130;
 const BACKGROUND: [i32; 7] = [101, 102, 103, 104, 105, 106, 107];
 const SCREENSAVER: [i32; 1] = [110];
-const APPEARANCE: [i32; 2] = [111, 112];
+const STYLE: i32 = 112;
+const STYLES: [&str; 3] = ["Classic", "Windows 11 Light", "Windows 11 Dark"];
+const ALIGNMENT: i32 = 115;
+const ALIGNMENTS: [&str; 2] = ["Center", "Left"];
+const APPEARANCE: [i32; 5] = [111, STYLE, 113, 114, ALIGNMENT];
 const SETTINGS: [i32; 8] = [120, 121, 122, 123, 124, 125, 126, ADVANCED];
 const LB_ADDSTRING: u32 = 0x180;
 const LB_RESETCONTENT: u32 = 0x184;
@@ -208,6 +213,16 @@ unsafe fn show_page(w: Handle, page: usize) {
         InvalidateRect(w, null(), 1);
     }
 }
+// Classic always uses the left edge. Keep the user's Windows 11
+// preference intact while Classic is selected or previewed.
+unsafe fn show_alignment(w: Handle, draft: &Preferences) {
+    unsafe {
+        let control = GetDlgItem(w, ALIGNMENT);
+        SendMessageW(control, CB_SETCURSEL, usize::from(!draft.centered()), 0);
+        EnableWindow(control, i32::from(draft.appearance.modern()));
+    }
+}
+
 unsafe fn update(w: Handle, s: &State) {
     unsafe {
         if let Some(mode) = s.modes.get(s.selected) {
@@ -217,6 +232,15 @@ unsafe fn update(w: Handle, s: &State) {
                 &format!("{} by {} pixels", mode.pels_width, mode.pels_height),
             );
         }
+        text(
+            w,
+            113,
+            match s.draft.appearance {
+                Appearance::Classic => "Labeled taskbar buttons and square windows with gradient title bars.",
+                Appearance::Light => "Light taskbar, rounded windows and light panels.",
+                Appearance::Dark => "Dark taskbar, rounded windows and dark panels.",
+            },
+        );
         EnableWindow(GetDlgItem(w, APPLY), i32::from(s.dirty));
         InvalidateRect(w, null(), 1);
     }
@@ -284,6 +308,9 @@ unsafe fn paint(w: Handle, s: &State) {
                 bottom: r.bottom - 37,
             },
         );
+        if s.page == 2 {
+            crate::paint::modern::preview(dc, r.right, &s.draft);
+        }
         if matches!(s.page, 0 | 3) {
             // A monitor preview shows the *same sample and placement* as the
             // desktop, scaled down from the proposed physical resolution.
@@ -553,7 +580,22 @@ fn apply(w: Handle, raw: *mut State) -> bool {
         let actual = current_mode().unwrap_or(desired);
         (*raw).draft.mode = dimensions(&actual);
         let applied = (*raw).draft.clone();
+        if applied.appearance != desktop::appearance() && !crate::apply_appearance(applied.appearance) {
+            (*raw).busy = false;
+            message(
+                w,
+                "Unable to resize the taskbar and windows. Close a window and try again.",
+            );
+            return false;
+        }
         desktop::install(applied.clone());
+        if applied.appearance.modern() {
+            // Alignment and the wallpaper tint can change independently of style.
+            let bar = FindWindowW(crate::CLASS.as_ptr(), null());
+            if !bar.is_null() {
+                InvalidateRect(bar, null(), 0);
+            }
+        }
         (*raw).dirty = false;
         (*raw).busy = false;
         update(w, &*raw);
@@ -597,6 +639,19 @@ unsafe extern "system" fn dialog(w: Handle, msg: u32, wp: usize, lp: isize) -> i
                 EndDialog(w, -1);
                 return 1;
             }
+            for value in STYLES {
+                if !add(w, STYLE, CB_ADDSTRING, value) {
+                    EndDialog(w, -1);
+                    return 1;
+                }
+            }
+            for value in ALIGNMENTS {
+                if !add(w, ALIGNMENT, CB_ADDSTRING, value) {
+                    EndDialog(w, -1);
+                    return 1;
+                }
+            }
+            show_alignment(w, &s.draft);
             for value in PLACEMENTS {
                 if !add(w, PLACEMENT, CB_ADDSTRING, value) {
                     EndDialog(w, -1);
@@ -621,6 +676,7 @@ unsafe extern "system" fn dialog(w: Handle, msg: u32, wp: usize, lp: isize) -> i
                 }
             }
             for (id, index) in [
+                (STYLE, s.draft.appearance as usize),
                 (PLACEMENT, s.draft.placement),
                 (COLOR, s.draft.color),
                 (MODE, s.selected),
@@ -759,13 +815,31 @@ unsafe extern "system" fn dialog(w: Handle, msg: u32, wp: usize, lp: isize) -> i
                         }
                         (*raw).draft.background = index as usize;
                     }
-                    PLACEMENT | COLOR | MODE if matches!(code, CBN_SELCHANGE | CBN_CLOSEUP) => {
+                    PLACEMENT | COLOR | STYLE | ALIGNMENT | MODE
+                        if matches!(code, CBN_SELCHANGE | CBN_CLOSEUP) =>
+                    {
                         let index = SendMessageW(GetDlgItem(w, id), CB_GETCURSEL, 0, 0);
                         if index < 0 {
                             return 1;
                         }
                         let index = index as usize;
                         match id {
+                            STYLE if index < STYLES.len() => {
+                                let Some(appearance) = Appearance::from_id(index as u64) else {
+                                    return 1;
+                                };
+                                if (*raw).draft.appearance == appearance {
+                                    return 1;
+                                }
+                                (*raw).draft.appearance = appearance;
+                                show_alignment(w, &(*raw).draft);
+                            }
+                            ALIGNMENT if index < ALIGNMENTS.len() && (*raw).draft.appearance.modern() => {
+                                if (*raw).draft.align_left == (index == 1) {
+                                    return 1;
+                                }
+                                (*raw).draft.align_left = index == 1;
+                            }
                             PLACEMENT if index < PLACEMENTS.len() => {
                                 (*raw).draft.placement = index;
                             }

@@ -23,8 +23,11 @@ special-casing application names.
 
 The implemented subset covers PE and DLL lifecycle, resource views, private
 memory and optional paging, data/image sections, synchronization, file I/O,
-selected runtime contracts, and the classic desktop. Unsupported operations
-must report failure rather than imitate success.
+selected runtime contracts, and the desktop. Choose Classic, Windows 11
+Light or Windows 11 Dark for windows and the taskbar in **Display
+Properties > Appearance**. Both Windows 11 styles support centered
+or left-aligned taskbar buttons.
+Unsupported operations must report failure rather than imitate success.
 
 - [NT/Win32 contracts and limits](CONTRACTS.md)
 - [GDI32 graphics thunks and software rendering](CONTRACTS.md#graphics-kernel-and-gdi32-thunks)

@@ -285,7 +285,11 @@ pub(super) fn draw(dc: Handle, data: Snapshot) {
             NOTE.unwrap_or("8 to 63 printable ASCII characters"),
             rect(15, 111, WIDTH - 15, 134),
             false,
-            colorref(83, 83, 83),
+            if crate::desktop::appearance() == deados_abi::Appearance::Dark {
+                colorref(200, 200, 200)
+            } else {
+                colorref(83, 83, 83)
+            },
             0,
         );
         saved::checkbox(dc, data);

@@ -575,7 +575,7 @@ pub extern "system" fn start() -> ! {
             wide("DeadOS Device Manager").as_ptr(),
             STYLE,
             (GetSystemMetrics(0) - 550).max(0) / 2,
-            (GetSystemMetrics(1) - 28 - 500).max(0) / 2,
+            (gui::work_height() - 500).max(0) / 2,
             550,
             500,
             null_mut(),

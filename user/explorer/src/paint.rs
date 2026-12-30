@@ -1,4 +1,5 @@
-//! Classic one-row shell taskbar, retaining DeadOS's own Start mark.
+//! Taskbar layout, tray interaction and Classic rendering.
+pub(super) mod modern;
 use alloc::{string::String, vec::Vec};
 use branding::{
     RED, START as CHEVRON, blend,
@@ -7,7 +8,8 @@ use branding::{
 };
 use win32::*;
 
-use crate::HEIGHT;
+use crate::Press;
+use deados_abi::TASKBAR_HEIGHT as HEIGHT;
 
 pub const START: Rect = Rect {
     left: 2,
@@ -26,6 +28,20 @@ const TRAY_INSET: i32 = 2;
 // layout use the same most recently painted width on the sole GUI thread.
 static mut CLOCK_WIDTH: i32 = 54;
 static mut BOLD: Handle = core::ptr::null_mut();
+static mut CLOCK_FONT: Handle = core::ptr::null_mut();
+
+fn clock_font() -> Handle {
+    unsafe {
+        if CLOCK_FONT.is_null() {
+            CLOCK_FONT = CreateFontIndirectW(&LogFont::new(-12, 400, "Selawik"));
+        }
+        if CLOCK_FONT.is_null() {
+            GetStockObject(17)
+        } else {
+            CLOCK_FONT
+        }
+    }
+}
 pub fn caption_font() -> Handle {
     // Shared by the taskbar and desktop on the shell GUI thread.
     unsafe { BOLD }
@@ -38,6 +54,10 @@ pub fn init() -> bool {
 }
 pub fn destroy() {
     unsafe {
+        if !CLOCK_FONT.is_null() {
+            DeleteObject(CLOCK_FONT);
+            CLOCK_FONT = core::ptr::null_mut();
+        }
         if !BOLD.is_null() {
             DeleteObject(BOLD);
             BOLD = core::ptr::null_mut();
@@ -59,8 +79,10 @@ fn tray(window: Handle) -> Tray {
     unsafe {
         GetClientRect(window, &mut client);
     }
-    let right = client.right - TRAY_INSET;
-    let clock_width = unsafe { CLOCK_WIDTH };
+    let modern = crate::desktop::modern();
+    let right = client.right - if modern { 0 } else { TRAY_INSET };
+    let clock_width = if modern { 78 } else { unsafe { CLOCK_WIDTH } };
+    let desktop_width = if modern { 10 } else { DESKTOP_WIDTH };
     let icons = unsafe { shell32::SHDesktopService(shell32::HOST_COUNT, 0, 0) } as i32;
     let usb_width = if unsafe { crate::USB_DRIVES } != 0 {
         20
@@ -68,20 +90,24 @@ fn tray(window: Handle) -> Tray {
         0
     };
     let battery_width = if crate::battery::visible() { 20 } else { 0 };
-    let width = DESKTOP_WIDTH + CLOCK_GAP + clock_width + 2 + (icons + 2) * 20
-        + usb_width + battery_width;
-    let left = (right - width).max(START.right);
+    let width =
+        desktop_width + CLOCK_GAP + clock_width + 2 + (icons + 2) * 20 + usb_width + battery_width;
+    let left = (right - width).max(START.right).min(right);
     let outer = Rect {
         left,
         top: 4,
         right,
-        bottom: HEIGHT - 3,
+        bottom: crate::bar_height() - 3,
     };
     let desktop = Rect {
-        left: right - 1 - DESKTOP_WIDTH,
-        top: outer.top + 1,
-        right: right - 1,
-        bottom: outer.bottom - 1,
+        left: right - 1 - desktop_width,
+        top: if modern { 0 } else { outer.top + 1 },
+        right: if modern { right } else { right - 1 },
+        bottom: if modern {
+            crate::bar_height()
+        } else {
+            outer.bottom - 1
+        },
     };
     let usb = Rect {
         left: outer.left + 1 + icons * 20,
@@ -287,23 +313,41 @@ fn task_buttons(window: Handle) -> Vec<(Handle, String, Rect)> {
         })
         .collect()
 }
+pub fn start(window: Handle) -> Rect {
+    if crate::desktop::modern() {
+        modern::start(window)
+    } else {
+        START
+    }
+}
 pub fn task_at(window: Handle, x: i32, y: i32) -> Option<Handle> {
+    if crate::desktop::modern() {
+        return match modern::hit(window, x, y) {
+            Press::Task(w) => Some(w),
+            _ => None,
+        };
+    }
     task_buttons(window)
         .into_iter()
         .find(|(_, _, rect)| contains(*rect, x, y))
         .map(|(hwnd, _, _)| hwnd)
 }
-pub fn paint(
-    window: Handle,
-    dc: Handle,
-    pressed: bool,
-    task_pressed: Handle,
-    desktop_pressed: bool,
-    usb_pressed: bool,
-    battery_pressed: bool,
-    network_pressed: bool,
-    speaker_pressed: bool,
-) {
+pub(super) fn paint(window: Handle, dc: Handle, button: Press, hot: Press, tracking: bool) {
+    if crate::desktop::modern() {
+        modern::paint(window, dc, button, hot, tracking);
+        return;
+    }
+    let pressed = tracking || button == Press::Start;
+    let task_pressed = if let Press::Task(w) = button {
+        w
+    } else {
+        core::ptr::null_mut()
+    };
+    let desktop_pressed = button == Press::Desktop;
+    let usb_pressed = button == Press::UsbStorage;
+    let battery_pressed = button == Press::Battery;
+    let network_pressed = button == Press::Network || crate::network::visible();
+    let speaker_pressed = button == Press::Speaker || crate::speaker::panel::visible();
     unsafe {
         let mut client = Rect::default();
         GetClientRect(window, &mut client);

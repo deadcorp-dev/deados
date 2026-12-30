@@ -3279,7 +3279,7 @@ resolution; unsupported admitted options must report failure rather than fake
 success. Expand the DLL implementation behind the existing ABI as support grows.
 
 USER monitor selection covers the single primary DISPLAY1 framebuffer and
-its work area above the 28-pixel taskbar. GetMonitorInfoA/W accepts the
+its work area above the selected taskbar. GetMonitorInfoA/W accepts the
 40-byte base record or the corresponding 72/104-byte extended record.
 Mapping uses screen-space client origins and left-to-right coordinates.
 ChildWindowFromPointEx tests immediate children in stacking order, with
@@ -3638,8 +3638,8 @@ contexts remain temporary. CS_PARENTDC and CS_CLASSDC are unsupported.
 GetWindowRgnBox reports an assigned rectangular or empty region.
 WindowFromDC returns the owner window for live window DCs, the desktop
 for borrowed screen DCs and NULL for created display or memory DCs.
-SystemParametersInfoW reports classic desktop fonts for icon titles and
-nonclient metrics, including the 500 and 504 byte structure layouts. GetGuiResources counts current
+SystemParametersInfoW reports the classic icon title font and the selected
+caption font and width in the 500 and 504 byte nonclient metrics layouts. GetGuiResources counts current
 process windows, menus, icons, private cursors, DCs, non-stock bitmaps,
 regions and drawing tools. Peak, global and other process counts are
 unsupported.
@@ -3720,7 +3720,7 @@ embedded one-bit strikes are used when present (regular 8-16 ppem, bold 9-13
 ppem) with their actual glyph bearings/advances in the logical cell. Partial
 strike coverage falls back to the original outlines, not a substituted bitmap.
 Other outline sizes remain antialiased and unhinted.
-The shared nonclient owner paints and hit-tests caption gradients and system
+The shared nonclient owner paints and hit-tests captions and system
 buttons, including minimize/maximize/restore for windows requesting those styles.
 Restored captioned WS_THICKFRAME windows support the four classic sizing
 cursors, edge/corner tracking, application minimum/maximum limits and
@@ -3729,14 +3729,35 @@ messages for the same sizing edge and window can collapse to the most
 recent screen position. A peek, application post or intervening input
 edge prevents replacement. Button release applies its final coordinates.
 Escape cancels the sizing gesture.
-The current desktop work area reserves the one-row (28-pixel) shell taskbar.
+The desktop reserves 28 pixels for the Classic taskbar or 48 pixels for
+Windows 11. The registered shell changes appearance through SHDesktopService.
+USER checks space for the taskbar and maximized windows before resizing them
+and checks queue space for repainting visible windows and child controls.
+System brushes and GetSysColor follow the session palette, including for
+previously registered classes. Windows 11 Light uses light gray panels,
+a lighter toolbar and white content. Windows 11 Dark uses charcoal
+panels, a slightly lighter toolbar and near-black content. Switching
+between Light and Dark repaints windows without resizing them. Applications
+retain their explicit drawing colors. All three styles share client insets,
+menu bar height and resize borders.
+Windows 11 uses 46-pixel caption buttons that narrow for small windows,
+Selawik titles and rounded corners on restored top-level windows. USER
+clips the corners for input and resolves the exposed pixels against the
+underlying published layers before exporting opaque BGRX to DWM.
 Explorer enumerates actual visible, titled, unowned top-level windows and
 switches to/restores or minimizes the active one on a captured button click.
 Its topmost non-activating taskbar, actual right-button input, context menus
-and Show Desktop preserve the active application's focus. The clock and flat
-Show Desktop button share one classic notification-area frame. Start uses the
-shared menu tracker with an owner-drawn DeadOS banner, icons and cascading
-submenus; the Run dialog uses the classic 227x95-DLU Shell layout.
+and Show Desktop preserve the active application's focus. Classic places the
+clock and Show Desktop icon in a shared frame. Start uses the DeadOS
+chevron in all three styles. In either Windows 11 style, Taskbar alignment
+moves Start, the pinned Explorer shortcut and running windows together.
+Center is the default. Left makes the bottom-left corner part of Start.
+The menu opens above Start in either position. The clock, tray and Show
+Desktop stay at the right edge. Both Windows 11 taskbars sample the
+wallpaper. All styles use the same Start menu, application controls and
+dialogs. Start uses the shared menu tracker with an owner-drawn DeadOS
+banner, icons and cascading submenus. The Run dialog uses the classic
+227x95-DLU Shell layout.
 The window-bound RegisterHotKey/UnregisterHotKey subset supports Ctrl+Esc,
 Win+R, Win+D, Win+E and Win+B, with no-repeat and lifetime cleanup. The
 Windows key alone, thread hotkeys and multiple registrations with the same
@@ -3767,11 +3788,17 @@ launcher does not load CPL files or accept applet names. See the
 Display Properties uses the shared tab, list, combo and modal controls.
 Its Background page previews original DeadOS wallpapers or uncompressed
 24/32-bit Windows BMP files (up to 2.5 MiB, within available storage), five
-placements and six desktop colors. Apply makes the selected background
-visible; Cancel discards unapplied changes. Confirmed display and wallpaper
-preferences are saved to the default user's local data directory when a
-writable volume is available. Screen saver and theme changes are not yet
-implemented.
+placements and six desktop colors. Appearance previews Classic (the
+default), Windows 11 Light and Windows 11 Dark. Apply or OK updates
+the desktop and saves the settings to `display.dat` in the default user's
+local data directory when a writable volume is available. Cancel discards
+unapplied changes.
+Byte 7 of DOD1 stores Classic (0), Light (1) or Dark (2) in bits 0 through 6.
+Bit 7 selects left alignment for both Windows 11 styles. Classic always
+uses the left edge and preserves the Windows 11 setting. Earlier files
+keep their original appearance and alignment. Screen savers remain
+unsupported.
+See the [appearance checks](../docs/audits/control-panel.md#desktop-appearance).
 
 On a [supported Intel panel](../docs/HARDWARE.md#desktop-display),
 Settings also shows the current brightness. Dimmer, Brighter and the
@@ -8345,8 +8372,9 @@ arrival and removal records.
 
 ## Additional classic control and drawing limits
 
-An initially empty, noncaptioned child window can have a border. Its
-client extent stays nonnegative and resizing restores the border.
+An initially empty, noncaptioned child window can have a border. Popups
+can have a caption taller than the window. Their client extents stay
+nonnegative and resizing restores their full frame insets.
 Horizontal rebars accept up to 32 bands. Unicode toolbars support one row
 of up to 64 buttons with inline labels, a caller-owned image list and
 parent command notifications. Drag customization and string pools are

@@ -76,15 +76,7 @@ fn contributors(
 ) -> impl Iterator<Item = (usize, &SceneLayer, Rect)> {
     let first = layers
         .iter()
-        .rposition(|layer| {
-            layer.as_ref().is_some_and(|layer| {
-                let v = layer.visible;
-                v.left <= damage.left
-                    && v.top <= damage.top
-                    && v.right >= damage.right
-                    && v.bottom >= damage.bottom
-            })
-        })
+        .rposition(|layer| layer.as_ref().is_some_and(|layer| layer.covers(damage)))
         .unwrap_or(0);
     layers
         .iter()
@@ -298,6 +290,67 @@ mod tests {
     }
 
     #[test]
+    fn rounded_corner_damage_keeps_the_lower_layer_in_scanout_and_export() {
+        session(|gui| {
+            gui.appearance = deados_abi::Appearance::Light;
+            let below = gui
+                .create(
+                    1,
+                    Create {
+                        x: 0,
+                        y: 0,
+                        width: 90,
+                        height: 90,
+                        style: 0x80000000,
+                        background: 0x345634,
+                        ..Default::default()
+                    },
+                    &[],
+                )
+                .unwrap();
+            let above = window(gui, 2, 10);
+            gui.show(1, below, 5).unwrap();
+            gui.show(2, above, 5).unwrap();
+            let mut cursor = Cursor::new(320, 240).unwrap();
+            extern crate std;
+            let mut pixels = std::vec![0; 320 * 240 * 4];
+            let mut display = Surface::new(&mut pixels, 320, 240, 1280).unwrap();
+            gui.present(&mut display, &mut cursor);
+            assert_eq!(display.read(10, 20), Some(0x345634));
+            assert_ne!(display.read(15, 20), Some(0x345634));
+            assert_eq!(gui.window_at_point((10, 20)), below);
+            let patch = Rect {
+                left: 10,
+                top: 20,
+                right: 16,
+                bottom: 21,
+            };
+            gui.publication.pending.add(patch);
+            let mut scene = Scene::default();
+            gui.prepare_scene(&Screen, &cursor, &mut scene);
+            let mut words = std::vec::Vec::new();
+            let frame = gui
+                .export_scene(&mut scene, 1, |fragment| {
+                    match fragment {
+                        Fragment::Words(w) => words.extend_from_slice(w),
+                        Fragment::Pixels(p) => words.extend(
+                            p.chunks_exact(4)
+                                .map(|c| u32::from_le_bytes(c.try_into().unwrap())),
+                        ),
+                    }
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(words.len(), HEADER + BOX_WORDS + 2 * (BOX_WORDS + 6));
+            let row = &words[words.len() - 6..];
+            assert_eq!(&row[..5], &[0x345634; 5]);
+            assert_eq!(Some(row[5]), display.read(15, 20));
+            gui.destroy(1, below).unwrap();
+            assert!(!gui.frame_live(&frame));
+        });
+    }
+
+    #[test]
     fn sizing_preserves_damage_and_only_contributors_need_leases() {
         session(|gui| {
             let below = window(gui, 1, 0);
@@ -386,10 +439,6 @@ impl Session<'_> {
             (fence >> 32) as u32,
             boxes.len() as u32,
         ]))?;
-        let has_snapshot = scene.layers[..scene.count]
-            .iter()
-            .flatten()
-            .any(|l| l.paint_snapshot.is_some());
         for &damage in boxes {
             let count = contributors(&scene.layers[..scene.count], damage).count();
             put(Fragment::Words(&descriptor(damage, count as u32)))?;
@@ -397,11 +446,11 @@ impl Session<'_> {
                 scene.frame.leases[i] = Some((layer.owner, layer.id));
                 put(Fragment::Words(&descriptor(v, layer.id)))?;
                 let width = (v.right - v.left) as usize;
-                if layer.paint_snapshot.is_none() && width == layer.width as usize {
+                if layer.paint_snapshot.is_some() || !layer.covers(v) {
+                    self.export_snapshot_rows(layer, &scene.layers[..i], v, &mut put)?;
+                } else if width == layer.width as usize {
                     let start = layer.offset(v.left, v.top);
                     put(Fragment::Pixels(&self.arena[start..start + pixels(v) * 4]))?;
-                } else if has_snapshot && layer.paint_snapshot.is_some() {
-                    self.export_snapshot_rows(layer, v, &mut put)?;
                 } else {
                     for y in v.top..v.bottom {
                         let start = layer.offset(v.left, y);
@@ -418,11 +467,38 @@ impl Session<'_> {
     fn export_snapshot_rows(
         &self,
         layer: &SceneLayer,
+        below: &[Option<SceneLayer>],
         v: Rect,
         put: &mut impl FnMut(Fragment<'_>) -> Result<(), ()>,
     ) -> Result<(), ()> {
         let mut row = [0; 8192];
         for y in v.top..v.bottom {
+            // The DWM stream is opaque BGRX. Resolve only the cut-out
+            // corners against the same published layers as direct scanout.
+            let inset = if layer.rounded {
+                corner_inset(layer.bounds, y)
+            } else {
+                0
+            };
+            if inset != 0 {
+                for gap in [
+                    Rect {
+                        right: v.right.min(layer.bounds.left + inset),
+                        ..v
+                    },
+                    Rect {
+                        left: v.left.max(layer.bounds.right - inset),
+                        ..v
+                    },
+                ] {
+                    if gap.left < gap.right {
+                        row[gap.left as usize..gap.right as usize].fill(0x3a6ea5);
+                        for lower in below.iter().flatten() {
+                            lower.composite(self.arena, y, gap, &mut row);
+                        }
+                    }
+                }
+            }
             layer.composite(self.arena, y, v, &mut row);
             put(Fragment::Words(&row[v.left as usize..v.right as usize]))?;
         }

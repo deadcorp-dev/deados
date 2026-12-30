@@ -1545,6 +1545,8 @@ const _: () = assert!(core::mem::size_of::<FileReplace>() == 64);
 pub const SCREEN: u64 = 0;
 /// Private SCREEN query. No register values, addresses or kernel pointers.
 pub const SCREEN_DIAGNOSTICS: u64 = 3;
+/// Read the session appearance from any GUI thread.
+pub const SCREEN_APPEARANCE: u64 = 4;
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct DisplayDiagnostics {
@@ -2407,6 +2409,8 @@ pub const CAMERA_BYTES: usize = 320 * 240 * 2;
 pub const SHELL_BLUETOOTH: u64 = 17;
 /// Private shell operation. Query, disable or enable external mirroring (0, 1, 2).
 pub const SHELL_PROJECT: u64 = 18;
+/// Only the registered host may change the session appearance.
+pub const SHELL_APPEARANCE: u64 = 19;
 
 #[repr(u32)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2539,6 +2543,41 @@ pub struct PropertyRequest {
 const _: () = assert!(core::mem::size_of::<PropertyRequest>() == 24);
 
 pub const TASKBAR_HEIGHT: i32 = 28;
+pub const MODERN_TASKBAR_HEIGHT: i32 = 48;
+pub const MODERN_BUTTON_WIDTH: i32 = 46;
+
+/// Session appearance IDs also occupy the original reserved byte in DOD1.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Appearance {
+    #[default]
+    Classic = 0,
+    Light = 1,
+    Dark = 2,
+}
+
+impl Appearance {
+    pub const fn from_id(id: u64) -> Option<Self> {
+        match id {
+            0 => Some(Self::Classic),
+            1 => Some(Self::Light),
+            2 => Some(Self::Dark),
+            _ => None,
+        }
+    }
+
+    pub const fn modern(self) -> bool {
+        !matches!(self, Self::Classic)
+    }
+}
+
+pub const fn taskbar_height(modern: bool) -> i32 {
+    if modern {
+        MODERN_TASKBAR_HEIGHT
+    } else {
+        TASKBAR_HEIGHT
+    }
+}
 
 /// Read-only USER geometry in screen coordinates. WINDOW_INFO retains its
 /// original buffer size for existing clients.
@@ -2630,8 +2669,36 @@ pub const SYSTEM_COLORS_RGB: [u32; 31] = [
     0xd4d0c8, 0x808080, 0x0a246a, 0xffffff, 0xd4d0c8, 0x808080, 0x808080, 0, 0xd4d0c8, 0xffffff,
     0x404040, 0xd4d0c8, 0, 0xffffe1, 0xb5b5b5, 0x000080, 0xa6caf0, 0xc0c0c0, 0x316ac5, 0xece9d8,
 ];
-pub fn system_color(index: u32) -> u32 {
-    let rgb = SYSTEM_COLORS_RGB.get(index as usize).copied().unwrap_or(0);
+/// Light shell surfaces and contrast colors in the same index order.
+/// See DESIGN-REFERENCES.txt for the LiberNT light palette reference.
+const LIGHT_COLORS_RGB: [u32; 31] = [
+    0xf3f3f3, 0x3a6ea5, 0xf3f3f3, 0xf9f9f9, 0xf8f8f8, 0xffffff, 0xb9bec4, 0x1a1a1a,
+    0x1a1a1a, 0x1a1a1a, 0x818991, 0xb9bec4, 0xe8e8e8, 0x0060be, 0xffffff, 0xf3f3f3,
+    0xcccccc, 0x838383, 0x1a1a1a, 0x898989, 0xffffff, 0x999999, 0xfbfbfb, 0x1a1a1a,
+    0xf9f9f9, 0xb5b5b5, 0x003e7b, 0xf3f3f3, 0xf9f9f9, 0x0060be, 0xf8f8f8,
+];
+
+/// Dark window, content and toolbar surfaces follow the same reference.
+const DARK_COLORS_RGB: [u32; 31] = [
+    0x202020, 0x3a6ea5, 0x202020, 0x282828, 0x2b2b2b, 0x191919, 0x565656, 0xffffff,
+    0xffffff, 0xffffff, 0x656565, 0x444444, 0x202020, 0x79baff, 0x101010, 0x202020,
+    0x4a4a4a, 0x898989, 0xffffff, 0xaaaaaa, 0x383838, 0x121212, 0x2d2d2d, 0xffffff,
+    0x2b2b2b, 0x4a4a4a, 0xb3d4f6, 0x202020, 0x282828, 0x79baff, 0x2b2b2b,
+];
+
+pub fn system_colors_rgb(appearance: Appearance) -> &'static [u32; 31] {
+    match appearance {
+        Appearance::Classic => &SYSTEM_COLORS_RGB,
+        Appearance::Light => &LIGHT_COLORS_RGB,
+        Appearance::Dark => &DARK_COLORS_RGB,
+    }
+}
+
+pub fn system_color(index: u32, appearance: Appearance) -> u32 {
+    let rgb = system_colors_rgb(appearance)
+        .get(index as usize)
+        .copied()
+        .unwrap_or(0);
     (rgb & 0xff) << 16 | rgb & 0xff00 | (rgb >> 16) & 0xff
 }
 #[repr(C)]
@@ -2719,6 +2786,7 @@ pub struct Create {
     pub exstyle: u32,
     pub title: u64,
     pub title_units: u32,
+    /// COLORREF or the private system brush tag (0x80000000 | color index).
     pub background: u32,
     pub parent: u64,
     pub class_style: u32,

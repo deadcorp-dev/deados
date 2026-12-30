@@ -517,8 +517,8 @@ pub unsafe extern "system" fn AllocConsole() -> i32 {
         });
         let width =
             (COLS as i32 * CELL_W + SCROLL + 2 * abi::FRAME_BORDER).min(GetSystemMetrics(0));
-        let height = (25 * CELL_H + abi::CAPTION_HEIGHT + 2 * abi::FRAME_BORDER)
-            .min(GetSystemMetrics(1) - 28);
+        let work = crate::geometry::work_height(GetSystemMetrics(1));
+        let height = (25 * CELL_H + abi::CAPTION_HEIGHT + 2 * abi::FRAME_BORDER).min(work);
         let title = wide::<15>("Command Prompt\0");
         let window = CreateWindowExW(
             0,
@@ -526,7 +526,7 @@ pub unsafe extern "system" fn AllocConsole() -> i32 {
             title.as_ptr(),
             0x00cf0000,
             (GetSystemMetrics(0) - width) / 2,
-            (GetSystemMetrics(1) - 28 - height).max(0) / 2,
+            (work - height).max(0) / 2,
             width,
             height,
             0,
@@ -876,7 +876,7 @@ pub unsafe extern "system" fn GetConsoleScreenBufferInfo(
             },
             maximum_window_size: Coord {
                 x: COLS as i16,
-                y: ((GetSystemMetrics(1) - 48) / CELL_H)
+                y: ((crate::geometry::work_height(GetSystemMetrics(1)) - 20) / CELL_H)
                     .max(1)
                     .min(ROWS as i32) as i16,
             },

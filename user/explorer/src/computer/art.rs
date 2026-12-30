@@ -458,15 +458,11 @@ impl Art {
 }
 
 pub(super) fn icon(dc: Handle, kind: u16, x: i32, y: i32, dim: bool, selected: bool) {
-    draw(
-        dc,
-        kind,
-        x,
-        y,
-        dim,
-        selected,
-        if kind >= COMPUTER { 5 } else { 15 },
-    );
+    draw(dc, kind, x, y, dim, selected, 5);
+}
+
+pub(super) fn tool(dc: Handle, kind: u16, x: i32, y: i32, dim: bool, down: bool) {
+    draw(dc, kind, x, y, dim, false, if down { 22 } else { 4 });
 }
 
 pub(super) fn dialog_icon(dc: Handle, kind: u16, x: i32, y: i32) {

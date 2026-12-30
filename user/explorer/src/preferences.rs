@@ -3,11 +3,15 @@
 use alloc::{rc::Rc, vec::Vec};
 use branding::wallpaper::{Bitmap, COLORS, Sampler, Source};
 use core::ptr::null;
+use deados_abi::Appearance;
 use win32::{files, runtime::wide, *};
 
 pub const NAMES: [&str; 4] = ["(None)", "DeadOS Horizon", "Midnight", "Forest"];
 const PATH: &str = "C:\\Users\\Default\\AppData\\Local\\DeadOS\\display.dat";
 const MAX_BITMAP: usize = 2_621_440;
+// DOD1 byte 7 retains the appearance ID in its low bits. Older records
+// have the flag clear, so their Windows 11 taskbars stay centered.
+const ALIGN_LEFT: u8 = 0x80;
 #[derive(Clone)]
 pub struct Custom {
     pub path: Vec<u16>,
@@ -18,6 +22,8 @@ pub struct Preferences {
     pub background: usize,
     pub placement: usize,
     pub color: usize,
+    pub appearance: Appearance,
+    pub align_left: bool,
     pub custom: Option<Custom>,
     pub mode: (u32, u32),
 }
@@ -27,12 +33,18 @@ impl Default for Preferences {
             background: 0,
             placement: 4,
             color: 0,
+            appearance: Appearance::Classic,
+            align_left: false,
             custom: None,
             mode: (0, 0),
         }
     }
 }
 impl Preferences {
+    pub fn centered(&self) -> bool {
+        self.appearance.modern() && !self.align_left
+    }
+
     pub fn sampler(&self, width: u32, height: u32) -> Sampler<'_> {
         let source = match self.background {
             1 => Source::Horizon,
@@ -65,7 +77,6 @@ impl Preferences {
         };
         if bytes.len() < 16
             || bytes[..4] != *b"DOD1"
-            || bytes[7] != 0
             || bytes[4] > 4
             || bytes[5] >= 5
             || bytes[6] as usize >= COLORS.len()
@@ -76,6 +87,11 @@ impl Preferences {
         result.background = bytes[4] as usize;
         result.placement = bytes[5] as usize;
         result.color = bytes[6] as usize;
+        let Some(appearance) = Appearance::from_id((bytes[7] & !ALIGN_LEFT).into()) else {
+            return Self::default();
+        };
+        result.appearance = appearance;
+        result.align_left = bytes[7] & ALIGN_LEFT != 0;
         result.mode = (
             u32::from_le_bytes(bytes[8..12].try_into().unwrap()),
             u32::from_le_bytes(bytes[12..16].try_into().unwrap()),
@@ -104,7 +120,7 @@ impl Preferences {
             self.background as u8,
             self.placement as u8,
             self.color as u8,
-            0,
+            self.appearance as u8 | if self.align_left { ALIGN_LEFT } else { 0 },
         ]);
         data.extend_from_slice(&self.mode.0.to_le_bytes());
         data.extend_from_slice(&self.mode.1.to_le_bytes());
