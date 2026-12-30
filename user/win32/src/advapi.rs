@@ -852,3 +852,18 @@ pub unsafe extern "system" fn CreatePrivateObjectSecurityEx(
 pub unsafe extern "system" fn DestroyPrivateObjectSecurity(_: *mut *mut c_void) -> i32 {
     failure(50)
 }
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn RegDeleteTreeA(root: Handle, key: *const u8) -> i32 {
+    match unsafe { crate::ansi::wide(key) } {
+        Ok(name) => unsafe { RegDeleteTreeW(root, crate::ansi::optional(&name)) },
+        Err(error) => error as i32,
+    }
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn RegDisablePredefinedCache() -> i32 {
+    // Every registry request already resolves HKEY_CURRENT_USER in the
+    // kernel. The provider retains no predefined handle between calls.
+    0
+}

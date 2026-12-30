@@ -270,12 +270,110 @@ fn dns_route_checksum_ownership_and_link_loss() {
     assert_eq!(c.lookup_result(9, 7, 42), Err(11002));
 }
 
+fn stream_reply(client: &mut Client, now: u64, local: u16, flags: u8, seq: u32, ack: u32, bytes: &[u8]) {
+    let mut data = [0u8; 1480];
+    data[..2].copy_from_slice(&443u16.to_be_bytes());
+    data[2..4].copy_from_slice(&local.to_be_bytes());
+    data[4..8].copy_from_slice(&seq.to_be_bytes());
+    data[8..12].copy_from_slice(&ack.to_be_bytes());
+    data[12..16].copy_from_slice(&[80, flags, 4, 0]);
+    data[20..20 + bytes.len()].copy_from_slice(bytes);
+    let sum = transport_checksum(ROUTER, ADDRESS, 6, &data[..20 + bytes.len()]);
+    data[16..18].copy_from_slice(&sum.to_be_bytes());
+    let mut packet = [0; FRAME_BYTES];
+    let n = ipv4(
+        &mut packet,
+        SERVER_MAC,
+        MAC,
+        ROUTER,
+        ADDRESS,
+        6,
+        &data[..20 + bytes.len()],
+    );
+    // Simulate an asymmetric return path. The sender of the ARP
+    // response and the router forwarding the TCP packets differ.
+    packet[6..12].copy_from_slice(&[2, 0, 0, 0, 0, 3]);
+    client.receive(now, &packet[..n], &mut [0; FRAME_BYTES]);
+}
+
+#[test]
+fn tcp_keepalive_probes_only_idle_streams_and_expires_after_ten_misses() {
+    const IDLE: u64 = 7_200_000;
+    let defaults = Some((IDLE as u32, 1000));
+    let mut c = configured();
+    let (mut lease, _) = c.config().unwrap();
+    lease.lease_seconds = 86_400;
+    c.bind(0, lease, 0);
+    c.gateway = Gateway::Reachable;
+    let mut out = [0; FRAME_BYTES];
+    let mut frame = [0; FRAME_BYTES];
+    let (_, local) = c.connect(0, 5, 9, ROUTER, 443, u32::MAX).unwrap();
+    assert_eq!(c.set_keepalive(0, 6, 9, defaults), Err(10057));
+    assert_eq!(c.poll(0, &mut out), Some(42));
+    let n = arp(&mut frame, SERVER_MAC, MAC, ROUTER, MAC, ADDRESS, 2);
+    c.receive(1, &frame[..n], &mut out);
+    assert_eq!(c.poll(2, &mut out), Some(58));
+    stream_reply(&mut c, 3, local, 18, 3, 0, b"");
+    assert_eq!(c.poll(3, &mut out), Some(54));
+    assert_eq!(c.poll(IDLE + 3, &mut out), None);
+
+    let now = IDLE + 4;
+    c.set_keepalive(now, 5, 9, defaults).unwrap();
+    let first = now + IDLE;
+    assert_eq!(c.poll(first - 1, &mut out), None);
+    assert_eq!(c.poll(first, &mut out), Some(54));
+    assert_eq!(out[47], 16);
+    assert_eq!(&out[38..42], &u32::MAX.to_be_bytes());
+    assert_eq!(&out[42..46], &4u32.to_be_bytes());
+    assert_eq!(transport_checksum(ADDRESS, ROUTER, 6, &out[34..54]), 0);
+    assert_eq!(c.poll(first + 999, &mut out), None);
+    assert_eq!(c.poll(first + 1000, &mut out), Some(54));
+
+    // A reply ends this series. The probe did not advance SND.NXT.
+    let reply = first + 1001;
+    stream_reply(&mut c, reply, local, 16, 4, 0, b"");
+    assert_eq!(c.poll(reply + IDLE - 1, &mut out), None);
+    assert_eq!(c.poll(reply + IDLE, &mut out), Some(54));
+    let sent = reply + IDLE + 1;
+    assert_eq!(c.send(sent, 5, 9, b"x"), Ok(1));
+    assert_eq!(c.poll(sent, &mut out), Some(55));
+    assert_eq!(&out[38..42], &0u32.to_be_bytes());
+    assert_eq!(c.poll(sent + 999, &mut out), None);
+    assert_eq!(c.poll(sent + 1000, &mut out), Some(55));
+    stream_reply(&mut c, sent + 1001, local, 16, 4, 1, b"");
+    c.set_keepalive(sent + 1002, 5, 9, None).unwrap();
+    let later = sent + 1002 + IDLE;
+    assert_eq!(c.poll(later, &mut out), None);
+    c.set_keepalive(later, 5, 9, Some((12345, 4567))).unwrap();
+    let probe = later + 12345;
+    assert_eq!(c.poll(probe - 1, &mut out), None);
+    assert_eq!(c.poll(probe, &mut out), Some(54));
+    stream_reply(&mut c, probe + 1, local, 16, 4, 1, b"");
+    let due = probe + 1 + 12345;
+    for i in 0..10 {
+        assert_eq!(c.poll(due + 4567 * i - 1, &mut out), None);
+        assert_eq!(c.poll(due + 4567 * i, &mut out), Some(54));
+        assert_eq!(&out[38..42], &0u32.to_be_bytes());
+        assert_eq!(c.stream_status(5, 9), Ok((0, false, true)));
+    }
+    assert_eq!(c.poll(due + 45_670, &mut out), None);
+    assert_eq!(c.stream_status(5, 9), Err(10052));
+    assert_eq!(c.recv(5, 9, &mut [0], false), Err(10052));
+    c.close_stream(due + 45_671, 5, 9).unwrap();
+    assert!(!c.port_in_use(local));
+    assert_eq!(c.stream_status(5, 9), Err(10057));
+}
+
 #[test]
 fn active_stream_retransmit_wraparound_peek_and_fin() {
     let mut c = configured();
     let mut out = [0; FRAME_BYTES];
     let mut frame = [0; FRAME_BYTES];
     let (_, local) = c.connect(0, 5, 9, ROUTER, 443, u32::MAX).unwrap();
+    let connecting = c.endpoints().next().unwrap();
+    assert_eq!((connecting.local, connecting.local_port), (ADDRESS, local));
+    assert_eq!((connecting.remote, connecting.remote_port), (ROUTER, 443));
+    assert_eq!((connecting.owner, connecting.state), (5, 3));
     assert_eq!(c.poll(0, &mut out), Some(42));
     let n = arp(&mut frame, SERVER_MAC, MAC, ROUTER, MAC, ADDRESS, 2);
     c.receive(1, &frame[..n], &mut out);
@@ -284,34 +382,13 @@ fn active_stream_retransmit_wraparound_peek_and_fin() {
     assert_eq!(&out[54..58], &[2, 4, 5, 180]); // Ethernet MSS of 1460.
     assert_eq!(c.poll(1001, &mut out), None);
     assert_eq!(c.poll(1002, &mut out), Some(58));
-    let reply = |client: &mut Client, flags: u8, seq: u32, ack: u32, bytes: &[u8]| {
-        let mut data = [0u8; 1480];
-        data[..2].copy_from_slice(&443u16.to_be_bytes());
-        data[2..4].copy_from_slice(&local.to_be_bytes());
-        data[4..8].copy_from_slice(&seq.to_be_bytes());
-        data[8..12].copy_from_slice(&ack.to_be_bytes());
-        data[12..16].copy_from_slice(&[80, flags, 4, 0]);
-        data[20..20 + bytes.len()].copy_from_slice(bytes);
-        let sum = transport_checksum(ROUTER, ADDRESS, 6, &data[..20 + bytes.len()]);
-        data[16..18].copy_from_slice(&sum.to_be_bytes());
-        let mut packet = [0; FRAME_BYTES];
-        let n = ipv4(
-            &mut packet,
-            SERVER_MAC,
-            MAC,
-            ROUTER,
-            ADDRESS,
-            6,
-            &data[..20 + bytes.len()],
-        );
-        // Simulate an asymmetric return path. The sender of the ARP
-        // response and the router forwarding the TCP packets differ.
-        packet[6..12].copy_from_slice(&[2, 0, 0, 0, 0, 3]);
-        client.receive(1003, &packet[..n], &mut [0; FRAME_BYTES]);
+    let reply = |client: &mut Client, flags, seq, ack, bytes: &[u8]| {
+        stream_reply(client, 1003, local, flags, seq, ack, bytes);
     };
     reply(&mut c, 18, 3, 1, b"");
     assert_eq!(c.stream_status(5, 9), Err(10035));
     reply(&mut c, 18, 3, 0, b"");
+    assert_eq!(c.endpoints().next().unwrap().state, 5);
     assert_eq!(c.stream_status(6, 9), Err(10057));
     assert_eq!(c.send(1004, 5, 9, b"abc"), Ok(3));
     assert_eq!(c.poll(1004, &mut out), Some(57));

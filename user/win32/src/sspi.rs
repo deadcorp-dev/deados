@@ -318,3 +318,16 @@ pub unsafe extern "system" fn LsaLogonUser(
 ) -> Status {
     0xc0000008u32 as i32
 }
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub extern "system" fn ApplyControlToken(ctx: P, token: P) -> Status {
+    invalid_pair(ctx, token)
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub extern "system" fn QueryContextAttributesA(ctx: P, attribute: u32, out: P) -> Status {
+    QueryContextAttributesW(ctx, attribute, out)
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub extern "system" fn SetContextAttributesA(_: P, _: u32, _: P, _: u32) -> Status {
+    BAD_HANDLE
+}

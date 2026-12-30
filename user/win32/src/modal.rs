@@ -607,6 +607,18 @@ unsafe fn construct(
     Ok(window)
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn DialogBoxIndirectParamA(
+    instance: Handle,
+    pointer: *const c_void,
+    parent: Handle,
+    callback: Option<WindowProc>,
+    parameter: isize,
+) -> isize {
+    // The indirect ANSI entry point also takes a UTF-16 dialog template.
+    unsafe { DialogBoxIndirectParamW(instance, pointer, parent, callback, parameter) }
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn DialogBoxIndirectParamW(
     instance: Handle,
     pointer: *const c_void,

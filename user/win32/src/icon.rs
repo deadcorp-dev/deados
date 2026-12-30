@@ -461,3 +461,8 @@ pub unsafe extern "system" fn LookupIconIdFromDirectoryEx(
     }
     best.map_or(0, |(_, id)| i32::from(id))
 }
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn CopyIcon(source: Handle) -> Handle {
+    unsafe { CopyImage(source, 1, 0, 0, 0) }
+}

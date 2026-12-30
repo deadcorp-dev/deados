@@ -326,6 +326,41 @@ pub extern "system" fn MapVirtualKeyA(code: u32, kind: u32) -> u32 {
 }
 
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub extern "system" fn MapVirtualKeyExA(code: u32, kind: u32, layout: Handle) -> u32 {
+    // The supported US layout emits only ASCII in MAPVK_VK_TO_CHAR.
+    MapVirtualKeyExW(code, kind, layout)
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub extern "system" fn VkKeyScanExA(ch: u8, layout: Handle) -> i16 {
+    if (layout != 0 && layout != US) || !ch.is_ascii() {
+        return -1;
+    }
+    // Prefer a dedicated key to a control chord and exclude the numeric
+    // keypad. The US layout uses Shift and Ctrl, with no AltGr or dead keys.
+    match ch {
+        3 | 8 | 9 | 13 | 27 | 32 | b'0'..=b'9' => return i16::from(ch),
+        b'a'..=b'z' => return i16::from(ch.to_ascii_uppercase()),
+        b'A'..=b'Z' => return 0x100 | i16::from(ch),
+        10 => return 0x20d,
+        127 => return 0x208,
+        1..=26 => return 0x240 + i16::from(ch),
+        _ => {}
+    }
+    let mut state = [0; 256];
+    for modifiers in [0, 1, 2, 3] {
+        state[16] = (modifiers & 1) << 7;
+        state[17] = (modifiers & 2) << 6;
+        for key in (0x30..=0x39).chain(0xba..=0xc0).chain(0xdb..=0xde) {
+            if translated(key, 0, &state, 0) == Some(u16::from(ch)) {
+                return (i16::from(modifiers) << 8) | key as i16;
+            }
+        }
+    }
+    -1
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn ToAsciiEx(
     key: u32,
     scan: u32,

@@ -107,6 +107,29 @@ pub unsafe extern "system" fn BeginDeferWindowPos(count: i32) -> Handle {
     }
 }
 
+pub(super) fn hidden_active() -> Option<Window> {
+    (0..WINDOW_CAPACITY)
+        .map(local_window)
+        .find(|w| w.hidden_active.is_some())
+}
+
+pub(super) unsafe fn focus_hidden(window: Handle) {
+    unsafe {
+        if window_record(window).is_some_and(|w| w.hidden_active == Some(false)) {
+            change_window(window, |w| w.hidden_active = Some(true));
+            SendMessageW(window, 7, 0, 0); // WM_SETFOCUS
+        }
+    }
+}
+
+fn can_activate_hidden(w: Window) -> bool {
+    if w.style & 0x58000000 != 0 || w.exstyle & 0x08000000 != 0 || w.parent == usize::MAX - 2 {
+        return false;
+    }
+    let active = unsafe { GetActiveWindow() };
+    active == 0 || active == w.id
+}
+
 pub(super) fn supported(w: Window, after: Handle, flags: u32) -> bool {
     // HWND_NOTOPMOST leaves an ordinary non-topmost window in place.
     let unchanged = flags & 4 != 0
@@ -115,8 +138,10 @@ pub(super) fn supported(w: Window, after: Handle, flags: u32) -> bool {
     // window already meets SWP_HIDEWINDOW. Visibility changes require
     // a separate show transaction and are not admitted here.
     let visibility = flags & 0x80 == 0 || w.style & 0x10000000 == 0;
-    let child_top = w.style & 0x40000000 != 0 && after == 0 && flags & 4 == 0;
-    visibility && (child_top || unchanged && flags & 0x10 != 0) && flags & !0x7bf == 0
+    let child = w.style & 0x40000000 != 0;
+    let child_top = child && after == 0 && flags & 4 == 0;
+    let layout = flags & 0x94 == 4 && (child || can_activate_hidden(w));
+    visibility && (child_top || unchanged && flags & 0x10 != 0 || layout) && flags & !0x7bf == 0
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn DeferWindowPos(
@@ -137,7 +162,8 @@ pub unsafe extern "system" fn DeferWindowPos(
     let Some(w) = (unsafe { window_record(window) }) else {
         return error(1400) as Handle;
     };
-    if !supported(w, after, flags) {
+    // Activation of a top-level window is a single-window operation.
+    if (w.style & 0x40000000 == 0 && flags & 0x10 == 0) || !supported(w, after, flags) {
         return error(50) as Handle;
     }
     let parent = if w.style & 0x40000000 != 0 {
@@ -242,6 +268,11 @@ fn standalone(w: Window, after: Handle, flags: u32) -> bool {
     if flags & !0x608 == 0x57 {
         return true; // SHOWWINDOW, NOACTIVATE, NOZORDER, NOMOVE, NOSIZE
     }
+    // SHOW with SW_SHOWNOACTIVATE raises a top-level window without
+    // transferring focus. HWND_TOP requests that order explicitly.
+    if flags & !0x608 == 0x53 && after == 0 && w.style & 0x40000000 == 0 {
+        return true;
+    }
     if flags & !0x600 == 0x97 {
         return true; // HIDEWINDOW, NOACTIVATE, NOZORDER, NOMOVE, NOSIZE
     }
@@ -272,9 +303,8 @@ pub unsafe extern "system" fn SetWindowPos(
     };
     unsafe {
         if window_record(window).is_some_and(|w| standalone(w, after, flags)) {
-            let address = (&raw mut position) as isize;
             if flags & 0x400 == 0 {
-                SendMessageW(window, 0x46, 0, address);
+                SendMessageW(window, 0x46, 0, (&raw mut position) as isize);
             }
             let Some(w) = window_record(window) else {
                 return error(1400);
@@ -292,19 +322,53 @@ pub unsafe extern "system" fn SetWindowPos(
                 change_window(window, |w| w.style &= !0x10000000);
             } else if position.flags & 0x40 != 0 {
                 if w.style & 0x10000000 != 0 {
-                    return 1;
+                    // A callback may repeat the same show. Notify only a
+                    // real Z-order change, without another SWP_SHOWWINDOW.
+                    if position.flags & 4 != 0 {
+                        return 1;
+                    }
+                    match native(abi::SHOW, window as u64, 4, 2) {
+                        0 => return 1,
+                        1 => position.flags &= !0x40,
+                        _ => return error(50),
+                    }
+                } else {
+                    if native(abi::SHOW, window as u64, 4, 0) == u64::MAX {
+                        return error(1400);
+                    }
+                    change_window(window, |w| {
+                        w.hidden_active = None;
+                        w.style |= 0x10000000;
+                    });
                 }
-                if native(abi::SHOW, window as u64, 4, 0) == u64::MAX {
-                    return error(1400);
-                }
-                change_window(window, |w| w.style |= 0x10000000);
             } else if SetForegroundWindow(window) == 0 {
                 return error(5);
             }
-            SendMessageW(window, 0x47, 0, address);
+            SendMessageW(window, 0x47, 0, (&raw mut position) as isize);
             return 1;
         }
         apply(core::slice::from_mut(&mut position))
+    }
+}
+
+// Positioning a hidden top-level window can activate it on its own
+// queue. Do not give it the desktop foreground or route hardware input
+// away from the visible application. Each callback can destroy or show it.
+unsafe fn activate_layout(window: Handle) {
+    unsafe {
+        let Some(w) = window_record(window) else { return };
+        if w.style & 0x40000000 != 0 {
+            SendMessageW(window, 0x22, 0, 0); // WM_CHILDACTIVATE
+        } else if w.hidden_active.is_none() && can_activate_hidden(w) {
+            change_window(window, |w| w.hidden_active = Some(false));
+            SendMessageW(window, 0x86, 0, 0); // WM_NCACTIVATE
+            if window_record(window).is_some_and(|w| w.hidden_active.is_some()) {
+                SendMessageW(window, 6, 1, 0); // WM_ACTIVATE
+                // Build 26100 also assigns focus when a procedure consumes
+                // WM_ACTIVATE without calling DefWindowProc or moving focus.
+                focus_hidden(window);
+            }
+        }
     }
 }
 
@@ -318,6 +382,9 @@ pub(super) unsafe fn apply(items: &mut [Position]) -> i32 {
         let mut mode = 0;
         if unsafe { window::prepare_position(pos, &mut mode) } == 0 {
             return 0;
+        }
+        if pos.flags & 0x14 == 4 && window_query::query(window).is_some_and(|w| w.visible == 0) {
+            pos.flags |= 8; // No redraw while the window or an ancestor is hidden.
         }
         requests[i] = abi::Placement {
             window: window as u32,
@@ -336,7 +403,8 @@ pub(super) unsafe fn apply(items: &mut [Position]) -> i32 {
             },
         };
     }
-    let unchanged = |pos: &Position| pos.flags & 0x123 == 3 && pos.flags & 4 != 0;
+    // A move with identical bounds can still activate a window.
+    let unchanged = |pos: &Position| pos.flags & 0x123 == 3 && pos.flags & 0x14 == 0x14;
     if items.iter().all(unchanged) {
         return 1;
     }
@@ -371,6 +439,9 @@ pub(super) unsafe fn apply(items: &mut [Position]) -> i32 {
     for pos in items {
         let window = pos.window;
         unsafe {
+            if pos.flags & 0x14 == 4 {
+                activate_layout(window);
+            }
             if unchanged(pos) || window_record(window).is_none() {
                 continue;
             }

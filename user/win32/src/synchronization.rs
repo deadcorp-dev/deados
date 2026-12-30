@@ -22,6 +22,7 @@ unsafe fn create(
     name: *const u16,
     open: bool,
     desired: Option<u32>,
+    descriptor: *const c_void,
 ) -> Handle {
     let mut handle = 0u64;
     let request = abi::SyncCreate {
@@ -44,7 +45,7 @@ unsafe fn create(
             },
             (&raw const request) as u64,
             u64::from(desired.unwrap_or(0)),
-            0,
+            descriptor as u64,
             0,
             0,
         )
@@ -82,26 +83,21 @@ unsafe fn modify(operation: u64, handle: Handle, amount: i32, previous: *mut i32
         1
     }
 }
-unsafe fn attributes_allowed(attributes: *const c_void) -> bool {
+unsafe fn creation_descriptor(attributes: *const c_void) -> Option<*const c_void> {
     use deados_bindings::SecurityAttributes;
     if attributes.is_null() {
-        return true;
+        return Some(ptr::null());
     }
-    let a = attributes.cast::<SecurityAttributes>();
-    unsafe {
-        if (*a).length as usize != size_of::<SecurityAttributes>() {
-            SetLastError(87);
-            return false;
-        }
-        if (*a).inherit != 0
-            || !(*a).descriptor.is_null()
-                && !crate::access::explicit_null_dacl((*a).descriptor.cast())
-        {
-            SetLastError(50);
-            return false;
-        }
+    let a = unsafe { &*attributes.cast::<SecurityAttributes>() };
+    if a.length as usize != size_of::<SecurityAttributes>() {
+        unsafe { SetLastError(87) };
+        return None;
     }
-    true
+    if a.inherit != 0 {
+        unsafe { SetLastError(50) };
+        return None;
+    }
+    Some(a.descriptor)
 }
 
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
@@ -111,10 +107,10 @@ pub unsafe extern "system" fn CreateEventW(
     initial: i32,
     name: *const u16,
 ) -> Handle {
-    if !unsafe { attributes_allowed(attributes) } {
+    let Some(descriptor) = (unsafe { creation_descriptor(attributes) }) else {
         return 0;
-    }
-    unsafe { create(0, u32::from(manual != 0), initial, 0, name, false, None) }
+    };
+    unsafe { create(0, u32::from(manual != 0), initial, 0, name, false, None, descriptor) }
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn CreateMutexW(
@@ -122,10 +118,10 @@ pub unsafe extern "system" fn CreateMutexW(
     initial: i32,
     name: *const u16,
 ) -> Handle {
-    if !unsafe { attributes_allowed(attributes) } {
+    let Some(descriptor) = (unsafe { creation_descriptor(attributes) }) else {
         return 0;
-    }
-    unsafe { create(1, 0, initial, 0, name, false, None) }
+    };
+    unsafe { create(1, 0, initial, 0, name, false, None, descriptor) }
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn CreateSemaphoreW(
@@ -134,16 +130,16 @@ pub unsafe extern "system" fn CreateSemaphoreW(
     maximum: i32,
     name: *const u16,
 ) -> Handle {
-    if !unsafe { attributes_allowed(attributes) } {
+    let Some(descriptor) = (unsafe { creation_descriptor(attributes) }) else {
         return 0;
-    }
+    };
     if initial < 0 || maximum <= 0 || initial > maximum {
         unsafe {
             SetLastError(87);
         }
         return 0;
     }
-    unsafe { create(2, 0, initial, maximum, name, false, None) }
+    unsafe { create(2, 0, initial, maximum, name, false, None, descriptor) }
 }
 
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
@@ -152,10 +148,10 @@ pub unsafe extern "system" fn CreateWaitableTimerW(
     manual: i32,
     name: *const u16,
 ) -> Handle {
-    if !unsafe { attributes_allowed(attributes) } {
+    let Some(descriptor) = (unsafe { creation_descriptor(attributes) }) else {
         return 0;
-    }
-    unsafe { create(3, u32::from(manual != 0), 0, 0, name, false, None) }
+    };
+    unsafe { create(3, u32::from(manual != 0), 0, 0, name, false, None, descriptor) }
 }
 
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
@@ -323,7 +319,7 @@ unsafe fn open(kind: u32, access: u32, inherit: i32, name: *const u16) -> Handle
         }
         return 0;
     }
-    unsafe { create(kind, access, 0, 0, name, true, None) }
+    unsafe { create(kind, access, 0, 0, name, true, None, ptr::null()) }
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn OpenEventW(access: u32, inherit: i32, name: *const u16) -> Handle {

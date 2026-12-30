@@ -349,12 +349,20 @@ unsafe extern "system" fn label(
                         brush
                     },
                 );
+                // SS_LEFT, SS_CENTER and SS_RIGHT wrap at word boundaries.
+                // Ellipsis styles and SS_SIMPLE keep a single line.
+                let kind = record.style & 0x1f;
+                let layout = match kind {
+                    0..=2 if record.style & 0xc000 == 0 => 0x10 | kind,
+                    0x0c => 0, // SS_LEFTNOWORDWRAP still honors explicit newlines
+                    _ => 0x20 | (record.style & 3),
+                };
                 DrawTextW(
                     dc,
                     record.text.as_ptr(),
                     record.text_len as i32,
                     &mut rect,
-                    0x20 | (record.style & 3) | if record.style & 0x80 != 0 { 0x800 } else { 0 },
+                    layout | if record.style & 0x80 != 0 { 0x800 } else { 0 },
                 );
                 EndPaint(window, &paint);
             }

@@ -127,6 +127,13 @@ impl World {
             .map_err(|_| 0xc0000024u32)?;
         let tid = t.id;
         match op {
+            2 => {
+                // Both thread query grants permit reading the retained exit
+                // status. A suspended or waiting thread is still active.
+                let status = t.exit.map_or(259, |code| code as u32);
+                self.write(slot, arg, &status).map_err(|_| ADDRESS)?;
+                Ok(0)
+            }
             18 => Ok(tid.raw()),
             32 => Ok(self.processes.inspect(&t.process).unwrap().id().raw()),
             27 => {

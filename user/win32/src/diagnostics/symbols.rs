@@ -230,3 +230,30 @@ pub unsafe extern "system" fn EnumerateLoadedModulesW64(
     }
     1
 }
+
+// The symbol reader has no file certificate table editor.
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn ImageAddCertificate(
+    _file: Handle,
+    _certificate: *const c_void,
+    _index: *mut u32,
+) -> i32 {
+    unsafe { SetLastError(50) };
+    0
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn ImageRemoveCertificate(_file: Handle, _index: u32) -> i32 {
+    unsafe { SetLastError(50) };
+    0
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn ImageEnumerateCertificates(
+    _file: Handle,
+    _filter: u16,
+    _count: *mut u32,
+    _indices: *mut u32,
+    _capacity: u32,
+) -> i32 {
+    unsafe { SetLastError(50) };
+    0
+}

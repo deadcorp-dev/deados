@@ -117,7 +117,8 @@ struct Family {
 #[derive(Default)]
 struct Catalog {
     sources: Vec<custom::Source>,
-    families: [Family; 7],
+    // At most seven installed outlines and one generic system family.
+    families: [Family; 8],
     len: usize,
 }
 // A family retains its originating collection. Custom files can therefore
@@ -189,6 +190,18 @@ pub(super) unsafe extern "system" fn collection(_: This, out: Out, _: i32) -> i3
     }
     if catalog.len == 0 {
         return FAIL;
+    }
+    // Expose an enumerable sans-serif family backed by the same installed
+    // outlines. Keep file keys and the fonts' own OpenType names intact.
+    if let Some(mut sans) = catalog.families[..catalog.len]
+        .iter()
+        .find(|f| name(&f.name) == crate::wide::<7>("Selawik"))
+        .copied()
+    {
+        sans.name = [0; 32];
+        sans.name[..4].copy_from_slice(&crate::wide::<4>("Sans"));
+        catalog.families[catalog.len] = sans;
+        catalog.len += 1;
     }
     unsafe { create(out, &COLLECTION_TABLE, COLLECTION, catalog) }
 }

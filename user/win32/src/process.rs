@@ -306,7 +306,7 @@ pub unsafe extern "system" fn GetExitCodeThread(thread: crate::Handle, output: *
         let status = crate::ntdll::invoke(
             deados_abi::THREAD_SERVICE,
             2,
-            thread as u64,
+            crate::arch::signed(thread),
             output as u64,
             0,
             0,
@@ -846,16 +846,21 @@ unsafe fn create_process(
                 return 0;
             }
         };
-        if extended {
+        let child_policy = if extended {
             let list = startup
                 .add(1)
                 .cast::<*const crate::attributes::List>()
                 .read();
-            if let Err(e) = crate::attributes::validate(list, &mut options) {
-                SetLastError(e);
-                return 0;
+            match crate::attributes::validate(list, &mut options) {
+                Ok(policy) => policy,
+                Err(e) => {
+                    SetLastError(e);
+                    return 0;
+                }
             }
-        }
+        } else {
+            0
+        };
         let inherit_all = inherit != 0 && options.handle_count == 0;
         if inherit == 0 && options.handle_count != 0 {
             SetLastError(87);
@@ -868,7 +873,9 @@ unsafe fn create_process(
             for (slot, handle) in options.standard.iter_mut()
                 .zip([startup.input, startup.output, startup.error])
             {
-                if handle != 0 {
+                if handle == usize::MAX {
+                    *slot = deados_abi::SpawnOptions::INVALID_STREAM;
+                } else if handle != 0 {
                     let count = options.handle_count as usize;
                     let index = match options.handles[..count].iter().position(|&value| value as usize == handle) {
                         Some(index) => index,
@@ -962,6 +969,7 @@ unsafe fn create_process(
             command: command as u64,
             command_units: command_units as u32,
             inherit_all: u32::from(inherit_all),
+            child_policy,
             directory: directory as u64,
             directory_units: directory_units as u32,
             environment: environment as u64,

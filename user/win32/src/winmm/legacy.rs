@@ -103,3 +103,8 @@ pub unsafe extern "system" fn mixerGetID(_: Handle, _id: *mut u32, flags: u32) -
 pub unsafe extern "system" fn PlaySoundW(_sound: *const u16, _module: Handle, _flags: u32) -> i32 {
     0
 }
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn mixerGetDevCapsA(_: usize, _: *mut c_void, _: u32) -> u32 {
+    BAD_DEVICE
+}

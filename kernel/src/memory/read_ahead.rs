@@ -1,6 +1,10 @@
 //! Private paging read-ahead policy. This is a bounded DeadOS heuristic,
 //! not an externally defined NT working-set policy.
 pub const PAGE_IN_BATCH: usize = 8;
+// Sequential writes into a shared buffer need no disk I/O or read buffer.
+// Bound each demand and its neighbors to 256 KiB of zero-filled pages.
+pub const ZERO_FILL_BATCH: usize = 64;
+const _: () = assert!(ZERO_FILL_BATCH >= PAGE_IN_BATCH);
 const PAGE: u64 = 4096;
 // Leave the pressure sweep's high-water target available for normal work.
 const ORDINARY_RESERVE: usize = 512;
@@ -55,7 +59,7 @@ impl ReadAhead {
 
     pub fn record(&mut self, region: u64, page: u64, direction: Option<Direction>, extra: usize) {
         // Only successfully published neighbors extend the prediction.
-        let distance = extra.min(PAGE_IN_BATCH - 1) as u64 * PAGE;
+        let distance = extra.min(ZERO_FILL_BATCH - 1) as u64 * PAGE;
         let endpoint = match direction {
             Some(Direction::Forward) => page.checked_add(distance),
             Some(Direction::Backward) => page.checked_sub(distance),
@@ -107,6 +111,26 @@ mod tests {
         );
         state.reset();
         assert_eq!(state.direction(base, base + 15 * PAGE), None);
+    }
+
+    #[test]
+    fn zero_fill_tracks_the_last_attachment_in_both_directions() {
+        let mut state = ReadAhead::default();
+        let base = 0x10000;
+        let stride = ZERO_FILL_BATCH as u64 * PAGE;
+        state.record(base, base, Some(Direction::Forward), ZERO_FILL_BATCH - 1);
+        assert_eq!(
+            state.direction(base, base + stride),
+            Some(Direction::Forward)
+        );
+        assert_eq!(state.direction(base, base + 8 * PAGE), None);
+        state.record(
+            base,
+            base + stride,
+            Some(Direction::Backward),
+            ZERO_FILL_BATCH - 1,
+        );
+        assert_eq!(state.direction(base, base), Some(Direction::Backward));
     }
 
     #[test]

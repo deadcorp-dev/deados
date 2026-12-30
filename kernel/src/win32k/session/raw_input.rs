@@ -148,6 +148,23 @@ impl Session<'_> {
         Ok(())
     }
 
+    /// Buffered reads consume only raw packets on this thread. A filtered
+    /// PeekMessage would also dispatch asynchronous requests or WM_QUIT.
+    pub fn buffered_keyboard(&mut self, owner: u32, thread: u32, remove: bool) -> Option<u32> {
+        let (index, handle) = self.queue[..self.queued].iter().enumerate().find_map(|(i, item)| {
+            let q = item.as_ref()?;
+            if q.owner != owner || q.thread != thread || q.category != 0x400 || q.message.message != 0xff {
+                return None;
+            }
+            let key = Keyboard::from_handle(q.message.lparam as u64)?;
+            Some((i, key.handle()))
+        })?;
+        if remove {
+            self.remove_message(index);
+        }
+        Some(handle)
+    }
+
     pub(super) fn retire_raw_input(&mut self, owner: u32, window: Option<u32>) {
         for slot in &mut self.raw_inputs {
             if slot.is_some_and(|r| r.owner == owner && window.is_none_or(|w| r.window == w)) {
@@ -192,6 +209,30 @@ mod tests {
             gui.read_thread_message(owner, 7, filter, true)
         }));
         all
+    }
+
+    #[test]
+    fn buffered_keyboard_only_consumes_the_calling_queues_raw_packets() {
+        session(|gui| {
+            let app = window(gui, 1, 10);
+            gui.show(1, app, 5).unwrap();
+            gui.register_raw_input(1, 1, 6, 0, app).unwrap();
+            drain(gui, 1);
+            gui.input(key(65, 30, false, true)).unwrap();
+            gui.input(key(65, 30, false, false)).unwrap();
+            assert_eq!(gui.buffered_keyboard(2, 0, true), None);
+            assert_eq!(gui.buffered_keyboard(1, 7, true), None);
+            let first = gui.buffered_keyboard(1, 0, false).unwrap();
+            assert_eq!(gui.buffered_keyboard(1, 0, true), Some(first));
+            let second = gui.buffered_keyboard(1, 0, true).unwrap();
+            assert_eq!(Keyboard::from_handle(first.into()).unwrap().message(), 0x100);
+            assert_eq!(Keyboard::from_handle(second.into()).unwrap().message(), 0x101);
+            assert_eq!(gui.buffered_keyboard(1, 0, true), None);
+            let messages = drain(gui, 1);
+            assert!(messages.iter().any(|m| m.message == 0x100));
+            assert!(messages.iter().any(|m| m.message == 0x101));
+            assert!(!messages.iter().any(|m| m.message == 0xff));
+        })
     }
 
     #[test]

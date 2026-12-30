@@ -24,6 +24,9 @@ pub(super) const GUI_FONT: GdiObject = GdiObject {
 pub(super) struct DeviceContext {
     pub(super) id: u32,
     pub owner: u32,
+    // The HDC belongs to its caller, even when the target belongs to
+    // the caller's parent process. Only the target owns the surface.
+    pub(super) window_owner: u32,
     pub window: u32,
     pub menu: bool,
     created_display: bool,
@@ -139,6 +142,23 @@ impl Session<'_> {
         self.contexts[index].as_mut().unwrap().private = true;
         Ok(id)
     }
+    /// The caller has verified the process relationship and desktop access.
+    /// Allocate a new common DC without lending another process's selections.
+    pub fn acquire_child_dc(
+        &mut self,
+        caller: u32,
+        parent: u32,
+        window: u32,
+    ) -> Result<u32, Error> {
+        let w = self.windows[self.index(parent, window)?].unwrap();
+        if !w.child || w.own_dc {
+            return Err(Error::Owner);
+        }
+        let id = self.allocate_dc(caller, window, false)?;
+        let index = self.dc_index(caller, id)?;
+        self.contexts[index].as_mut().unwrap().window_owner = parent;
+        Ok(id)
+    }
     pub fn private_dc(&self, owner: u32, window: u32) -> Option<u32> {
         self.contexts.iter().flatten()
             .find(|dc| dc.owner == owner && dc.window == window && dc.private)
@@ -169,6 +189,7 @@ impl Session<'_> {
         self.contexts[index] = Some(DeviceContext {
             id,
             owner,
+            window_owner: owner,
             window,
             menu: false,
             created_display,
@@ -261,7 +282,7 @@ impl Session<'_> {
         if !context.dirty || context.painting || context.window == 0 {
             return Ok(false);
         }
-        let window = self.windows[self.index(owner, context.window)?].unwrap();
+        let window = self.windows[self.index(context.window_owner, context.window)?].unwrap();
         if !context.menu && window.paint_snapshot.is_some() {
             return Ok(false);
         }
@@ -325,7 +346,7 @@ impl Session<'_> {
             self.reap_deleted_fonts();
             return Ok((false, false));
         }
-        let window_index = self.index(owner, context.window)?;
+        let window_index = self.index(context.window_owner, context.window)?;
         let w = self.windows[window_index].as_mut().unwrap();
         let publish = if context.painting {
             if self
@@ -396,7 +417,7 @@ impl Session<'_> {
     }
     pub(super) fn dc_window(&self, owner: u32, id: u32) -> Result<(DeviceContext, Window), Error> {
         let dc = self.contexts[self.dc_index(owner, id)?].unwrap();
-        Ok((dc, self.windows[self.index(owner, dc.window)?].unwrap()))
+        Ok((dc, self.windows[self.index(dc.window_owner, dc.window)?].unwrap()))
     }
     pub(super) fn reap_deleted_fonts(&mut self) {
         for object in &mut self.objects {

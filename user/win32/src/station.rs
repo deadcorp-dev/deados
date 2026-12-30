@@ -338,8 +338,7 @@ fn descriptor_bytes(
             Err(e) => return e,
         },
         1 if info & !5 == 0 => {
-            // FileDescription grants access with a SYSTEM owner and null
-            // DACL. There is no group or per-file ACL storage in this profile.
+            // FileDescription enforces the same fixed policy on open.
             let file = match crate::volumes::object(h) {
                 Ok(v) => v,
                 Err(e) => return crate::native_support::RtlNtStatusToDosError(e),
@@ -347,10 +346,11 @@ fn descriptor_bytes(
             if file.units == 0 || !file.kind.starts_with(&deados_abi::ascii_wide::<4>("File")) {
                 return 6;
             }
-            UserObjectInfo {
-                access: file.access,
-                ..empty()
-            }
+            let mut object = empty();
+            object.access = file.access;
+            let acl = &deados_abi::FILE_DEFAULT_DACL;
+            object.dacl[..acl.len()].copy_from_slice(acl);
+            object
         }
         _ => return 50,
     };

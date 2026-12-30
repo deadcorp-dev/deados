@@ -137,3 +137,21 @@ pub unsafe extern "system" fn GetAutoRotationState(state: *mut u32) -> i32 {
     unsafe { state.write(0x10) }; // AR_NOSENSOR
     1
 }
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn InitializeTouchInjection(count: u32, feedback: u32) -> i32 {
+    if !(1..=256).contains(&count) || !(1..=3).contains(&feedback) {
+        return invalid();
+    }
+    unsafe { SetLastError(50) };
+    0
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn InjectTouchInput(count: u32, contacts: *const c_void) -> i32 {
+    if !(1..=256).contains(&count) || contacts.is_null() {
+        return invalid();
+    }
+    unsafe { SetLastError(50) };
+    0
+}

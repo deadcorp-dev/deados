@@ -55,7 +55,7 @@ impl Socket {
 
 // Keep payload storage separate. Retiring a socket invalidates the occupied
 // range without copying or clearing a receive window on the boot stack.
-pub struct Loopback<const N: usize = 256, const CAP: usize = 16384> {
+pub struct Loopback<const N: usize = { abi::TCP_LOCAL_LIMIT }, const CAP: usize = 16384> {
     sockets: [Socket; N],
     data: [[u8; CAP]; N],
     last: u32,
@@ -77,6 +77,36 @@ impl<const N: usize, const CAP: usize> Loopback<N, CAP> {
         }
         self.sockets.iter().position(|s| s.token == token)
     }
+    pub fn endpoints(&self) -> impl Iterator<Item = abi::TcpEndpoint> + '_ {
+        self.sockets.iter().filter_map(|s| {
+            // A bind alone has no TCP control block. Queued children
+            // already have both endpoints and belong to the listener.
+            if s.token == 0 || s.reset || (s.backlog == 0 && s.remote == 0) {
+                return None;
+            }
+            let state = if s.backlog != 0 {
+                2 // LISTEN
+            } else {
+                // Loopback acknowledges a half close immediately.
+                let eof = self.find(s.peer).is_none_or(|i| self.sockets[i].fin);
+                match (s.fin, eof) {
+                    (false, false) => 5, // ESTABLISHED
+                    (true, false) => 7,  // FIN_WAIT_2
+                    (false, true) => 8,  // CLOSE_WAIT
+                    (true, true) => return None,
+                }
+            };
+            Some(abi::TcpEndpoint {
+                local: (s.local as u32).to_ne_bytes(),
+                remote: (s.remote as u32).to_ne_bytes(),
+                local_port: port(s.local),
+                remote_port: port(s.remote),
+                owner: s.owner,
+                state,
+            })
+        })
+    }
+
     fn index(&self, owner: u32, token: u32) -> Result<usize> {
         self.find(token)
             .filter(|&i| self.sockets[i].owner == owner && self.sockets[i].listener == 0)
@@ -340,6 +370,47 @@ mod tests {
         n.connect(CLIENT, c, address(LOCAL, 1234)).unwrap();
         c
     }
+    #[test]
+    fn snapshot_tracks_both_owners_through_accept_and_exit() {
+        let mut n = Net::empty();
+        let l = listener(&mut n);
+        let c = n.bind(CLIENT, address(0, 0), 8).unwrap();
+        let listener = n.endpoints().next().unwrap();
+        assert_eq!(
+            (listener.state, listener.owner, listener.local_port),
+            (2, SERVER, 1234)
+        );
+        assert_eq!(n.endpoints().count(), 1);
+        n.connect(CLIENT, c, address(LOCAL, 1234)).unwrap();
+        let client = n.endpoints().find(|row| row.owner == CLIENT).unwrap();
+        assert_eq!((client.state, client.remote_port), (5, 1234));
+        let server = n
+            .endpoints()
+            .find(|row| row.remote_port == client.local_port)
+            .unwrap();
+        assert_eq!((server.owner, server.state), (SERVER, 5));
+        assert_eq!((server.local, server.remote), (client.remote, client.local));
+        let a = n.accept(SERVER, l, false).unwrap();
+        n.close(SERVER, l).unwrap();
+        assert_eq!(n.endpoints().count(), 2);
+        assert!(n.endpoints().any(|row| row == server));
+        n.shutdown(CLIENT, c).unwrap();
+        assert!(
+            n.endpoints()
+                .any(|row| row.state == 7 && row.owner == CLIENT)
+        );
+        n.release(CLIENT);
+        let mut remaining = n.endpoints();
+        assert_eq!(
+            remaining.next(),
+            Some(abi::TcpEndpoint { state: 8, ..server })
+        );
+        assert_eq!(remaining.next(), None);
+        drop(remaining);
+        n.close(SERVER, a).unwrap();
+        assert_eq!(n.endpoints().count(), 0);
+    }
+
     #[test]
     fn adapter_binds_respect_owner_address_and_lifetime() {
         let mut n = Net::empty();

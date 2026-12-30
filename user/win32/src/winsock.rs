@@ -22,6 +22,7 @@ const AGAIN: u32 = 10035;
 const BAD_SOCKET: u32 = 10038;
 const UNSUPPORTED: u32 = 10045;
 const NOT_CONNECTED: u32 = 10057;
+const KEEPALIVE_OPTION: (i32, i32) = (0xffff, 8);
 const NOT_STARTED: u32 = 10093;
 const LOCAL: u32 = u32::from_ne_bytes([127, 0, 0, 1]);
 const BAD: usize = usize::MAX;
@@ -34,7 +35,7 @@ static mut READY: ConditionVariable = ConditionVariable { ptr: 0 };
 static mut NET: Net = Net {
     users: 0,
     monitoring: false,
-    next: 0x51000000,
+    next: FIRST_SOCKET,
     port: 49152,
     sockets: Vec::new(),
     directory: services::Directory::new(),
@@ -60,6 +61,59 @@ struct Packet {
     data: Vec<u8>,
     offset: usize,
 }
+const FIRST_SOCKET: usize = 0x51000000;
+
+/// Aliases refer to a single endpoint. Keep its original binding identity
+/// even if closing one socket changes which alias names the endpoint.
+struct SocketPort(usize);
+impl Drop for SocketPort {
+    fn drop(&mut self) {
+        let _ = completion::call(deados_abi::COMPLETION_SOCKET_CLOSE, self.0, 0, 0);
+    }
+}
+
+pub(crate) fn bind_completion(id: usize, port: Handle, key: usize) -> Option<Result<()>> {
+    if id < FIRST_SOCKET {
+        return None;
+    }
+    locked(|net| {
+        let socket = net.get_mut(id).ok()?;
+        if socket.port.is_some() {
+            return Some(Err(87));
+        }
+        let result = completion::call(
+            deados_abi::COMPLETION_SOCKET_BIND,
+            port,
+            id as u64,
+            key as u64,
+        );
+        Some(result.map(|_| socket.port = Some(SocketPort(id))))
+    })
+}
+
+pub(crate) fn set_completion_modes(id: usize, modes: u8) -> Option<Result<()>> {
+    if id < FIRST_SOCKET {
+        return None;
+    }
+    locked(|net| {
+        let socket = net.get_mut(id).ok()?;
+        if modes & !3 != 0 {
+            return Some(Err(87));
+        }
+        // A socket may receive notification modes before its association.
+        // All aliases submit requests using the same endpoint state.
+        socket.completion_modes |= modes;
+        Some(Ok(()))
+    })
+}
+
+#[derive(Clone, Copy)]
+struct KeepAlive {
+    enabled: bool,
+    idle_ms: u32,
+    interval_ms: u32,
+}
+
 struct Endpoint {
     id: usize,
     kind: i32,
@@ -83,9 +137,23 @@ struct Endpoint {
     recv_timeout: u32,
     send_timeout: u32,
     nodelay: i32,
+    keepalive: KeepAlive,
     selection: events::Selection,
+    port: Option<SocketPort>,
+    completion_modes: u8,
 }
 impl Endpoint {
+    fn set_keepalive(&mut self, value: KeepAlive) -> Result<()> {
+        if self.connecting {
+            return Err(INVALID);
+        }
+        if let Some(stream) = self.stream {
+            stream.set_keepalive(value)?;
+        }
+        self.keepalive = value;
+        Ok(())
+    }
+
     fn close_streams(&self) {
         for stream in [self.stream, self.binding].into_iter().flatten() {
             stream.close();
@@ -157,12 +225,20 @@ impl Net {
             recv_timeout: 0,
             send_timeout: 0,
             nodelay: 0,
+            keepalive: KeepAlive {
+                enabled: false,
+                idle_ms: 7_200_000,
+                interval_ms: 1_000,
+            },
             selection: events::Selection::default(),
+            port: None,
+            completion_modes: 0,
         });
         Ok(id)
     }
     fn close(&mut self, id: usize) -> Result<i32> {
         let i = self.pos(id)?;
+        extended::cancel(self, Some(id));
         if let Some(index) = self.aliases.iter().position(|a| a.0 == id) {
             self.aliases.swap_remove(index);
             return Ok(0);
@@ -254,6 +330,15 @@ fn fail<T>(error: u32, value: T) -> T {
 fn call<T: Copy>(bad: T, f: impl FnMut(&mut Net) -> Result<T>) -> T {
     wait(bad, Some(0), false, f)
 }
+// Only operations already waiting when the probe budget expired see
+// WSAENETRESET. A new request sees a disconnected stream.
+fn initial_result<T>(result: Result<T>) -> Result<T> {
+    match result {
+        Err(10052) => Err(NOT_CONNECTED),
+        other => other,
+    }
+}
+
 fn wait<T: Copy>(
     bad: T,
     timeout: Option<u32>,
@@ -263,11 +348,13 @@ fn wait<T: Copy>(
     unsafe {
         AcquireSRWLockExclusive(&raw mut LOCK);
         let start = GetTickCount64();
+        let mut waiting = false;
         let result = loop {
             if NET.users == 0 {
                 break Err(NOT_STARTED);
             }
             let r = f(&mut *(&raw mut NET));
+            let r = if waiting { r } else { initial_result(r) };
             extended::progress(&mut *(&raw mut NET));
             if !matches!(r, Err(AGAIN)) {
                 break r;
@@ -281,6 +368,7 @@ fn wait<T: Copy>(
                 }
                 break Err(if timeout == Some(0) { AGAIN } else { 10060 });
             }
+            waiting = true;
             // A remote process or the NIC can make progress without a local wake.
             let delay = if (&*(&raw const NET))
                 .sockets
@@ -357,6 +445,7 @@ pub unsafe extern "system" fn WSACleanup() -> i32 {
     call(-1, |n| {
         n.users -= 1;
         if n.users == 0 {
+            extended::cancel(n, None);
             for s in &n.sockets {
                 s.close_streams();
             }
@@ -499,7 +588,7 @@ pub unsafe extern "system" fn connect(id: usize, addr: *const SockAddrIn, len: i
                 return Err(UNSUPPORTED);
             }
             let asynchronous = s.nonblock;
-            let (stream, local) = transport::Stream::open(a, s.stream)?;
+            let (stream, local) = transport::Stream::open(a, s.stream, s.keepalive)?;
             if asynchronous && let Err(e) = transport::monitor(n) {
                 stream.close();
                 return Err(e);
@@ -639,11 +728,18 @@ unsafe fn sendto_once(
         s.remote.ok_or(NOT_CONNECTED)?
     };
     if let Some(stream) = s.stream {
-        let sent = stream.call(
-            deados_abi::TCP_SEND,
-            data as u64,
-            len.min(s.send_size) as u64,
-        );
+        if extended::queued_send(n, &n.transfers, s.id) {
+            n.get_mut(id)?.selection.rearm(events::WRITE);
+            return Err(AGAIN);
+        }
+        // A zero SO_SNDBUF requests direct submission. The transport
+        // still limits the transfer to what the peer can accept.
+        let count = if s.send_size == 0 {
+            len
+        } else {
+            len.min(s.send_size)
+        };
+        let sent = stream.call(deados_abi::TCP_SEND, data as u64, count as u64);
         if sent == Err(AGAIN) {
             n.get_mut(id)?.selection.rearm(events::WRITE);
         }
@@ -802,7 +898,21 @@ pub unsafe extern "system" fn getsockopt(
 ) -> i32 {
     call(-1, |n| {
         let s = n.get_mut(id)?;
-        if data.is_null() || size.is_null() || unsafe { *size } < 4 {
+        if data.is_null() || size.is_null() || unsafe { *size } < 1 {
+            return Err(FAULT);
+        }
+        // Build 26100 writes one byte for SO_KEEPALIVE, even for a BOOL buffer.
+        if (level, name) == KEEPALIVE_OPTION {
+            if s.kind != TCP {
+                return Err(10042);
+            }
+            unsafe {
+                data.write(u8::from(s.keepalive.enabled));
+                *size = 1;
+            }
+            return Ok(0);
+        }
+        if unsafe { *size } < 4 {
             return Err(FAULT);
         }
         let v = match (level, name) {
@@ -815,6 +925,9 @@ pub unsafe extern "system" fn getsockopt(
             (65535, 0x1005) => s.send_timeout as i32,
             (65535, 0x1006) => s.recv_timeout as i32,
             (6, 1) if s.kind == TCP => s.nodelay,
+            // TCP_KEEPIDLE and TCP_KEEPINTVL report whole seconds.
+            (6, 3) if s.kind == TCP => (s.keepalive.idle_ms / 1000) as i32,
+            (6, 17) if s.kind == TCP => (s.keepalive.interval_ms / 1000) as i32,
             _ => return Err(10042),
         };
         unsafe {
@@ -842,13 +955,26 @@ pub unsafe extern "system" fn setsockopt(
             s.needs_context = false;
             return Ok(0);
         }
+        if (level, name) == KEEPALIVE_OPTION {
+            if s.kind != TCP {
+                return Err(10042);
+            }
+            if data.is_null() || size < 1 {
+                return Err(FAULT);
+            }
+            s.set_keepalive(KeepAlive {
+                enabled: unsafe { data.read() } != 0,
+                ..s.keepalive
+            })?;
+            return Ok(0);
+        }
         if data.is_null() || size < 4 {
             return Err(FAULT);
         }
         let v = unsafe { data.cast::<i32>().read_unaligned() };
         match (level, name) {
             (65535, 4) => s.reuse = i32::from(v != 0),
-            (65535, 0x1001) if v > 0 => s.send_size = v,
+            (65535, 0x1001) if v > 0 || (v == 0 && s.kind == TCP) => s.send_size = v,
             (65535, 0x1002) if v > 0 => {
                 if let Some(stream) = s.stream {
                     stream.set_limit(v)?

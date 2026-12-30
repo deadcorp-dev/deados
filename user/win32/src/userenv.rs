@@ -48,3 +48,33 @@ pub unsafe extern "system" fn LeaveCriticalPolicySection(_section: crate::Handle
     unsafe { SetLastError(ERROR_INVALID_HANDLE) };
     0
 }
+
+// AppContainer profiles require an isolated token and a dedicated
+// namespace. A local desktop SID cannot stand in for an AppContainer SID.
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn CreateAppContainerProfile(
+    _name: *const u16,
+    _display_name: *const u16,
+    _description: *const u16,
+    _capabilities: *const core::ffi::c_void,
+    _count: u32,
+    sid: *mut *mut core::ffi::c_void,
+) -> i32 {
+    unsupported_container(sid)
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn DeriveAppContainerSidFromAppContainerName(
+    _name: *const u16,
+    sid: *mut *mut core::ffi::c_void,
+) -> i32 {
+    unsupported_container(sid)
+}
+
+fn unsupported_container(sid: *mut *mut core::ffi::c_void) -> i32 {
+    if sid.is_null() {
+        return 0x80070057u32 as i32;
+    }
+    unsafe { sid.write(core::ptr::null_mut()) };
+    0x80070032u32 as i32
+}

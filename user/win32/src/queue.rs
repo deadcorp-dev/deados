@@ -362,3 +362,21 @@ pub unsafe extern "system" fn GetGUIThreadInfo(id: u32, info: *mut GuiThreadInfo
     }
     1
 }
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn SetCoalescableTimer(
+    window: Handle,
+    id: usize,
+    milliseconds: u32,
+    callback: Option<unsafe extern "system" fn(Handle, u32, usize, u32)>,
+    tolerance: u32,
+) -> usize {
+    if !matches!(tolerance, 0 | u32::MAX)
+        && (tolerance > 0x7fff_fff5 || milliseconds > 0x7fff_ffff - tolerance)
+    {
+        unsafe { SetLastError(87) };
+        return 0;
+    }
+    // Tolerance permits delaying the event. The session uses the normal deadline.
+    unsafe { SetTimer(window, id, milliseconds, callback) }
+}

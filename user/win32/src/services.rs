@@ -187,3 +187,37 @@ pub unsafe extern "system" fn RegisterServiceCtrlHandlerExW(
     unsafe { SetLastError(1063) }
     0
 }
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn QueryServiceStatusEx(
+    _service: Handle,
+    _level: i32,
+    _buffer: *mut u8,
+    _size: u32,
+    _needed: *mut u32,
+) -> i32 {
+    invalid_service()
+}
+
+// No event log service is present. Ordinary file handles cannot address logs.
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn OpenEventLogA(_server: *const u8, _source: *const u8) -> Handle {
+    unsafe { SetLastError(50) };
+    0
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn ReadEventLogW(
+    _log: Handle,
+    _flags: u32,
+    _offset: u32,
+    _buffer: *mut u8,
+    _size: u32,
+    _read: *mut u32,
+    _needed: *mut u32,
+) -> i32 {
+    invalid_service()
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn CloseEventLog(_log: Handle) -> i32 {
+    invalid_service()
+}

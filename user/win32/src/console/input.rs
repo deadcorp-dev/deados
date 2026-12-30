@@ -227,3 +227,9 @@ pub unsafe extern "system" fn ReadConsoleInputW(
         }
     }
 }
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GenerateConsoleCtrlEvent(kind: u32, _group: u32) -> i32 {
+    // Console groups and asynchronous control delivery are not implemented.
+    fail(if kind > 1 { 87 } else { 50 })
+}

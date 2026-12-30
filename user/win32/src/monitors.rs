@@ -181,3 +181,9 @@ pub unsafe extern "system" fn QueryDisplayConfig(
 pub unsafe extern "system" fn DisplayConfigGetDeviceInfo(packet: *mut u8) -> i32 {
     if packet.is_null() { 31 } else { 50 }
 }
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn DisplayConfigSetDeviceInfo(packet: *const u8) -> i32 {
+    // The single fixed display has no configurable device properties.
+    if packet.is_null() { 31 } else { 50 }
+}

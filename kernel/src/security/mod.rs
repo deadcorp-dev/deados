@@ -2,7 +2,10 @@
 mod access;
 mod sid;
 mod token;
-pub use access::{Descriptor, GenericMapping, Grant, check_access, check_labeled_access, validate_dacl};
+pub use access::{
+    Descriptor, GenericMapping, Grant, check_access, check_labeled_access, mandatory_write_level,
+    validate_dacl,
+};
 pub use sid::Sid;
 pub use token::{GroupAttributes, Privilege, Token};
 

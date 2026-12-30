@@ -88,3 +88,16 @@ pub unsafe extern "system" fn GetSystemWow64DirectoryW(output: *mut u16, capacit
 pub unsafe extern "system" fn GetSystemWindowsDirectoryW(output: *mut u16, capacity: u32) -> u32 {
     unsafe { GetWindowsDirectoryW(output, capacity) }
 }
+
+// Native AMD64 has no WOW64 file redirection state. The I386 profile
+// does not support changing its redirector at runtime.
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn Wow64DisableWow64FsRedirection(_previous: *mut usize) -> i32 {
+    unsafe { crate::SetLastError(if cfg!(target_arch = "x86_64") { 1 } else { 50 }) };
+    0
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn Wow64RevertWow64FsRedirection(_previous: usize) -> i32 {
+    unsafe { crate::SetLastError(if cfg!(target_arch = "x86_64") { 1 } else { 50 }) };
+    0
+}

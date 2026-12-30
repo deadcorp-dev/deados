@@ -54,7 +54,10 @@ impl Secured for Primary {
 
 impl World {
     fn thread_subject(&self, slot: usize) -> Option<&Primary> {
-        let tid = self.scheduler.current()?;
+        self.subject_for_thread(slot, self.scheduler.current()?)
+    }
+
+    fn subject_for_thread(&self, slot: usize, tid: ThreadId) -> Option<&Primary> {
         let live = self
             .live_threads
             .iter()
@@ -68,7 +71,11 @@ impl World {
     }
 
     pub(crate) fn effective_token(&self, slot: usize) -> &Token {
-        self.thread_subject(slot)
+        self.token_for_thread(slot, self.scheduler.current())
+    }
+
+    fn token_for_thread(&self, slot: usize, tid: Option<ThreadId>) -> &Token {
+        tid.and_then(|id| self.subject_for_thread(slot, id))
             .map(|p| &p.token)
             .unwrap_or_else(|| {
                 self.processes
@@ -76,6 +83,17 @@ impl World {
                     .unwrap()
                     .token()
             })
+    }
+
+    /// The creator has captured the image graph. Before any user code runs,
+    /// the initial thread must also be allowed to load the dependencies.
+    /// A failed initialization leaves the creator's handles valid for waits
+    /// and exit status queries, even if the child has already been retired.
+    pub(super) fn check_startup_imports(&mut self, slot: usize) {
+        let token = self.token_for_thread(slot, self.threads[slot]);
+        if !deados_kernel::io::FileDescription::permits_image(token) {
+            self.exit(slot, 0xc0000022u32 as i32);
+        }
     }
 
     // Impersonation tokens in this profile permit queries by their

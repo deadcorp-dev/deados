@@ -38,6 +38,7 @@ pub struct Token<const G: usize = 16> {
     deny_user: bool,
     integrity: u32,
     filtered: bool,
+    child_processes_blocked: bool,
     restricting: [Option<Sid>; 8],
     groups: [Option<Group>; G],
     privileges: u64,
@@ -56,6 +57,7 @@ impl<const G: usize> Token<G> {
                 0x2000
             },
             filtered: false,
+            child_processes_blocked: false,
             restricting: [None; 8],
             groups: [None; G],
             privileges: 0,
@@ -63,6 +65,14 @@ impl<const G: usize> Token<G> {
             session,
             authentication_id,
         }
+    }
+    /// The restriction survives duplication and further filtering. A
+    /// process creation request can add it, never remove it.
+    pub fn block_child_processes(&mut self) {
+        self.child_processes_blocked = true;
+    }
+    pub fn child_processes_blocked(&self) -> bool {
+        self.child_processes_blocked
     }
     pub fn integrity(&self) -> u32 {
         self.integrity
@@ -204,6 +214,17 @@ impl<const G: usize> Token<G> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn child_restriction_follows_the_derived_token_only() {
+        let creator = Token::<0>::new(Sid::LOCAL_SYSTEM, 0, 1);
+        let mut child = creator.clone();
+        child.block_child_processes();
+        let filtered = child.restrict(&[], &[Sid::WORLD], 0).unwrap();
+        assert!(child.child_processes_blocked());
+        assert!(filtered.child_processes_blocked());
+        assert!(!creator.child_processes_blocked());
+    }
+
     #[test]
     fn membership_requires_an_enabled_group() {
         let sid = Sid::ADMINISTRATORS;

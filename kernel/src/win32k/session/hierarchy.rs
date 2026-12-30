@@ -120,7 +120,7 @@ impl Session<'_> {
     pub(super) fn damage_dc(&mut self, owner: u32, id: u32, rect: Rect) -> Result<(), Error> {
         let index = self.dc_index(owner, id)?;
         let dc = self.contexts[index].unwrap();
-        let slot = self.index(owner, dc.window)?;
+        let slot = self.index(dc.window_owner, dc.window)?;
         let w = self.windows[slot].unwrap();
         let (left, top, client) = dc.geometry(w);
         let r = intersect(rect, client);
@@ -439,6 +439,25 @@ impl Session<'_> {
             x: self.pointer.0,
             y: self.pointer.1,
         }
+    }
+
+    /// HWND_TOP without activation leaves a topmost window in its own band.
+    /// Report whether the order actually changed, even for an owned popup.
+    pub fn raise_visible(&mut self, owner: u32, id: u32) -> Result<bool, Error> {
+        let index = self.index(owner, id)?;
+        let window = self.windows[index].ok_or(Error::Handle)?;
+        if window.child || window.message_only || !window.visible || window.minimized {
+            return Err(Error::Handle);
+        }
+        let (band, z) = self.stack_key(window);
+        let above = self.windows.iter().flatten().any(|other| {
+            !other.child && !other.message_only && other.z > z && self.stack_key(*other).0 == band
+        });
+        if above {
+            self.z += 1;
+            self.windows[index].as_mut().unwrap().z = self.z;
+        }
+        Ok(above)
     }
 
     /// Change sibling order without changing activation or keyboard focus.

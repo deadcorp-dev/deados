@@ -298,3 +298,37 @@ pub unsafe fn query_dword(key: Handle, name: &str) -> Result<u32, i32> {
 pub unsafe extern "system" fn RtlGetVersion(output: *mut OsVersionInfo) -> i32 {
     unsafe { crate::version::rtl_get_version(output.cast()) }
 }
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn NtQueryInformationThread(
+    thread: Handle,
+    class: u32,
+    information: *mut c_void,
+    length: u32,
+    return_length: *mut u32,
+) -> i32 {
+    // ThreadTimes on AMD64 build 26100 returns four LARGE_INTEGERs in
+    // the same order as GetThreadTimes. No other class is implemented.
+    if class != 1 {
+        return 0xc0000003u32 as i32;
+    }
+    if length != 32 {
+        return 0xc0000004u32 as i32;
+    }
+    if information.is_null() {
+        return 0xc0000005u32 as i32;
+    }
+    let status = unsafe {
+        invoke(
+            deados_abi::THREAD_SERVICE,
+            20,
+            crate::arch::signed(thread),
+            information as u64,
+            0, 0, 0,
+        )
+    };
+    if status >= 0 && !return_length.is_null() {
+        unsafe { return_length.write(32) };
+    }
+    status
+}

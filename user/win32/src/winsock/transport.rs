@@ -29,7 +29,11 @@ impl Stream {
         }
     }
 
-    pub fn open(addr: SockAddrIn, binding: Option<Self>) -> Result<(Self, SockAddrIn)> {
+    pub fn open(
+        addr: SockAddrIn,
+        binding: Option<Self>,
+        keepalive: KeepAlive,
+    ) -> Result<(Self, SockAddrIn)> {
         let mut random = [0; 8];
         if !crate::random::fill(&mut random) {
             return Err(10050);
@@ -39,6 +43,10 @@ impl Stream {
         // Keep all 32 bits of the initial sequence number in the low half.
         let token = binding.map_or(0, |s| u64::from(s.0));
         let local = stream.call(abi::TCP_OPEN, pack(addr), (nonce >> 32) | (token << 32))?;
+        if keepalive.enabled && let Err(error) = stream.set_keepalive(keepalive) {
+            stream.close();
+            return Err(error);
+        }
         Ok((stream, unpack(local)))
     }
 
@@ -72,6 +80,16 @@ impl Stream {
             child.close()
         }
         names
+    }
+
+    pub fn set_keepalive(self, value: KeepAlive) -> Result<()> {
+        // Loopback peers share a kernel queue. Close and process teardown
+        // signal peer loss directly, with no network path to probe.
+        if self.1 != abi::TCP_LOOPBACK {
+            let timing = u64::from(value.idle_ms) | (u64::from(value.interval_ms) << 32);
+            self.call(abi::TCP_KEEPALIVE, if value.enabled { 2 } else { 0 }, timing)?;
+        }
+        Ok(())
     }
 
     pub fn set_limit(self, size: i32) -> Result<()> {
@@ -212,6 +230,8 @@ impl Net {
         let source = l.stream.ok_or(INVALID)?;
         let nonblock = l.nonblock;
         let size = l.recv_size;
+        let send_size = l.send_size;
+        let keepalive = l.keepalive;
         let (stream, local, remote) = source.accept(wait_data)?;
         let l = self.get_mut(listener)?;
         l.selection.rearm(events::ACCEPT);
@@ -224,6 +244,8 @@ impl Net {
         s.remote = Some(remote);
         s.nonblock = nonblock || s.selection.selected();
         s.recv_size = size;
+        s.send_size = send_size;
+        s.keepalive = keepalive;
         s.refresh(stream);
         Ok((local, remote))
     }

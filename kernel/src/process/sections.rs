@@ -61,12 +61,34 @@ const SECTION_MAPPING: GenericMapping = GenericMapping {
     all: ALL_ACCESS,
 };
 
+const MEDIUM_INTEGRITY: u32 = 0x2000;
+
+// SECURITY_DESCRIPTOR_RELATIVE uses 32-bit offsets on both architectures.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct RelativeDescriptor {
+    revision: u8,
+    reserved: u8,
+    control: u16,
+    owner: u32,
+    group: u32,
+    sacl: u32,
+    dacl: u32,
+}
+const _: () = {
+    assert!(size_of::<RelativeDescriptor>() == 20);
+    assert!(core::mem::offset_of!(RelativeDescriptor, control) == 2);
+    assert!(core::mem::offset_of!(RelativeDescriptor, sacl) == 12);
+    assert!(core::mem::offset_of!(RelativeDescriptor, dacl) == 16);
+};
+
 #[derive(Debug)]
 pub(super) struct Section {
     pub(super) name: [u16; 260],
     handles: usize,
     owner: Sid,
-    dacl: Option<SectionAcl>,
+    dacl: Option<CapturedDacl>,
+    write_level: u32,
     maximum: Protection,
     backing: Option<Reference>,
     image: Option<Reference>,
@@ -77,12 +99,12 @@ pub(super) struct Section {
     file: Option<SectionLease<'static>>,
 }
 #[derive(Debug)]
-struct SectionAcl {
+pub(super) struct CapturedDacl {
     bytes: [u8; 512],
     length: usize,
 }
-impl SectionAcl {
-    fn data(&self) -> &[u8] {
+impl CapturedDacl {
+    pub(super) fn data(&self) -> &[u8] {
         &self.bytes[..self.length]
     }
 }
@@ -402,7 +424,7 @@ impl Secured for Section {
     fn descriptor(&self) -> Descriptor<'_> {
         Descriptor {
             owner: self.owner,
-            dacl: self.dacl.as_ref().map(SectionAcl::data),
+            dacl: self.dacl.as_ref().map(CapturedDacl::data),
         }
     }
     fn mapping(&self) -> GenericMapping {
@@ -410,6 +432,9 @@ impl Secured for Section {
     }
     fn valid_access(&self) -> u32 {
         ALL_ACCESS
+    }
+    fn write_level(&self) -> u32 {
+        self.write_level
     }
 }
 #[derive(Debug)]
@@ -446,14 +471,15 @@ fn intersects(a: u64, len_a: u64, b: u64, len_b: u64) -> bool {
 }
 
 impl World {
-    // Capture an absolute AMD64 descriptor before allocating any resources.
+    // Capture the caller-width absolute descriptor before allocating any resources.
     // The owner defaults to the caller. Reject unsupported policy in full.
-    fn section_acl(&self, slot: usize, address: u64) -> Result<Option<SectionAcl>, u32> {
-        if address == 0 {
-            return Ok(None);
-        }
-        let header: u32 = self.read(slot, address).map_err(|_| FAULT)?;
-        if header & 0xff != 1 || (header >> 16) & !0x0c != 0 {
+    fn capture_absolute_dacl(
+        &self,
+        slot: usize,
+        address: u64,
+        control: u16,
+    ) -> Result<Option<CapturedDacl>, u32> {
+        if control & !0x0c != 0 {
             return Err(UNSUPPORTED);
         }
         let fields = self.section_words::<4>(
@@ -463,21 +489,83 @@ impl World {
             return Err(UNSUPPORTED);
         }
         // A defaulted DACL needs inheritance from the parent namespace.
-        if header & 0xc0000 == 0xc0000 {
+        if control & 0x0c == 0x0c {
             return Err(UNSUPPORTED);
         }
-        if header & 0x40000 == 0 || fields[3] == 0 {
+        if control & 4 == 0 || fields[3] == 0 {
             return Ok(None);
         }
-        let acl = fields[3];
+        self.capture_dacl(slot, fields[3]).map(Some)
+    }
+
+    fn capture_dacl(&self, slot: usize, acl: u64) -> Result<CapturedDacl, u32> {
         let head: [u8; 8] = self.read(slot, acl).map_err(|_| FAULT)?;
         let length = usize::from(u16::from_le_bytes([head[2], head[3]]));
-        let mut captured = SectionAcl { bytes: [0; 512], length };
+        let mut captured = CapturedDacl { bytes: [0; 512], length };
         if length < 8 || length & 3 != 0 || length > captured.bytes.len() {
             return Err(UNSUPPORTED);
         }
         self.capture_user(slot, acl, &mut captured.bytes[..length]).map_err(|_| FAULT)?;
-        Ok(Some(captured))
+        Ok(captured)
+    }
+
+    /// Capture section and dispatcher policy before acquiring a name.
+    pub(super) fn capture_object_security(
+        &self,
+        slot: usize,
+        address: u64,
+    ) -> Result<(Option<CapturedDacl>, u32), u32> {
+        const SELF_RELATIVE: u16 = 0x8000;
+        const DACL_PRESENT: u16 = 4;
+        const SACL_PRESENT: u16 = 0x10;
+        if address == 0 {
+            return Ok((None, MEDIUM_INTEGRITY));
+        }
+        // The common prefix through Control is identical. Both absolute
+        // layouts are at least as large as the relative header.
+        let sd: RelativeDescriptor = self.read(slot, address).map_err(|_| FAULT)?;
+        if sd.revision != 1 {
+            return Err(UNSUPPORTED);
+        }
+        if sd.control & SELF_RELATIVE == 0 {
+            let dacl = self.capture_absolute_dacl(slot, address, sd.control)?;
+            return Ok((dacl, MEDIUM_INTEGRITY));
+        }
+        // Only explicit DACLs with default ownership. No inheritance or
+        // audit policy can be silently discarded.
+        if sd.reserved != 0
+            || sd.owner != 0
+            || sd.group != 0
+            || sd.control & !SACL_PRESENT != (SELF_RELATIVE | DACL_PRESENT)
+            || sd.dacl == 0
+            || (sd.control & SACL_PRESENT != 0) != (sd.sacl != 0)
+        {
+            return Err(UNSUPPORTED);
+        }
+        let component = |offset: u32| {
+            if offset < size_of::<RelativeDescriptor>() as u32 || offset % 4 != 0 {
+                return Err(INVALID);
+            }
+            address.checked_add(u64::from(offset)).ok_or(FAULT)
+        };
+        let acl = component(sd.dacl)?;
+        let dacl = self.capture_dacl(slot, acl)?;
+        let level = if sd.sacl == 0 {
+            MEDIUM_INTEGRITY
+        } else {
+            let at = component(sd.sacl)?;
+            if intersects(acl, dacl.length as u64, at, 28) {
+                return Err(INVALID);
+            }
+            let sacl: [u8; 28] = self.read(slot, at).map_err(|_| FAULT)?;
+            let level = deados_kernel::security::mandatory_write_level(&sacl)
+                .map_err(|_| UNSUPPORTED)?;
+            if level > self.effective_token(slot).integrity() {
+                return Err(DENIED);
+            }
+            level
+        };
+        Ok((Some(dacl), level))
     }
 
     /// Counted native UNICODE_STRING under the supported session namespaces.
@@ -772,6 +860,7 @@ impl World {
             name,
             owner,
             dacl: None,
+            write_level: MEDIUM_INTEGRITY,
             maximum,
             pages,
             maximum_size: if file.is_some() {
@@ -1252,6 +1341,7 @@ impl World {
                     name,
                     owner,
                     dacl: None,
+                    write_level: MEDIUM_INTEGRITY,
                     handles: 0,
                     maximum: Protection::Read,
                     backing: None,
@@ -1314,7 +1404,7 @@ impl World {
         if open && descriptor != 0 {
             return Err(UNSUPPORTED);
         }
-        let dacl = self.section_acl(slot, descriptor)?;
+        let (dacl, write_level) = self.capture_object_security(slot, descriptor)?;
         if open && name[0] == 0 {
             return Err(INVALID);
         }
@@ -1405,7 +1495,7 @@ impl World {
             let (maximum, bytes, file, image, rights) = requested.unwrap();
             // Reject an ungrantable handle before taking file leases or
             // extending a data file.
-            deados_kernel::security::check_access(
+            deados_kernel::security::check_labeled_access(
                 &token,
                 Descriptor {
                     owner: token.user(),
@@ -1414,6 +1504,7 @@ impl World {
                 desired,
                 SECTION_MAPPING,
                 ALL_ACCESS,
+                write_level,
             )
             .map_err(|_| DENIED)?;
             if image {
@@ -1459,6 +1550,9 @@ impl World {
                 self.create_backing(name, token.user(), maximum, bytes, node)?
             }
         };
+        if !existing {
+            self.section_objects.inspect_mut(&reference).unwrap().write_level = write_level;
+        }
         let granted = self
             .processes
             .inspect_mut(self.process_refs[slot].as_ref().unwrap())
@@ -2057,15 +2151,15 @@ impl World {
             .release_shared(loan)
             .expect("temporary attachment reference");
         if result.is_ok() {
-            self.predict_section_read(slot, page, access);
+            self.predict_section_access(slot, page, access);
         }
         result
     }
 
-    /// Read-only speculation on a single stopped view. Dirty aliases and
-    /// already resident backing frames terminate the run, never get replaced.
-    fn predict_section_read(&mut self, slot: usize, page: u64, access: Access) {
-        use deados_kernel::memory::{Direction, PAGE_IN_BATCH, StoredRun};
+    /// Attach neighbors as reads, even after a write fault. Never replace
+    /// resident backing data or make a speculative private copy.
+    fn predict_section_access(&mut self, slot: usize, page: u64, access: Access) {
+        use deados_kernel::memory::{Direction, PAGE_IN_BATCH, StoredRun, ZERO_FILL_BATCH};
         let Some(view_index) = self.section_views[slot]
             .iter()
             .position(|v| v.as_ref().is_some_and(|v| v.contains(page)))
@@ -2075,16 +2169,22 @@ impl World {
         let view = self.section_views[slot][view_index].as_ref().unwrap();
         let section = self.section_objects.inspect(&view.section).unwrap();
         let backing = self.section_backings.inspect(section.backing()).unwrap();
-        if access != Access::Read
-            || backing
-                .file
-                .is_none_or(|node| self.files.immutable_bytes(node).is_some())
-        {
-            self.task_mut(slot).file_read_ahead.reset();
-            return;
-        }
         let view_base = view.base;
         let task = self.task(slot);
+        let space = task.space.as_ref().unwrap();
+        let protection = space.protection_run(page, page + 4096).0;
+        let batch = match backing.file {
+            Some(node) if access == Access::Read && self.files.immutable_bytes(node).is_none() => {
+                PAGE_IN_BATCH
+            }
+            None if protection == Some(Protection::ReadWrite) && access != Access::Execute => {
+                ZERO_FILL_BATCH
+            }
+            _ => {
+                self.task_mut(slot).file_read_ahead.reset();
+                return;
+            }
+        };
         let direction = task.file_read_ahead.direction(view_base, page);
         // Materializing shared charges consumes free PFNs; caching their
         // exact baselines may consume one further ordinary PFN each.
@@ -2095,9 +2195,7 @@ impl World {
             .saturating_sub(512)
             .min(self.memory.commit_available().saturating_sub(512))
             / 2)
-        .min(PAGE_IN_BATCH - 1);
-        let space = task.space.as_ref().unwrap();
-        let protection = space.protection_run(page, page + 4096).0;
+        .min(batch - 1);
         let mut run = StoredRun {
             base: page,
             pages: 1,
@@ -2134,7 +2232,7 @@ impl World {
                 Err(status) => {
                     let _ = writeln!(
                         Serial::emergency(),
-                        "deados: file read-ahead refused base={:#x} pages={} status={status:#x}",
+                        "deados: section read-ahead refused base={:#x} pages={} status={status:#x}",
                         run.base,
                         run.pages
                     );
@@ -2157,47 +2255,57 @@ impl World {
         pages: usize,
         direction: deados_kernel::memory::Direction,
     ) -> Result<usize, u32> {
-        use deados_kernel::memory::{Direction, PAGE_IN_BATCH};
+        use deados_kernel::memory::{Direction, PAGE_IN_BATCH, ZERO_FILL_BATCH};
         let view = self.section_views[slot][view_index].as_ref().unwrap();
         let section = self.section_objects.inspect(&view.section).unwrap();
         let backing = self.section_backings.inspect(section.backing()).unwrap();
-        let node = backing.file.ok_or(INVALID)?;
         let offset = (view.offset + base - view.base) as usize;
         let count = backing.bytes.saturating_sub(offset).min(pages * 4096);
-        if self.files.info(node).map_err(|_| INVALID)?.length != Some(backing.bytes as u64)
-            || !(1..PAGE_IN_BATCH).contains(&pages)
-            || count.div_ceil(4096) != pages
-        {
+        if !(1..ZERO_FILL_BATCH).contains(&pages) || count.div_ceil(4096) != pages {
             return Err(INVALID);
         }
         let mut bytes = [0; PAGE_IN_BATCH * 4096];
-        self.storage
-            .as_ref()
-            .ok_or(UNSUPPORTED)?
-            .read_direct_run(node, offset, &mut bytes[..count])
-            .map_err(crate::syscall::file::storage_error)?;
-        let _ = writeln!(
-            Serial::emergency(),
-            "deados: file disk page-in group id={:#x} offset={offset} pages={pages} bytes={count} reason=read-ahead",
-            node.identifier()
-        );
-        let mut loans = [const { None }; PAGE_IN_BATCH];
+        if let Some(node) = backing.file {
+            if pages >= PAGE_IN_BATCH
+                || self.files.info(node).map_err(|_| INVALID)?.length != Some(backing.bytes as u64)
+            {
+                return Err(INVALID);
+            }
+            self.storage
+                .as_ref()
+                .ok_or(UNSUPPORTED)?
+                .read_direct_run(node, offset, &mut bytes[..count])
+                .map_err(crate::syscall::file::storage_error)?;
+            let _ = writeln!(
+                Serial::emergency(),
+                "deados: file disk page-in group id={:#x} offset={offset} pages={pages} bytes={count} reason=read-ahead",
+                node.identifier()
+            );
+        }
+        let mut loans = [const { None }; ZERO_FILL_BATCH];
         let result = (|| {
             let backing = self
                 .section_backings
                 .inspect_mut(section.backing())
                 .unwrap();
-            for (i, prefix) in bytes[..count].chunks(4096).enumerate() {
+            for (i, loan) in loans[..pages].iter_mut().enumerate() {
                 let index = offset / 4096 + i;
-                // All source bytes were validated before changing ownership.
+                // An empty prefix initializes the entire frame to zero.
+                let prefix = if backing.file.is_some() {
+                    &bytes[i * 4096..count.min((i + 1) * 4096)]
+                } else {
+                    &[]
+                };
                 let frame = backing.ensure(index, prefix, &mut self.memory)?;
-                loans[i] = Some(self.memory.retain_shared(frame).map_err(|_| NO_MEMORY)?);
-                self.storage.as_mut().unwrap().cache.cache_baseline(
-                    node,
-                    index,
-                    prefix,
-                    &mut self.memory,
-                );
+                *loan = Some(self.memory.retain_shared(frame).map_err(|_| NO_MEMORY)?);
+                if let Some(node) = backing.file {
+                    self.storage.as_mut().unwrap().cache.cache_baseline(
+                        node,
+                        index,
+                        prefix,
+                        &mut self.memory,
+                    );
+                }
             }
             Ok(())
         })();
@@ -2229,7 +2337,7 @@ impl World {
         });
         // Only counted temporary attachments retire here; the shared
         // backing remains authoritative if a PTE could not be attached.
-        for loan in loans.into_iter().flatten() {
+        for loan in loans.into_iter().take(pages).flatten() {
             self.memory
                 .release_shared(loan)
                 .expect("temporary group attachment");

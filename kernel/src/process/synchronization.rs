@@ -1,6 +1,7 @@
 //! Dispatcher objects and counted wait requests. The calling processor holds
 //! the World, so readiness and acquisition are a single serialized step.
 use super::*;
+use super::sections::CapturedDacl;
 use deados_kernel::executive::dispatcher::{self, Kind, State};
 use deados_kernel::memory::Access;
 use deados_kernel::objects::Error as ObjectError;
@@ -18,13 +19,18 @@ const NOT_FOUND: u32 = 0xc0000034;
 pub(super) struct SyncObject {
     pub(super) state: State,
     owner: Sid,
+    dacl: Option<CapturedDacl>,
+    write_level: u32,
     pub(super) name: [u16; 260],
 }
 impl Secured for SyncObject {
+    fn write_level(&self) -> u32 {
+        self.write_level
+    }
     fn descriptor(&self) -> Descriptor<'_> {
         Descriptor {
             owner: self.owner,
-            dacl: None,
+            dacl: self.dacl.as_ref().map(CapturedDacl::data),
         }
     }
     fn mapping(&self) -> GenericMapping {
@@ -169,7 +175,7 @@ impl World {
         let result = match operation {
             abi::SYNC_CREATE | abi::SYNC_OPEN | abi::SYNC_CREATE_EX => {
                 let access = (operation == abi::SYNC_CREATE_EX).then_some(b as u32);
-                self.sync_create(slot, a, operation == abi::SYNC_OPEN, access)
+                self.sync_create(slot, a, operation == abi::SYNC_OPEN, access, c)
             }
             abi::SYNC_SET_EVENT
             | abi::SYNC_RESET_EVENT
@@ -190,9 +196,17 @@ impl World {
         address: u64,
         open: bool,
         access: Option<u32>,
+        descriptor: u64,
     ) -> Result<u32, u32> {
         let request: abi::SyncCreate = self.read(slot, address).map_err(|_| ACCESS_VIOLATION)?;
         let kind = kind(request.kind)?;
+        if open && descriptor != 0 {
+            return Err(INVALID);
+        }
+        let (dacl, write_level) = self.capture_object_security(slot, descriptor)?;
+        if let Some(acl) = &dacl {
+            deados_kernel::security::validate_dacl(acl.data()).map_err(|_| 0xc0000077u32)?;
+        }
         if !self
             .task(slot)
             .space
@@ -260,6 +274,8 @@ impl World {
                         .create(SyncObject {
                             state,
                             owner: token.user(),
+                            dacl: None,
+                            write_level,
                             name,
                         })
                         .map_err(|_| NO_MEMORY)?,
@@ -296,6 +312,12 @@ impl World {
                     NO_MEMORY
                 }
             });
+        // The creator gets the initial grant. Publish the captured DACL
+        // while the World is held, before any subsequent open can run.
+        // A second create by name must never replace an existing policy.
+        if !existing && result.is_ok() {
+            self.sync_objects.inspect_mut(&reference).unwrap().dacl = dacl;
+        }
         self.sync_objects.release(reference).unwrap();
         let handle = result?;
         self.write(slot, request.output, &u64::from(handle.raw()))

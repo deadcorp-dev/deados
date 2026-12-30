@@ -116,7 +116,7 @@ impl Lookup {
 }
 
 // Keep the per-adapter allocation bounded, including streams draining a FIN.
-const STREAMS: usize = 8;
+const STREAMS: usize = deados_abi::TCP_ADAPTER_LIMIT;
 pub(super) struct Transport {
     lookup: Option<Lookup>,
     pub(super) streams: [Option<tcp::Stream>; STREAMS],

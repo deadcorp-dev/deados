@@ -806,6 +806,29 @@ impl<'a, T, F: Format> TableBuilder<'a, T, F> {
         self.leaf_index(address)
             .is_ok_and(|(table, slot)| self.read(table, slot) == F::PAGED_OUT)
     }
+    /// Discard a validated private leaf without releasing its page-table path.
+    /// A nonresident page must still have its paging-file marker.
+    pub fn reset_private(
+        &mut self,
+        address: u64,
+        expected: Option<u64>,
+        protection: Protection,
+    ) -> Result<(), Error> {
+        if !self.page(address) || protection == Protection::WriteCopy {
+            return Err(Error::Address);
+        }
+        let (table, slot) = self.leaf_index(address)?;
+        if let Some(physical) = expected {
+            let old = self.translate(address)?;
+            if old.physical != physical || old.protection != protection {
+                return Err(Error::AlreadyMapped);
+            }
+        } else if self.read(table, slot) != F::PAGED_OUT {
+            return Err(Error::Absent);
+        }
+        self.write(table, slot, F::DEMAND_ZERO);
+        Ok(())
+    }
     pub fn page_out_private(
         &mut self,
         address: u64,

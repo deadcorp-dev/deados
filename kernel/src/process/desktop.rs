@@ -2335,6 +2335,7 @@ impl World {
             parent,
             class,
             &abi::SpawnOptions::default(),
+            false,
         )
         .map_err(|_| ())
     }
@@ -2346,12 +2347,24 @@ impl World {
         parent: Option<usize>,
         class: Option<PriorityClass>,
         options: &abi::SpawnOptions,
+        block_children: bool,
     ) -> Result<abi::Spawned, u32> {
         assert!(self.staged_images.iter().all(Option::is_none));
+        // Check the creating process before acquiring a job reference or
+        // allocating an image, including when a separate token is supplied.
+        if let Some(slot) = parent {
+            let reference = self.process_refs[slot].as_ref().ok_or(6u32)?;
+            let creator = self.processes.inspect(reference).map_err(|_| 6u32)?;
+            if creator.token().child_processes_blocked() {
+                return Err(367); // ERROR_CHILD_PROCESS_BLOCKED
+            }
+        }
         let job=if options.job!=0 {
             Some(self.prepare_job(parent.ok_or(87u32)?,options.job)?)
         }else{None};
-        let result = self.spawn_image_inner(node, native_path, parameters, parent, class, options);
+        let result = self.spawn_image_inner(
+            node, native_path, parameters, parent, class, options, block_children,
+        );
         if let Some(job)=job {
             if let Ok(child)=&result{
                 // The BSP still owns dispatch. No user instruction can
@@ -2363,6 +2376,10 @@ impl World {
             }
         }
         self.finish_loader_images();
+        if options.token != 0 && options.suspended == 0 && let Ok(child) = &result {
+            let slot = self.pids.iter().position(|p| *p == child.pid).expect("new process slot");
+            self.check_startup_imports(slot);
+        }
         result
     }
     fn spawn_image_inner(
@@ -2373,6 +2390,7 @@ impl World {
         parent: Option<usize>,
         class: Option<PriorityClass>,
         options: &abi::SpawnOptions,
+        block_children: bool,
     ) -> Result<abi::Spawned, u32> {
         if self.power.action().is_some() {
             return Err(1115);
@@ -2396,20 +2414,26 @@ impl World {
             .iter()
             .position(Option::is_none)
             .ok_or(8u32)?;
-        let (token,default_dacl) = if options.token!=0{
+        let (mut token,default_dacl) = if options.token!=0{
             self.spawn_subject(parent.ok_or(87u32)?,options.token)?
         }else if let Some(parent) = parent {
             let creator=self.processes.inspect(self.process_refs[parent].as_ref().unwrap()).map_err(|_|6u32)?;
             (creator.token().clone(),*creator.token_default_dacl())
         } else {
             let mut token = Token::new(Sid::LOCAL_SYSTEM, 0, 1);
-            token.add_group(Sid::logon(token.authentication_id),
-                deados_kernel::security::GroupAttributes::ENABLED).map_err(|_|8u32)?;
+            for group in [Sid::logon(token.authentication_id), Sid::WORLD] {
+                token
+                    .add_group(group, deados_kernel::security::GroupAttributes::ENABLED)
+                    .map_err(|_| 8u32)?;
+            }
             token.set_privilege(Privilege::Shutdown, false);
             // The desktop session permits directory traversal by default.
             token.set_privilege(Privilege::ChangeNotify, true);
             (token,[0;1024])
         };
+        if block_children {
+            token.block_child_processes();
+        }
         let desktop=parameters.desktop;
         if desktop.is_empty(){
             if parent.is_some_and(|p|self.private_desktop(p)) || token.integrity()<0x2000{return Err(5)}
@@ -2422,6 +2446,14 @@ impl World {
                     .is_some_and(|bytes| source.is_some_and(|source| core::ptr::eq(bytes, source)))
             })
             .unwrap_or(4);
+        // CreateProcessAsUser opens the executable in the creating
+        // thread's effective context. Keep the child's own primary token
+        // for its subsequent startup checks and all ordinary file opens.
+        let creator = if options.token != 0 {
+            Some(self.effective_token(parent.ok_or(87u32)?).clone())
+        } else {
+            None
+        };
         let loader::Loaded {
             catalog,
             stack,
@@ -2430,7 +2462,7 @@ impl World {
             dispatcher,
             layout,
             static_tls,
-        } = loader::prepare(self, &token, node, native_path)?;
+        } = loader::prepare(self, creator.as_ref().unwrap_or(&token), node, native_path)?;
         let compat = layout == deados_kernel::memory::UserLayout::Compat32;
         let mut regions = ProcessRegions::for_layout(layout);
         for index in 0..catalog.len() {
@@ -2518,12 +2550,14 @@ impl World {
         // preserves these numbers even when a null in the explicit handle
         // list prevents the corresponding objects from being inherited.
         for (field, index) in width.standard_offsets().into_iter().zip(options.standard) {
-            if index != 0 {
-                let handle = options.handles.get(usize::from(index) - 1).ok_or(87u32)?;
-                let start = parameters + field;
-                startup[start..start + width.bytes()]
-                    .copy_from_slice(&u64::from(*handle).to_le_bytes()[..width.bytes()]);
-            }
+            let value = match index {
+                0 => continue,
+                abi::SpawnOptions::INVALID_STREAM => u64::MAX,
+                i => u64::from(*options.handles.get(usize::from(i) - 1).ok_or(87u32)?),
+            };
+            let start = parameters + field;
+            startup[start..start + width.bytes()]
+                .copy_from_slice(&value.to_le_bytes()[..width.bytes()]);
         }
         let window = parameters + width.window_flags_offset();
         startup[window..window + 4].copy_from_slice(&options.startup_flags.to_le_bytes());

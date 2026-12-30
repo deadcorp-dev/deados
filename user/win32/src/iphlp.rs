@@ -1,4 +1,5 @@
 //! IP Helper's read-only IPv4 adapter snapshot over the native network owner.
+mod addresses;
 mod interfaces;
 use core::mem::size_of;
 use deados_abi as abi;
@@ -317,8 +318,7 @@ pub unsafe extern "system" fn CancelIPChangeNotify(_request: *mut core::ffi::c_v
     0
 }
 
-// Report a disconnected installation without inventing Ethernet data.
-// A live adapter needs a full linked IP_ADAPTER_ADDRESSES record.
+// GetInterfaceInfo still requires the separate IP_INTERFACE_INFO layout.
 fn no_interfaces() -> u32 {
     match snapshot() {
         Ok(None) => 232,
@@ -330,15 +330,20 @@ fn no_interfaces() -> u32 {
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn GetAdaptersAddresses(
     family: u32,
-    _flags: u32,
+    flags: u32,
     reserved: *mut core::ffi::c_void,
-    _adapters: *mut core::ffi::c_void,
+    adapters: *mut deados_bindings::iphlpapi::IpAdapterAddresses,
     bytes: *mut u32,
 ) -> u32 {
     if !matches!(family, 0 | 2 | 23) || !reserved.is_null() || bytes.is_null() {
         return 87;
     }
-    no_interfaces()
+    let list = match snapshot() {
+        Ok(Some(list)) if family != 23 => list,
+        Ok(_) => return 232,
+        Err(error) => return error,
+    };
+    unsafe { addresses::write(&list, flags, adapters, bytes) }
 }
 
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
@@ -430,21 +435,71 @@ pub unsafe extern "system" fn DhcpRequestParams(
     50
 }
 
-// No system-wide connection snapshot is exported by the network service.
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn GetExtendedTcpTable(
-    _table: *mut core::ffi::c_void,
+    table: *mut core::ffi::c_void,
     size: *mut u32,
-    _order: i32,
+    order: i32,
     family: u32,
     class: u32,
     reserved: u32,
 ) -> u32 {
     if size.is_null() || !matches!(family, 2 | 23) || class > 8 || reserved != 0 {
-        87
-    } else {
-        50
+        return 87;
     }
+    if family != 2 || !(3..=5).contains(&class) {
+        return 50;
+    }
+    use deados_bindings::iphlpapi::TcpRowOwnerPid;
+    let mut rows = [abi::TcpEndpoint::default(); abi::TCP_ENDPOINTS];
+    let count = unsafe {
+        crate::arch::service(
+            abi::TCP_SERVICE,
+            &[
+                abi::TCP_SNAPSHOT,
+                rows.as_mut_ptr() as u64,
+                core::mem::size_of_val(&rows) as u64,
+            ],
+        )
+    };
+    if count > rows.len() as u64 {
+        return 13;
+    }
+    let mut used = 0;
+    for i in 0..count as usize {
+        let listener = rows[i].state == 2;
+        if class == 5 || (class == 3) == listener {
+            rows[used] = rows[i];
+            used += 1;
+        }
+    }
+    // SIZEOF_TCPTABLE_OWNER_PID includes alignment space after the
+    // rows. On build 26100 both ABIs report eight extra bytes.
+    let needed = (4 + used * size_of::<TcpRowOwnerPid>() + 8) as u32;
+    let available = unsafe { size.read_unaligned() };
+    unsafe { size.write_unaligned(needed) };
+    if table.is_null() || available < needed {
+        return 122;
+    }
+    let rows = &mut rows[..used];
+    if order != 0 {
+        rows.sort_unstable_by_key(|r| (r.local, r.local_port, r.remote, r.remote_port));
+    }
+    let header = table.cast::<u32>();
+    unsafe { header.write_unaligned(used as u32) };
+    let dst = unsafe { header.add(1).cast::<TcpRowOwnerPid>() };
+    for (i, row) in rows.iter().enumerate() {
+        let output = TcpRowOwnerPid {
+            state: row.state,
+            local_addr: u32::from_ne_bytes(row.local),
+            local_port: u32::from(row.local_port.to_be()),
+            remote_addr: u32::from_ne_bytes(row.remote),
+            remote_port: u32::from(row.remote_port.to_be()),
+            owning_pid: row.owner,
+        };
+        unsafe { dst.add(i).write_unaligned(output) };
+    }
+    0
 }
 
 // Like NotifyAddrChange, snapshots have no asynchronous change stream.

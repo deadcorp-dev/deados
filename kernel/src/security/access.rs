@@ -54,7 +54,7 @@ fn ace(bytes: &[u8], at: usize) -> Result<Ace, Error> {
     }
     let end = at.checked_add(size).ok_or(Error::InvalidAcl)?;
     let sid = Sid::from_bytes(bytes.get(at + 8..end).ok_or(Error::InvalidAcl)?)?;
-    if sid == Sid::OWNER_RIGHTS {
+    if sid == Sid::OWNER_RIGHTS && header[1] != 0 {
         return Err(Error::UnsupportedPolicy);
     }
     Ok(Ace {
@@ -67,6 +67,12 @@ fn ace(bytes: &[u8], at: usize) -> Result<Ace, Error> {
 }
 /// Validate the entire ordinary ACL before storing it or issuing a grant.
 pub fn validate_dacl(acl: &[u8]) -> Result<u16, Error> {
+    inspect_dacl(acl).map(|(count, _)| count)
+}
+
+// An applicable OWNER RIGHTS ACE replaces the owner's implicit grant,
+// including when the ACE occurs after other trustees in the list.
+fn inspect_dacl(acl: &[u8]) -> Result<(u16, bool), Error> {
     if acl.len() < 8
         || acl.len() % 4 != 0
         || !matches!(acl[0], 2 | 4)
@@ -76,10 +82,38 @@ pub fn validate_dacl(acl: &[u8]) -> Result<u16, Error> {
     }
     let count = u16::from_le_bytes([acl[4], acl[5]]);
     let mut at = 8;
+    let mut owner_rights = false;
     for _ in 0..count {
-        at = ace(acl, at)?.next;
+        let entry = ace(acl, at)?;
+        owner_rights |= entry.sid == Sid::OWNER_RIGHTS;
+        at = entry.next;
     }
-    Ok(count)
+    Ok((count, owner_rights))
+}
+
+/// Extract the no-write-up threshold from a captured SACL containing
+/// exactly one non-inheriting SYSTEM_MANDATORY_LABEL_ACE. Reject other
+/// policy instead of treating an unrecognized SACL as unrestricted.
+pub fn mandatory_write_level(acl: &[u8]) -> Result<u32, Error> {
+    const LABEL_ACE: u8 = 0x11;
+    const NO_WRITE_UP: u32 = 1;
+    if acl.len() != 28
+        || !matches!(acl[0], 2 | 4)
+        || acl[1..8] != [0, 28, 0, 1, 0, 0, 0]
+        || acl[8..12] != [LABEL_ACE, 0, 20, 0]
+    {
+        return Err(Error::UnsupportedPolicy);
+    }
+    let mask = u32::from_le_bytes(acl[12..16].try_into().unwrap());
+    let sid = Sid::from_bytes(&acl[16..])?;
+    let level = u32::from_le_bytes(acl[24..28].try_into().unwrap());
+    if sid != Sid::single(16, level) || !matches!(level, 0 | 0x1000 | 0x2000 | 0x3000 | 0x4000) {
+        return Err(Error::UnsupportedPolicy);
+    }
+    if mask != NO_WRITE_UP {
+        return Err(Error::UnsupportedPolicy);
+    }
+    Ok(level)
 }
 
 pub fn check_access<const G: usize>(
@@ -139,23 +173,29 @@ fn evaluate<const G: usize>(
         return Err(Error::PrivilegeNotHeld);
     }
     let required = desired & !0x02000000;
-    let mut granted = (if !restricted && token.owns(descriptor.owner) {
-        0x60000
+    let (count, owner_rights) = match descriptor.dacl {
+        Some(acl) => inspect_dacl(acl)?,
+        None => (0, false),
+    };
+    let owner = !restricted && token.owns(descriptor.owner);
+    let mut granted = if owner && !owner_rights {
+        0x60000 & valid
     } else {
         0
-    }) & valid;
+    };
     if !restricted && token.privilege_enabled(Privilege::TakeOwnership) {
         granted |= 0x80000 & valid;
     }
     granted |= required & 0x01000000;
     if let Some(acl) = descriptor.dacl {
-        let count = validate_dacl(acl)?;
         let mut denied = 0;
         let mut at = 8;
         for _ in 0..count {
             let entry = ace(acl, at)?;
             at = entry.next;
-            let matches = if restricted {
+            let matches = if entry.sid == Sid::OWNER_RIGHTS {
+                owner
+            } else if restricted {
                 token.restrictions().any(|sid| sid == entry.sid)
             } else {
                 token.matches(entry.sid, entry.deny)
@@ -207,6 +247,40 @@ mod tests {
         execute: 4,
         all: 7,
     };
+    #[test]
+    fn label_requires_a_complete_supported_sacl() {
+        let low = [
+            2, 0, 28, 0, 1, 0, 0, 0, // ACL
+            0x11, 0, 20, 0, 1, 0, 0, 0, // No-write-up label
+            1, 1, 0, 0, 0, 0, 0, 16, 0, 16, 0, 0, // S-1-16-4096
+        ];
+        assert_eq!(mandatory_write_level(&low), Ok(0x1000));
+        for n in 0..low.len() {
+            assert!(mandatory_write_level(&low[..n]).is_err());
+        }
+        for (at, value) in [
+            (0, 1),
+            (2, 24),
+            (4, 2),
+            (8, 2),
+            (9, 8),
+            (10, 16),
+            (12, 0),
+            (12, 3),
+            (12, 5),
+            (17, 2),
+            (23, 5),
+            (25, 255),
+        ] {
+            let mut invalid = low;
+            invalid[at] = value;
+            assert!(mandatory_write_level(&invalid).is_err());
+        }
+        let mut untrusted = low;
+        untrusted[25] = 0;
+        assert_eq!(mandatory_write_level(&untrusted), Ok(0));
+    }
+
     #[test]
     fn integrity_precedes_ordinary_grants() {
         let original = Token::<2>::new(Sid::LOCAL_SYSTEM, 0, 1);
@@ -303,6 +377,35 @@ mod tests {
             Err(Error::AccessDenied)
         );
     }
+    #[test]
+    fn owner_rights_replace_implicit_access_only_for_the_owner() {
+        let subject = Token::<0>::new(Sid::LOCAL_SYSTEM, 0, 1);
+        let list = acl(&[(0, Sid::LOCAL_SYSTEM, 1), (0, Sid::OWNER_RIGHTS, 2)]);
+        let mut sd = Descriptor {
+            owner: Sid::LOCAL_SYSTEM,
+            dacl: Some(&list),
+        };
+        let maximum = |token, descriptor| {
+            check_access(token, descriptor, 0x02000000, MAP, 0x60007).map(Grant::mask)
+        };
+        assert_eq!(maximum(&subject, sd), Ok(3));
+        sd.owner = Sid::AUTHENTICATED_USERS;
+        assert_eq!(maximum(&subject, sd), Ok(1));
+        sd.owner = Sid::LOCAL_SYSTEM;
+        let deny = acl(&[(1, Sid::OWNER_RIGHTS, 2), (0, Sid::LOCAL_SYSTEM, 7)]);
+        sd.dacl = Some(&deny);
+        assert_eq!(maximum(&subject, sd), Ok(5));
+        sd.dacl = Some(&list);
+        let restricted = subject.restrict(&[], &[Sid::WORLD], 0).unwrap();
+        assert_eq!(maximum(&restricted, sd), Err(Error::AccessDenied));
+        let ordinary = acl(&[(0, Sid::LOCAL_SYSTEM, 1)]);
+        sd.dacl = Some(&ordinary);
+        assert_eq!(maximum(&subject, sd), Ok(0x60001));
+        let mut inherited = acl(&[(0, Sid::OWNER_RIGHTS, 7)]);
+        inherited[9] = 8;
+        assert_eq!(validate_dacl(&inherited), Err(Error::UnsupportedPolicy));
+    }
+
     #[test]
     fn null_and_empty_dacls_and_privileged_rights_remain_distinct() {
         let mut token = Token::<0>::new(Sid::LOCAL_SYSTEM, 0, 1);

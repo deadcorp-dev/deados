@@ -92,3 +92,18 @@ pub unsafe extern "system" fn NCryptSignHash(
 ) -> u32 {
     INVALID_HANDLE
 }
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn NCryptSetProperty(
+    _object: usize,
+    _name: *const u16,
+    _input: *const u8,
+    _size: u32,
+    _flags: u32,
+) -> u32 {
+    INVALID_HANDLE
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn NCryptDeleteKey(_key: usize, _flags: u32) -> u32 {
+    INVALID_HANDLE
+}

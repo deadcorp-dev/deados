@@ -47,7 +47,9 @@ pub unsafe extern "system" fn CreateIoCompletionPort(
         existing
     };
     if file != usize::MAX {
-        if let Err(e) = call(1, port, file as u64, key as u64) {
+        let bound = crate::winsock::bind_completion(file, port, key)
+            .unwrap_or_else(|| call(1, port, file as u64, key as u64).map(|_| ()));
+        if let Err(e) = bound {
             if existing == 0 {
                 unsafe { ntdll::NtClose(port) };
             }
@@ -66,6 +68,32 @@ pub unsafe extern "system" fn PostQueuedCompletionStatus(
     let packet = [bytes as u64, key as u64, ov as u64, 0];
     call(2, port, packet.as_ptr() as u64, 0).map_or_else(fail, |_| 1)
 }
+
+// Wait only when the port was empty. Waking does not reserve a packet, so
+// the caller retries the dequeue against the same original deadline.
+fn wait_packet(port: Handle, start: u64, timeout: u32, alertable: bool) -> Result<(), u32> {
+    // The kernel retains the port while blocked. Recheck the handle at
+    // least twice a second in case another thread closes it.
+    let mut remaining = 500;
+    if timeout != u32::MAX {
+        let spent = unsafe { crate::GetTickCount64() }.wrapping_sub(start);
+        if spent >= u64::from(timeout) {
+            return Err(258);
+        }
+        remaining = remaining.min(u64::from(timeout) - spent);
+    }
+    if alertable {
+        // Only the alertable lane must service user APCs while waiting.
+        match unsafe { crate::system_profile::SleepEx(1, 1) } {
+            0 => Ok(()),
+            u32::MAX => Err(unsafe { crate::GetLastError() }),
+            status => Err(status),
+        }
+    } else {
+        call(deados_abi::COMPLETION_WAIT, port, remaining, 0).map(|_| ())
+    }
+}
+
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn GetQueuedCompletionStatus(
     port: Handle,
@@ -81,26 +109,11 @@ pub unsafe extern "system" fn GetQueuedCompletionStatus(
     let mut packet = [0u64; 4];
     loop {
         match call(3, port, packet.as_mut_ptr() as u64, 0) {
-            Ok(258)
-                if timeout == u32::MAX
-                    || unsafe { crate::GetTickCount64() }.wrapping_sub(start) < timeout as u64 =>
-            {
-                // A blocked wait keeps the port alive. Recheck the handle
-                // at least every half second in case it was closed.
-                let spent = unsafe { crate::GetTickCount64() }.wrapping_sub(start);
-                let left = if timeout == u32::MAX {
-                    500
-                } else {
-                    (timeout as u64 - spent).min(500)
-                };
-                if let Err(e) = call(deados_abi::COMPLETION_WAIT, port, left, 0) {
+            Ok(258) => {
+                if let Err(e) = wait_packet(port, start, timeout, false) {
                     unsafe { ov.write(ptr::null_mut()) };
                     return fail(e);
                 }
-            }
-            Ok(258) => {
-                unsafe { ov.write(ptr::null_mut()) };
-                return fail(258);
             }
             Err(e) => {
                 unsafe { ov.write(ptr::null_mut()) };
@@ -123,7 +136,9 @@ pub unsafe extern "system" fn GetQueuedCompletionStatus(
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn SetFileCompletionNotificationModes(h: Handle, modes: u8) -> i32 {
-    call(6, h, modes as u64, 0).map_or_else(fail, |_| 1)
+    crate::winsock::set_completion_modes(h, modes)
+        .unwrap_or_else(|| call(6, h, modes as u64, 0).map(|_| ()))
+        .map_or_else(fail, |_| 1)
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn GetOverlappedResult(
@@ -343,17 +358,8 @@ pub unsafe extern "system" fn GetQueuedCompletionStatusEx(
             Ok(258) | Err(_) if count != 0 => break,
             Err(error) => return fail(error),
             Ok(258) => {
-                if timeout != u32::MAX
-                    && unsafe { crate::GetTickCount64() }.wrapping_sub(start) >= timeout as u64
-                {
-                    return fail(258);
-                }
-                let wait = unsafe { crate::system_profile::SleepEx(1, alertable) };
-                if wait == 0xc0 {
-                    return fail(wait);
-                }
-                if wait == u32::MAX {
-                    return 0;
+                if let Err(error) = wait_packet(port, start, timeout, alertable != 0) {
+                    return fail(error);
                 }
             }
             Ok(_) => {

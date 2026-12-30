@@ -106,8 +106,10 @@ pub unsafe extern "system" fn GetProcessMitigationPolicy(
                 }
             }
         }
-        (2, 4) => {
-            let Some(bits) = policy(process, 2, 0, 0) else {
+        (2 | 13, 4) => {
+            // ProcessDynamicCodePolicy and ProcessChildProcessPolicy.
+            let op = if class == 2 { 2 } else { 6 };
+            let Some(bits) = policy(process, op, 0, 0) else {
                 return 0;
             };
             unsafe { out.write_unaligned(bits) }
@@ -118,6 +120,14 @@ pub unsafe extern "system" fn GetProcessMitigationPolicy(
             }
             // Both native and compat processes always use NX paging.
             unsafe { out.cast::<[u32; 2]>().write_unaligned([1, 1]) }
+        }
+        (15, 4) => {
+            // ProcessUserShadowStackPolicy. No user shadow stacks are
+            // provisioned, including for children requesting ALWAYS_OFF.
+            if policy(process, 5, 0, 0).is_none() {
+                return 0;
+            }
+            unsafe { out.write_unaligned(0) }
         }
         _ => return fail(87),
     }
@@ -183,4 +193,16 @@ pub unsafe extern "system" fn SetProcessDEPPolicy(flags: u32) -> i32 {
         return fail(87);
     }
     fail(5)
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn SetSystemPowerState(_suspend: i32, _force: i32) -> i32 {
+    // The guest has no suspend or hibernation path.
+    fail(50)
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn ShutdownBlockReasonCreate(_window: Handle, _reason: *const u16) -> i32 {
+    // No shutdown veto protocol in the desktop session.
+    fail(50)
 }

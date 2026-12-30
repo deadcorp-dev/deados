@@ -587,3 +587,44 @@ pub unsafe extern "system" fn SetupDiGetDeviceRegistryPropertyA(
     }
     1
 }
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn SetupDiClassGuidsFromNameA(
+    name: *const u8,
+    out: *mut Guid,
+    cap: u32,
+    required: *mut u32,
+) -> i32 {
+    match unsafe { crate::ansi::wide(name) } {
+        Ok(wide) => unsafe {
+            SetupDiClassGuidsFromNameW(crate::ansi::optional(&wide), out, cap, required)
+        },
+        Err(error) => fail(error),
+    }
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn SetupDiGetDeviceInstanceIdA(
+    h: Handle,
+    info: *const DeviceInfo,
+    out: *mut u8,
+    cap: u32,
+    required: *mut u32,
+) -> i32 {
+    with_set(h, |s| {
+        let n = node(device_id(s, info)?).map_err(|_| 1168u32)?;
+        let name = counted(&n.instance);
+        let size = unsafe { crate::ansi::copy(name, core::ptr::null_mut(), 0) };
+        if !required.is_null() {
+            unsafe { required.write(size) }
+        }
+        if cap < size {
+            return Err(122);
+        }
+        if out.is_null() {
+            return Err(87);
+        }
+        unsafe { crate::ansi::copy(name, out, cap) };
+        Ok(())
+    })
+}

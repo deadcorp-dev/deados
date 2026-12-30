@@ -140,3 +140,46 @@ pub unsafe extern "system" fn GetRawInputDeviceInfoA(
     // No registered raw devices, so there is no device name to transcode.
     unsafe { GetRawInputDeviceInfoW(h, command, data, count) }
 }
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GetRawInputBuffer(
+    data: *mut c_void,
+    size: *mut u32,
+    header: u32,
+) -> u32 {
+    if size.is_null() || header != HEADER_SIZE || (data as usize) & 3 != 0 {
+        return fail(87);
+    }
+    let first = native(abi::RAW_INPUT, 0, 0, 1);
+    if first == 0 {
+        unsafe { size.write(0) };
+        return 0;
+    }
+    // WOW64 has a distinct buffered layout with an eight-byte aligned body.
+    if cfg!(target_pointer_width = "32") || Keyboard::from_handle(first).is_none() {
+        return fail(50);
+    }
+    if data.is_null() {
+        unsafe { size.write(KEYBOARD_SIZE) };
+        return 0;
+    }
+    let capacity = unsafe { size.read() } / KEYBOARD_SIZE;
+    if capacity == 0 {
+        unsafe { size.write(KEYBOARD_SIZE) };
+        return fail(122);
+    }
+    let mut count = 0;
+    while count < capacity {
+        let Some(key) = Keyboard::from_handle(native(abi::RAW_INPUT, 0, 0, 2)) else {
+            break;
+        };
+        let packet = keyboard_packet(key);
+        unsafe {
+            let dst = data.cast::<u8>().add(count as usize * packet.len());
+            core::ptr::copy_nonoverlapping(packet.as_ptr(), dst, packet.len());
+        }
+        count += 1;
+    }
+    unsafe { size.write(count * KEYBOARD_SIZE) };
+    count
+}

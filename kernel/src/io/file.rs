@@ -9,6 +9,10 @@ use crate::{
 use core::sync::atomic::{AtomicU64, Ordering};
 static NEXT_DESCRIPTION: AtomicU64 = AtomicU64::new(1);
 const READ_ONLY: u32 = 0x1200a9;
+const FILE_DESCRIPTOR: Descriptor<'static> = Descriptor {
+    owner: Sid::LOCAL_SYSTEM,
+    dacl: Some(&deados_abi::FILE_DEFAULT_DACL),
+};
 const MAPPING: GenericMapping = GenericMapping {
     read: 0x120089,
     write: 0x120116,
@@ -141,10 +145,7 @@ impl ReadPlan<'_> {
 }
 impl Secured for FileDescription<'_> {
     fn descriptor(&self) -> Descriptor<'_> {
-        Descriptor {
-            owner: Sid::LOCAL_SYSTEM,
-            dacl: None,
-        }
+        FILE_DESCRIPTOR
     }
     fn mapping(&self) -> GenericMapping {
         MAPPING
@@ -166,6 +167,23 @@ impl<'a> FileDescription<'a> {
             MAPPING.all
         }
     }
+    /// File and socket descriptions share a completion namespace.
+    /// The upper half is reserved for channel endpoints.
+    pub fn next_io_id() -> Result<u64, FileError> {
+        NEXT_DESCRIPTION
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                (n < 1 << 63).then(|| n + 1)
+            })
+            .map_err(|_| FileError::Capacity)
+    }
+
+    /// Startup DLLs are already retained and mapped before the first
+    /// thread runs. Recheck the file grant without opening another reader.
+    /// All volume files currently share one descriptor and allow at least
+    /// read/execute at the media level.
+    pub fn permits_image<const G: usize>(token: &Token<G>) -> bool {
+        Self::admit(Kind::File, READ_ONLY, token, 0x21, 5, 0x40).is_ok()
+    }
     pub fn admit<const G: usize>(
         kind: Kind,
         allowed: u32,
@@ -180,18 +198,9 @@ impl<'a> FileDescription<'a> {
         if options & !0x5071 != 0 || options & 0x1000 != 0 && kind != Kind::File {
             return Err(FileError::Unsupported);
         }
-        let access = check_access(
-            token,
-            Descriptor {
-                owner: Sid::LOCAL_SYSTEM,
-                dacl: None,
-            },
-            desired,
-            MAPPING,
-            allowed,
-        )
-        .map_err(|_| FileError::Access)?
-        .mask();
+        let access = check_access(token, FILE_DESCRIPTOR, desired, MAPPING, allowed)
+            .map_err(|_| FileError::Access)?
+            .mask();
         if options & 0x1000 != 0 && access & 0x10000 == 0 {
             return Err(FileError::Parameter);
         }
@@ -236,19 +245,7 @@ impl<'a> FileDescription<'a> {
         if info.images != 0 && access & 6 != 0 {
             return Err(FileError::Sharing);
         }
-        let mut current = NEXT_DESCRIPTION.load(Ordering::Relaxed);
-        let id = loop {
-            let next = current.checked_add(1).ok_or(FileError::Capacity)?;
-            match NEXT_DESCRIPTION.compare_exchange_weak(
-                current,
-                next,
-                Ordering::Relaxed,
-                Ordering::Relaxed,
-            ) {
-                Ok(_) => break current,
-                Err(actual) => current = actual,
-            }
-        };
+        let id = Self::next_io_id()?;
         Ok(Self {
             id,
             node,
@@ -553,6 +550,31 @@ mod tests {
         objects::{HandleFlags, HandleTable, ObjectStore},
     };
     const ROOT: [u16; 2] = [92, 86];
+    #[test]
+    fn file_acl_and_media_both_limit_the_grant() {
+        let system = Token::<0>::new(Sid::LOCAL_SYSTEM, 0, 1);
+        let other = Token::<0>::new(Sid::single(5, 19), 0, 1);
+        let open = |token, allowed, desired| {
+            FileDescription::admit(Kind::File, allowed, token, desired, 7, 0)
+        };
+        assert_eq!(open(&system, MAPPING.all, MAPPING.all), Ok(MAPPING.all));
+        assert_eq!(open(&other, MAPPING.all, 1), Err(FileError::Access));
+        assert_eq!(open(&system, READ_ONLY, 2), Err(FileError::Access));
+        assert_eq!(open(&system, READ_ONLY, 0x02000000), Ok(READ_ONLY));
+    }
+    #[test]
+    fn startup_images_require_both_token_grants() {
+        let creator = Token::<1>::new(Sid::LOCAL_SYSTEM, 0, 1);
+        let limited = creator
+            .restrict(&[], &[Sid::LOCAL_SYSTEM], u64::MAX)
+            .unwrap();
+        let other = creator.restrict(&[], &[Sid::WORLD], 0).unwrap();
+        let denied = creator.restrict(&[Sid::LOCAL_SYSTEM], &[], 0).unwrap();
+        assert!(FileDescription::permits_image(&creator));
+        assert!(FileDescription::permits_image(&limited));
+        assert!(!FileDescription::permits_image(&other));
+        assert!(!FileDescription::permits_image(&denied));
+    }
     const PATH: [u16; 4] = [92, 86, 92, 65];
     #[test]
     fn image_views_exclude_writers_and_deletion_without_holding_reader_sharing() {

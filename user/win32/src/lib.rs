@@ -512,6 +512,9 @@ struct Window {
     style: u32,
     full_client: bool,
     initial_geometry: bool,
+    // Activation before the first show belongs to the creating queue only.
+    // Some(true) also owns that queue's keyboard focus.
+    hidden_active: Option<bool>,
     font: Handle,
     brush: Handle,
     text: [u16; 512],
@@ -559,6 +562,7 @@ impl Window {
         style: 0,
         full_client: false,
         initial_geometry: false,
+        hidden_active: None,
         font: 0,
         brush: 0,
         text: [0; 512],
@@ -986,6 +990,7 @@ pub unsafe extern "system" fn CreateWindowExW(
                     owned_icon: 0,
                     style,
                     full_client: style & WS_CAPTION == 0,
+                    hidden_active: None,
                     initial_geometry: style & 0x40000000 == 0 && parent != usize::MAX - 2,
                     font: 0,
                     brush: class.brush,
@@ -1166,6 +1171,10 @@ pub unsafe extern "system" fn DefWindowProcW(
             }
             0
         }
+        6 if matches!(wparam, 1 | 2) => unsafe {
+            placement::focus_hidden(window);
+            0
+        },
         0x47 => unsafe { window::position_changed(window, lparam) },
         0x83 => unsafe { window::calculate_client(window, wparam, lparam) },
         0x0c | 0x0d | 0x0e => unsafe { controls::text_message(window, message, wparam, lparam) },
@@ -1233,6 +1242,7 @@ pub unsafe extern "system" fn ShowWindow(window: Handle, show: i32) -> i32 {
                 if show == 0 {
                     record.style &= !0x10000000;
                 } else {
+                    record.hidden_active = None;
                     record.style |= 0x10000000;
                 }
             });
@@ -1279,7 +1289,13 @@ pub unsafe extern "system" fn EnableWindow(window: Handle, enabled: i32) -> i32 
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn GetFocus() -> Handle {
-    native(abi::GET_FOCUS, 0, 0, 0) as Handle
+    let id = native(abi::GET_FOCUS, 0, 0, 0) as Handle;
+    if id != 0 {
+        return id;
+    }
+    placement::hidden_active()
+        .filter(|w| w.hidden_active == Some(true))
+        .map_or(0, |w| w.id)
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn GetDlgItem(parent: Handle, id: i32) -> Handle {
@@ -1313,10 +1329,19 @@ pub unsafe extern "system" fn SetFocus(window: Handle) -> Handle {
         unsafe { SetLastError(1400) };
         0
     } else {
-        if old as Handle != window {
+        let mut old = old as Handle;
+        if let Some(active) = placement::hidden_active() {
+            if old == 0 && active.hidden_active == Some(true) {
+                old = active.id;
+            }
             unsafe {
-                if window_record(old as Handle).is_some() {
-                    SendMessageW(old as Handle, 8, window, 0);
+                change_window(active.id, |w| w.hidden_active = (window == 0).then_some(false));
+            }
+        }
+        if old != window {
+            unsafe {
+                if window_record(old).is_some() {
+                    SendMessageW(old, 8, window, 0);
                 }
                 // A WM_KILLFOCUS callback can redirect or destroy the target.
                 if window != 0 && GetFocus() == window && window_record(window).is_some() {
@@ -1324,7 +1349,7 @@ pub unsafe extern "system" fn SetFocus(window: Handle) -> Handle {
                 }
             }
         }
-        old as Handle
+        old
     }
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]

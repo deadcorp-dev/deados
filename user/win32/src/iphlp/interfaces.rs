@@ -6,7 +6,7 @@ use core::{ffi::c_void, mem::offset_of, ptr};
 use deados_abi::{NETWORK_LIMIT, NetworkList};
 use deados_bindings::rpcrt4::Uuid;
 
-const LOCAL: u32 = NETWORK_LIMIT as u32 + 1;
+pub(super) const LOCAL: u32 = NETWORK_LIMIT as u32 + 1;
 #[repr(C)]
 pub struct Row {
     luid: u64,
@@ -66,7 +66,7 @@ const _: () = {
 fn active(list: &NetworkList, i: u32) -> bool {
     i == LOCAL || ((1..LOCAL).contains(&i) && list.active & (1 << (i - 1)) != 0)
 }
-fn luid(list: &NetworkList, i: u32) -> u64 {
+pub(super) fn luid(list: &NetworkList, i: u32) -> u64 {
     if i == LOCAL {
         24u64 << 48
     } else {
@@ -109,12 +109,12 @@ fn name(list: &NetworkList, i: u32) -> [u8; 11] {
     }
     b
 }
-fn wide(out: &mut [u16], s: &[u8]) {
+pub(super) fn wide(out: &mut [u16], s: &[u8]) {
     for (a, b) in out.iter_mut().zip(s) {
         *a = (*b).into()
     }
 }
-fn each(list: &NetworkList) -> impl Iterator<Item = u32> + '_ {
+pub(super) fn each(list: &NetworkList) -> impl Iterator<Item = u32> + '_ {
     (1..=LOCAL).filter(|&i| active(list, i))
 }
 fn with_list(f: impl FnOnce(&NetworkList) -> u32) -> u32 {
@@ -132,6 +132,43 @@ unsafe fn from_luid(p: *const u64, f: impl FnOnce(&NetworkList, u32) -> u32) -> 
         Some(i) => f(list, i),
         None => 2,
     })
+}
+fn fill_row(list: &NetworkList, i: u32, r: &mut Row) {
+    r.luid = luid(list, i);
+    r.index = i;
+    r.guid = guid(list, i);
+    r.mtu = 1500;
+    r.admin = 1;
+    r.connection = 1;
+    let up = if i == LOCAL {
+        wide(&mut r.alias, b"Loopback");
+        wide(&mut r.description, b"Software Loopback Interface");
+        r.kind = 24;
+        r.media = 17;
+        r.access = 1;
+        true
+    } else {
+        let info = &list.slots[i as usize - 1];
+        let legacy = adapter(info, i);
+        wide(&mut r.alias, &legacy.name);
+        wide(&mut r.description, &legacy.description);
+        r.length = 6;
+        r.mac[..6].copy_from_slice(&info.mac);
+        r.permanent = r.mac;
+        r.kind = legacy.kind;
+        if r.kind == 71 {
+            r.media = 16; // NdisMediumNative802_11
+            r.physical = 9; // NdisPhysicalMediumNative802_11
+        }
+        r.access = 2;
+        r.flags = 5;
+        if info.link_up == 0 {
+            r.flags |= 16
+        }
+        info.link_up != 0
+    };
+    r.status = if up { 1 } else { 2 };
+    r.connect = r.status;
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn GetIfTable2(out: *mut *mut Table) -> u32 {
@@ -154,41 +191,7 @@ pub unsafe extern "system" fn GetIfTable2(out: *mut *mut Table) -> u32 {
             .cast::<Row>();
         for (slot, i) in each(list).enumerate() {
             let r = &mut *rows.add(slot);
-            r.luid = luid(list, i);
-            r.index = i;
-            r.guid = guid(list, i);
-            r.mtu = 1500;
-            r.admin = 1;
-            r.connection = 1;
-            let up = if i == LOCAL {
-                wide(&mut r.alias, b"Loopback");
-                wide(&mut r.description, b"Software Loopback Interface");
-                r.kind = 24;
-                r.media = 17;
-                r.access = 1;
-                true
-            } else {
-                let info = &list.slots[i as usize - 1];
-                let legacy = adapter(info, i);
-                wide(&mut r.alias, &legacy.name);
-                wide(&mut r.description, &legacy.description);
-                r.length = 6;
-                r.mac[..6].copy_from_slice(&info.mac);
-                r.permanent = r.mac;
-                r.kind = legacy.kind;
-                if r.kind == 71 {
-                    r.media = 16; // NdisMediumNative802_11
-                    r.physical = 9; // NdisPhysicalMediumNative802_11
-                }
-                r.access = 2;
-                r.flags = 5;
-                if info.link_up == 0 {
-                    r.flags |= 16
-                }
-                info.link_up != 0
-            };
-            r.status = if up { 1 } else { 2 };
-            r.connect = r.status;
+            fill_row(list, i, r);
         }
         out.write(table);
         0
@@ -354,4 +357,43 @@ pub unsafe extern "system" fn IpReleaseAddress(adapter: *const c_void) -> u32 {
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn IpRenewAddress(adapter: *const c_void) -> u32 {
     if adapter.is_null() { 87 } else { 50 }
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GetIfEntry2(row: *mut Row) -> u32 {
+    if row.is_null() {
+        return 87;
+    }
+    let key = unsafe { (&raw const (*row).luid).read() };
+    let index = if key == 0 { unsafe { (&raw const (*row).index).read() } } else { 0 };
+    if key == 0 && index == 0 {
+        return 87;
+    }
+    with_list(|list| {
+        let Some(i) = each(list).find(|&i| {
+            if key != 0 { luid(list, i) == key } else { i == index }
+        }) else {
+            return 2;
+        };
+        unsafe {
+            row.write_bytes(0, 1);
+            fill_row(list, i, &mut *row);
+        }
+        0
+    })
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn ConvertInterfaceGuidToLuid(id: *const Uuid, out: *mut u64) -> u32 {
+    if id.is_null() || out.is_null() {
+        return 87;
+    }
+    let id = unsafe { id.read_unaligned() };
+    with_list(|list| {
+        let Some(i) = each(list).find(|&i| guid(list, i) == id) else {
+            return 87;
+        };
+        unsafe { out.write_unaligned(luid(list, i)) };
+        0
+    })
 }

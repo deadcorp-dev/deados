@@ -13,7 +13,7 @@ pub use physical::{
     Error, Frame, FrameRun, MANAGED_BYTES, PAGE_BYTES, PagingSlot, PhysicalMemory, Range, SharedCommitment, SharedFrame, Statistics,
 };
 pub use pressure::{CachePressure, ImagePressure, PrivatePressure};
-pub use read_ahead::{Direction, PAGE_IN_BATCH, ReadAhead, StoredRun, speculative_budget};
+pub use read_ahead::{Direction, PAGE_IN_BATCH, ReadAhead, StoredRun, ZERO_FILL_BATCH, speculative_budget};
 pub use regions::{Region, RegionError, RegionKind, Regions};
 pub use space::{
     Access, AddressSpace, MAX_DYNAMIC_BYTES, ImagePatchStorage, MappingDemand, MetadataAllocation, MetadataPage, MetadataSource, PageInitializer,

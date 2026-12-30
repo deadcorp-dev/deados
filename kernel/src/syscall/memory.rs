@@ -143,6 +143,34 @@ fn allocate(world: &mut World, caller: usize, frame: &Context) -> Result<(), u32
     let (requested, bytes) = operands.capture(world, caller)?;
     let flags: u64 = world.arg(caller, frame, 4).map_err(|_| FAULT)?;
     let protection: u64 = world.arg(caller, frame, 5).map_err(|_| FAULT)?;
+    const MEM_RESET: u64 = 0x80000;
+    if flags & MEM_RESET != 0 {
+        if flags != MEM_RESET || bytes == 0 {
+            return Err(INVALID);
+        }
+        if slot != caller {
+            return Err(UNSUPPORTED);
+        }
+        // Validate the protection without applying it. Write-copy values
+        // are valid here even though private commits cannot use them.
+        if !matches!(protection, 8 | 0x80) {
+            protect(protection)?;
+        }
+        // Build 26100 selects only pages wholly inside the supplied range.
+        let base = requested.checked_next_multiple_of(4096).ok_or(INVALID)?;
+        let end = requested.checked_add(bytes).ok_or(INVALID)? & !4095;
+        let count = end.checked_sub(base).filter(|&n| n != 0).ok_or(CONFLICT)?;
+        if !world.task(slot).regions.containing(base, count).is_some_and(|r| r.private()) {
+            return Err(CONFLICT);
+        }
+        operands.check_width(base, count)?;
+        if operands.overlaps(base, count) {
+            return Err(UNSUPPORTED);
+        }
+        operands.prepare(world, caller)?;
+        world.edit_space(slot, |edit| edit.reset_private(base, count)).map_err(space_error)?;
+        return operands.publish(world, caller, base, count);
+    }
     const MEM_TOP_DOWN: u64 = 0x0010_0000;
     let top_down = flags & MEM_TOP_DOWN != 0;
     let flags = flags & !MEM_TOP_DOWN;
@@ -690,10 +718,15 @@ pub(crate) fn policy(world: &mut World, caller: usize, frame: &Context) -> Resul
     let slot = match op {
         0 | 5 => target(world, caller, frame.arg(0), 0x1000 | 0x400)?,
         1 => target(world, caller, frame.arg(0), 0x200)?,
-        2 => target(world, caller, frame.arg(0), 0x400)?,
+        2 | 6 => target(world, caller, frame.arg(0), 0x400)?,
         3 | 4 if frame.arg(0) == u64::MAX => caller,
         _ => return Err(INVALID),
     };
+    if op == 6 {
+        let reference = world.process_refs[slot].as_ref().ok_or(INVALID)?;
+        let process = world.processes.inspect(reference).map_err(|_| INVALID)?;
+        return Ok(u32::from(process.token().child_processes_blocked()));
+    }
     let task = world.task_mut(slot);
     match op {
         0 => return Ok(u32::from(task.memory_priority)),

@@ -155,7 +155,7 @@ fn perform(world: &mut World, slot: usize, address: u64, extra: u64) -> Result<(
     let packet: deados_abi::Spawn = world.read(slot, address).map_err(|_| 998u32)?;
     if packet.flags & !(0x400 | deados_abi::PRIORITY_CLASS_MASK) != 0
         || packet.inherit_all > 1
-        || packet.reserved2 != 0
+        || packet.child_policy > 1
         || packet.reserved3 != 0
     {
         return Err(87);
@@ -338,7 +338,15 @@ fn perform(world: &mut World, slot: usize, address: u64, extra: u64) -> Result<(
         environment: environment.units(),
     };
     let class = deados_kernel::process::PriorityClass::from_flags(packet.flags);
-    let information = world.spawn_image(resolved.node, native_path, input, Some(slot), class, &options)?;
+    let information = world.spawn_image(
+        resolved.node,
+        native_path,
+        input,
+        Some(slot),
+        class,
+        &options,
+        packet.child_policy != 0,
+    )?;
     match width {
         PointerWidth::Bits32 => world.write(
             slot,

@@ -1325,6 +1325,46 @@ mod tests {
         });
     }
     #[test]
+    fn client_dc_keeps_caller_selections_and_retires_with_either_process() {
+        session(|gui| {
+            let root = window(gui, 1, 0);
+            let child = gui
+                .create(
+                    1,
+                    Create {
+                        width: 20,
+                        height: 10,
+                        style: 0x40000000,
+                        parent: root as u64,
+                        ..Create::default()
+                    },
+                    &[],
+                )
+                .unwrap();
+            assert_eq!(gui.acquire_dc(2, child), Err(Error::Owner));
+            assert_eq!(gui.acquire_child_dc(2, 1, root), Err(Error::Owner));
+            assert_eq!(gui.acquire_child_dc(2, 3, child), Err(Error::Owner));
+            let own = gui.acquire_dc(1, child).unwrap();
+            let dc = gui.acquire_child_dc(2, 1, child).unwrap();
+            assert_eq!(gui.window_from_dc(2, dc), Ok(Some(child)));
+            assert_eq!(gui.release_dc(1, dc), Err(Error::Owner));
+            assert_eq!(gui.text_color(2, dc, 0x123456), Ok(0));
+            assert_eq!(gui.text_color(1, own, 0), Ok(0));
+            assert_eq!(gui.blit_row(2, dc, 0, 0, &[0x112233]), Ok(()));
+            assert_eq!(gui.publish_blit(2, dc), Ok(true));
+            assert_eq!(gui.pixel(1, own, (0, 0), None), Ok(0x332211));
+            assert_eq!(gui.pixel(2, dc, (20, 0), Some(0)), Err(Error::Geometry));
+            gui.remove_owner(2);
+            assert_eq!(gui.window_from_dc(2, dc), Err(Error::Handle));
+            assert_eq!(gui.window_from_dc(1, own), Ok(Some(child)));
+            let other = gui.acquire_child_dc(3, 1, child).unwrap();
+            gui.destroy(1, root).unwrap();
+            assert_eq!(gui.release_dc(3, other), Err(Error::Handle));
+            assert!(gui.contexts.iter().all(Option::is_none));
+        });
+    }
+
+    #[test]
     fn font_selected_in_two_contexts_retires_only_after_the_last_reference() {
         session(|gui| {
             let id = window(gui, 1, 0);
@@ -1532,6 +1572,25 @@ mod tests {
             gui.show_from(2, app, 6).unwrap();
             assert!(gui.set_foreground_window(2, app).unwrap());
             assert_eq!(gui.focus, control);
+        });
+    }
+    #[test]
+    fn raising_a_visible_window_preserves_focus_and_reports_only_changes() {
+        session(|gui| {
+            let app = window(gui, 1, 10);
+            let popup = window(gui, 2, 110);
+            gui.show(1, app, 5).unwrap();
+            assert!(gui.raise_visible(2, popup).is_err());
+            gui.show(2, popup, 4).unwrap();
+            assert!(!gui.raise_visible(2, popup).unwrap());
+            assert!(gui.raise_visible(1, app).unwrap());
+            assert!(gui.raise_visible(2, popup).unwrap());
+            assert_eq!(gui.enumerate_windows()[0], popup);
+            assert!(!gui.raise_visible(2, popup).unwrap());
+            assert!(gui.raise_visible(1, popup).is_err());
+            assert_eq!((gui.active, gui.focus), (app, app));
+            gui.destroy(2, popup).unwrap();
+            assert!(gui.raise_visible(2, popup).is_err());
         });
     }
     #[test]
@@ -4352,7 +4411,7 @@ impl<'a> Session<'a> {
         }
         let index = self.index(owner, id)?;
         for context in &mut self.contexts {
-            if context.is_some_and(|dc| dc.owner == owner && dc.window == id) {
+            if context.is_some_and(|dc| dc.window_owner == owner && dc.window == id) {
                 *context = None;
             }
         }

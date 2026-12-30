@@ -100,9 +100,12 @@ pub unsafe extern "system" fn GetTextMetricsW(
     let Some(f) = details(dc, 0) else {
         return error(6);
     };
-    unsafe {
-        metrics.write(metrics_for(&f));
+    let mut value = metrics_for(&f);
+    let font = unsafe { GetCurrentObject(dc, 6) };
+    if logical_font(font).is_some_and(|request| request.underline != 0) {
+        value.underlined = 0xff;
     }
+    unsafe { metrics.write(value) };
     1
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
@@ -956,4 +959,29 @@ pub unsafe extern "system" fn EnumFontFamiliesA(
         }
     }
     unsafe { enumerate_ansi(dc, &logical, callback, param) }
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn AddFontResourceExA(
+    path: *const u8,
+    flags: u32,
+    reserved: *mut c_void,
+) -> i32 {
+    match unsafe { crate::ansi::wide(path) } {
+        Ok(s) => unsafe { AddFontResourceExW(crate::ansi::optional(&s), flags, reserved) },
+        Err(code) => error(code),
+    }
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn AddFontResourceA(path: *const u8) -> i32 {
+    unsafe { AddFontResourceExA(path, 0, core::ptr::null_mut()) }
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn RemoveFontResourceA(path: *const u8) -> i32 {
+    match unsafe { crate::ansi::wide(path) } {
+        Ok(s) => unsafe {
+            glyphs::RemoveFontResourceExW(crate::ansi::optional(&s), 0, core::ptr::null_mut())
+        },
+        Err(code) => error(code),
+    }
 }

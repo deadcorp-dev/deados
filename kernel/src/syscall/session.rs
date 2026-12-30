@@ -9,6 +9,27 @@ use deados_abi as abi;
 use deados_kernel::memory::Access;
 
 fn tcp_service(world: &mut World, slot: usize, frame: &Context) -> Result<u64, u32> {
+    if frame.arg(0) == abi::TCP_SNAPSHOT {
+        let mut rows = [abi::TcpEndpoint::default(); abi::TCP_ENDPOINTS];
+        if frame.arg(2) != core::mem::size_of_val(&rows) as u64 {
+            return Err(10022);
+        }
+        let adapters = world
+            .devices
+            .networks
+            .iter()
+            .flatten()
+            .flat_map(|(_, port)| port.ip.client.endpoints());
+        let mut count = 0;
+        for endpoint in world.loopback.endpoints().chain(adapters) {
+            *rows.get_mut(count).ok_or(10055u32)? = endpoint;
+            count += 1;
+        }
+        world
+            .write(slot, frame.arg(1), &rows)
+            .map_err(|_| 10014u32)?;
+        return Ok(count as u64);
+    }
     let owner = world.pids[slot];
     let now = world.clock.milliseconds();
     let token = frame.arg(1) as u32;
@@ -84,6 +105,15 @@ fn tcp_service(world: &mut World, slot: usize, frame: &Context) -> Result<u64, u
                 }
             }
             Ok(bytes as u64)
+        }
+        abi::TCP_KEEPALIVE => {
+            let timing = match frame.arg(2) {
+                0 => None,
+                1 => Some((7_200_000, 1_000)),
+                2 => Some((frame.arg(3) as u32, (frame.arg(3) >> 32) as u32)),
+                _ => return Err(10022),
+            };
+            stack.set_keepalive(now, owner, token, timing).map(|_| 0)
         }
         abi::TCP_SHUTDOWN => stack.shutdown(now, owner, token).map(|_| 0),
         abi::TCP_CLOSE => stack.close_stream(now, owner, token).map(|_| 0),
@@ -955,18 +985,6 @@ fn service_call(world: &mut World, mut frame: Context) {
                     world.set_result(u64::from(result.err().unwrap_or(0)));
                 }
             }
-            2 => {
-                let status = world
-                    .thread_status(slot, frame.arg(1))
-                    .and_then(|status| {
-                        world
-                            .write(slot, frame.arg(2), &status)
-                            .map_err(|_| 0xc0000005u32)
-                    })
-                    .err()
-                    .unwrap_or(0);
-                world.set_result(u64::from(status));
-            }
             3 => {
                 let task = world.scheduler.current_context_mut().unwrap();
                 task.registers.set_result(u64::from(task.error_mode));
@@ -1018,7 +1036,7 @@ fn service_call(world: &mut World, mut frame: Context) {
                 world.set_result(u64::from(status));
             }
             13 => world.wait_for_loader(slot),
-            17..=30 | 32 => {
+            2 | 17..=30 | 32 => {
                 let value = world
                     .thread_information(
                         slot,

@@ -272,3 +272,9 @@ pub unsafe extern "system" fn SetThreadIdealProcessor(thread: Handle, index: u32
     }
     u32::MAX
 }
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn SetThreadContext(_thread: Handle, _context: *const u8) -> i32 {
+    // Saved contexts are read-only.
+    fail(50)
+}

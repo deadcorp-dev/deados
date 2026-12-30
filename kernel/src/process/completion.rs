@@ -52,6 +52,7 @@ impl Port {
 }
 struct Binding {
     id: u64,
+    socket: Option<(usize, u64)>,
     port: Option<Reference>,
     key: u64,
     modes: u32,
@@ -80,6 +81,13 @@ impl Manager {
             files: [const { None }; 128],
             pending: [const { None }; 64],
         }
+    }
+    fn socket_id(&self, slot: usize, socket: u64) -> Option<u64> {
+        self.files
+            .iter()
+            .flatten()
+            .find(|f| f.socket == Some((slot, socket)))
+            .map(|f| f.id)
     }
     fn binding(&self, id: u64) -> Result<&Binding, u32> {
         self.files
@@ -136,6 +144,7 @@ impl World {
             .ok_or(FULL)?;
         *entry = Some(Binding {
             id,
+            socket: None,
             port: None,
             key: 0,
             modes: 0,
@@ -158,6 +167,14 @@ impl World {
     }
     pub(super) fn cancel_slot_io(&mut self, slot: usize) {
         self.cancel_requests(|op| op.slot == slot);
+        // A process can exit without calling closesocket or WSACleanup.
+        for i in 0..self.completions.files.len() {
+            if let Some(binding) = &self.completions.files[i]
+                && binding.socket.is_some_and(|(owner, _)| owner == slot)
+            {
+                self.io_retire(binding.id);
+            }
+        }
     }
     fn cancel_requests(&mut self, mut filter: impl FnMut(&Operation) -> bool) -> bool {
         let mut found = false;
@@ -446,7 +463,41 @@ impl World {
         if op == 0 {
             return self.open_port(slot);
         }
-        if matches!(op, 1..=3) {
+        if (abi::COMPLETION_SOCKET_BEGIN..=abi::COMPLETION_SOCKET_CLOSE).contains(&op) {
+            // The caller supplies only its local endpoint identity. It
+            // cannot finish an unrelated file request or another slot's I/O.
+            let id = self.completions.socket_id(slot, h).ok_or(BAD)?;
+            match op {
+                abi::COMPLETION_SOCKET_BEGIN => {
+                    if extra & !3 != 0 {
+                        return Err(INVALID);
+                    }
+                    self.completions.binding_mut(id)?.modes |= extra as u32;
+                    self.io_begin(slot, id, arg, false, 0)?;
+                }
+                abi::COMPLETION_SOCKET_CLOSE => self.io_retire(id),
+                abi::COMPLETION_SOCKET_INLINE | abi::COMPLETION_SOCKET_FINISH => {
+                    let i = self
+                        .completions
+                        .pending
+                        .iter()
+                        .position(|v| {
+                            v.as_ref()
+                                .is_some_and(|p| p.slot == slot && p.id == id && p.ov == arg)
+                        })
+                        .ok_or(MISSING)?;
+                    let status = (extra >> 32) as u32;
+                    if op == abi::COMPLETION_SOCKET_INLINE {
+                        self.io_immediate(i, status, extra as u32);
+                    } else {
+                        self.io_finish(i, status, extra as u32);
+                    }
+                }
+                _ => return Err(INVALID),
+            }
+            return Ok(0);
+        }
+        if matches!(op, 1..=3 | abi::COMPLETION_SOCKET_BIND) {
             let id = if op == 1 {
                 Some(self.io_id(slot, arg)?)
             } else {
@@ -471,6 +522,24 @@ impl World {
                 }
                 b.port = Some(self.ports.retain(r).map_err(|_| FULL)?);
                 b.key = extra;
+            } else if op == abi::COMPLETION_SOCKET_BIND {
+                if arg == 0 || self.completions.socket_id(slot, arg).is_some() {
+                    return Err(INVALID);
+                }
+                let id = deados_kernel::io::FileDescription::next_io_id().map_err(|_| FULL)?;
+                let entry = self
+                    .completions
+                    .files
+                    .iter_mut()
+                    .find(|f| f.is_none())
+                    .ok_or(FULL)?;
+                *entry = Some(Binding {
+                    socket: Some((slot, arg)),
+                    id,
+                    port: Some(self.ports.retain(r).map_err(|_| FULL)?),
+                    key: extra,
+                    modes: 0,
+                });
             } else if op == 2 {
                 let mut packet = self.read::<[u64; 4]>(slot, arg).map_err(|_| FAULT)?;
                 packet[3] = 0;

@@ -14,9 +14,9 @@ pub unsafe extern "system" fn CreateEventExW(
     flags: u32,
     access: u32,
 ) -> Handle {
-    if !unsafe { attributes_allowed(attributes) } {
+    let Some(descriptor) = (unsafe { creation_descriptor(attributes) }) else {
         return 0;
-    }
+    };
     if flags & !3 != 0 {
         invalid();
         return 0;
@@ -30,6 +30,7 @@ pub unsafe extern "system" fn CreateEventExW(
             name,
             false,
             Some(access),
+            descriptor,
         )
     }
 }
@@ -42,14 +43,14 @@ pub unsafe extern "system" fn CreateSemaphoreExW(
     flags: u32,
     access: u32,
 ) -> Handle {
-    if !unsafe { attributes_allowed(attributes) } {
+    let Some(descriptor) = (unsafe { creation_descriptor(attributes) }) else {
         return 0;
-    }
+    };
     if flags != 0 || initial < 0 || maximum <= 0 || initial > maximum {
         invalid();
         return 0;
     }
-    unsafe { create(2, 0, initial, maximum, name, false, Some(access)) }
+    unsafe { create(2, 0, initial, maximum, name, false, Some(access), descriptor) }
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn SwitchToThread() -> i32 {
@@ -166,9 +167,9 @@ pub unsafe extern "system" fn InitOnceComplete(
 pub unsafe extern "system" fn CreateWaitableTimerExW(
     attributes: *const c_void, name: *const u16, flags: u32, access: u32,
 ) -> Handle {
-    if !unsafe { attributes_allowed(attributes) } {
+    let Some(descriptor) = (unsafe { creation_descriptor(attributes) }) else {
         return 0;
-    }
+    };
     if flags & !3 != 0 {
         invalid();
         return 0;
@@ -178,7 +179,7 @@ pub unsafe extern "system" fn CreateWaitableTimerExW(
         unsafe { SetLastError(50) };
         return 0;
     }
-    unsafe { create(3, flags, 0, 0, name, false, Some(access)) }
+    unsafe { create(3, flags, 0, 0, name, false, Some(access), descriptor) }
 }
 
 // Snapshot the wake generation before unlocking. A concurrent wake is

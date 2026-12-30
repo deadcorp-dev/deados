@@ -630,6 +630,7 @@ pub(crate) unsafe fn destroy(window: Handle, created: bool) -> i32 {
         unsafe { SetLastError(1400) };
         return 0;
     };
+    unsafe { change_window(window, |w| w.hidden_active = None) };
     // The parent's WM_DESTROY runs while its children still exist; the final
     // nonclient callback runs only after every child has been destroyed.
     if created {

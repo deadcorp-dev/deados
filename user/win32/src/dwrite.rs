@@ -95,6 +95,7 @@ unsafe extern "system" fn query(this: This, iid: *const Guid, out: Out) -> i32 {
         if *iid != UNKNOWN
             && *iid != supported
             && !(supported == FACTORY && matches!(*iid, FACTORY1 | FACTORY2 | FACTORY3))
+            && !(supported == files::LOADER && *iid == files::LOCAL_LOADER)
             && !(supported == fonts::COLLECTION && *iid == fonts::COLLECTION1)
             && !(supported == fonts::FAMILY && matches!(*iid, fonts::LIST | fonts::FAMILY1))
         {

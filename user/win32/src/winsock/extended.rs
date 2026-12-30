@@ -177,7 +177,7 @@ pub unsafe extern "system" fn WSASendTo(
                 done,
                 flags,
                 ov.cast(),
-                Action::Send(target),
+                Action::Send(target, 0),
             )
         };
     }
@@ -334,6 +334,38 @@ pub unsafe extern "system" fn WSAIoctl(
     if code == 0xc8000006 {
         return unsafe { extensions::lookup(id, input, input_len, out, out_len, done) };
     }
+    if code == 0x9800_0004 {
+        // SIO_KEEPALIVE_VALS takes three ULONGs on both ABIs.
+        return call(-1, |net| {
+            let socket = net.get_mut(id)?;
+            if socket.kind != TCP || input.is_null() || input_len < 12 {
+                unsafe { done.write(0) };
+                return Err(if socket.kind != TCP {
+                    UNSUPPORTED
+                } else {
+                    FAULT
+                });
+            }
+            let [on, idle_ms, interval_ms] = unsafe { input.cast::<[u32; 3]>().read_unaligned() };
+            unsafe { done.write(0) };
+            // Build 26100 enables only for 1. Disabling preserves both
+            // timers for a subsequent SO_KEEPALIVE enable.
+            let value = if on == 1 {
+                KeepAlive {
+                    enabled: true,
+                    idle_ms,
+                    interval_ms,
+                }
+            } else {
+                KeepAlive {
+                    enabled: false,
+                    ..socket.keepalive
+                }
+            };
+            socket.set_keepalive(value)?;
+            Ok(0)
+        });
+    }
     let (arg, n) = match code {
         0x8004667e if input_len >= 4 => (input.cast_mut(), 0),
         0x4004667f if out_len >= 4 => (out, 4),
@@ -352,7 +384,9 @@ pub unsafe extern "system" fn WSAIoctl(
 const PENDING: usize = 0x103;
 enum Action {
     Accept(usize, u32),
-    Send(Option<SockAddrIn>),
+    // Keep the accepted prefix across partial stream writes. UDP still
+    // submits the entire vector as a single datagram.
+    Send(Option<SockAddrIn>, usize),
     Receive(*mut SockAddrIn, *mut i32),
 }
 pub(super) struct Transfer {
@@ -362,20 +396,83 @@ pub(super) struct Transfer {
     descriptors: Vec<Buffer>,
     bytes: Vec<u8>,
     ov: *mut Overlapped,
-    event: Handle,
+    delivery: Delivery,
 }
 impl Transfer {
     pub(super) fn uses(&self, ov: *mut Overlapped) -> bool {
         self.ov == ov
     }
 }
-impl Drop for Transfer {
-    fn drop(&mut self) {
+pub(super) enum Delivery {
+    Event(Handle),
+    Port(usize),
+}
+
+impl Delivery {
+    pub(super) unsafe fn begin(socket: &Endpoint, ov: *mut Overlapped) -> Result<Self> {
+        if let Some(port) = &socket.port {
+            // Reserve before performing any network I/O. The kernel also
+            // captures hEvent and handles low-bit suppression in this path.
+            completion::call(
+                deados_abi::COMPLETION_SOCKET_BEGIN,
+                port.0,
+                ov as u64,
+                u64::from(socket.completion_modes),
+            )?;
+            Ok(Self::Port(port.0))
+        } else {
+            unsafe { event_for(ov).map(Self::Event) }
+        }
+    }
+
+    pub(super) unsafe fn finish(&self, ov: *mut Overlapped, result: Result<i32>, inline: bool) {
+        let bytes = result.unwrap_or(0) as u32;
+        unsafe { self.publish(ov, result.err(), bytes, inline) };
+    }
+
+    unsafe fn publish(&self, ov: *mut Overlapped, error: Option<u32>, bytes: u32, inline: bool) {
+        let status: u32 = match error {
+            None => 0,
+            Some(995) => 0xc0000120,
+            Some(1236) => 0xc0000241,
+            Some(10040) => 0x80000005,
+            Some(_) => 0xc0000001,
+        };
+        // Finish the provider fields before publishing the status or
+        // waking another thread. Never touch the request after publication.
         unsafe {
-            CloseHandle(self.event);
+            (*ov).offset = 0;
+            (*ov).offset_high = error.unwrap_or(0);
+        }
+        match *self {
+            Self::Port(id) => {
+                let op = if inline {
+                    deados_abi::COMPLETION_SOCKET_INLINE
+                } else {
+                    deados_abi::COMPLETION_SOCKET_FINISH
+                };
+                let value = (u64::from(status) << 32) | u64::from(bytes);
+                let _ = completion::call(op, id, ov as u64, value);
+            }
+            Self::Event(event) if !inline || error.is_none() => unsafe {
+                (*ov).internal_high = bytes as usize;
+                AtomicUsize::from_ptr(&raw mut (*ov).internal)
+                    .store(status as usize, Ordering::Release);
+                SetEvent(event);
+            },
+            _ => {}
         }
     }
 }
+
+impl Drop for Delivery {
+    fn drop(&mut self) {
+        if let Self::Event(event) = *self {
+            unsafe { CloseHandle(event) };
+        }
+    }
+}
+
 pub(super) unsafe fn event_for(ov: *mut Overlapped) -> Result<Handle> {
     let event = unsafe { (*ov).event as usize } & !1;
     if event == 0 {
@@ -397,21 +494,29 @@ impl Transfer {
             return Err(995);
         }
         let len = self.bytes.len() as i32;
-        match &self.action {
+        match &mut self.action {
             Action::Accept(target, local) => unsafe {
                 accept_into(n, self.id, *target, self.descriptors[0], *local)
             },
-            Action::Send(target) => unsafe {
-                sendto_once(
-                    n,
-                    self.id,
-                    self.bytes.as_ptr(),
-                    len,
-                    self.flags,
-                    target.as_ref().map_or(ptr::null(), ptr::from_ref),
-                    16,
-                )
-            },
+            Action::Send(target, sent) => {
+                let remaining = &self.bytes[*sent..];
+                let count = unsafe {
+                    sendto_once(
+                        n,
+                        self.id,
+                        remaining.as_ptr(),
+                        remaining.len() as i32,
+                        self.flags,
+                        target.as_ref().map_or(ptr::null(), ptr::from_ref),
+                        16,
+                    )?
+                };
+                *sent += count as usize;
+                if *sent < self.bytes.len() {
+                    return Err(AGAIN);
+                }
+                Ok(len)
+            }
             Action::Receive(from, size) => {
                 let result = unsafe {
                     recvfrom_once(
@@ -443,21 +548,37 @@ impl Transfer {
             }
         }
     }
-    fn finish(&self, result: Result<i32>) {
-        unsafe {
-            (*self.ov).internal_high = result.unwrap_or(0) as usize;
-            (*self.ov).offset = 0;
-            let status = match result {
-                Ok(_) => 0,
-                Err(995) => 0xc0000120,
-                Err(10040) => 0x80000005,
-                Err(_) => 0xc0000001,
-            };
-            (*self.ov).offset_high = result.err().unwrap_or(0);
-            AtomicUsize::from_ptr(&raw mut (*self.ov).internal).store(status, Ordering::Release);
-            SetEvent(self.event);
+}
+pub(super) fn cancel(net: &mut Net, socket: Option<usize>) {
+    let closing_stream = socket
+        .and_then(|id| net.get(id).ok())
+        .is_some_and(|s| s.kind == TCP && !net.aliases.iter().any(|&(_, origin)| origin == s.id));
+    net.transfers.retain(|t| {
+        if socket.is_some_and(|id| {
+            t.id != id && !matches!(t.action, Action::Accept(target, _) if target == id)
+        }) {
+            return true;
         }
-    }
+        // On final close a partly consumed stream send reports the prefix
+        // already accepted by the transport, even though the operation failed.
+        if closing_stream
+            && let Action::Send(_, sent) = t.action
+            && sent != 0
+        {
+            unsafe { t.delivery.publish(t.ov, Some(1236), sent as u32, false) };
+        } else {
+            unsafe { t.delivery.finish(t.ov, Err(995), false) };
+        }
+        false
+    });
+}
+
+// Socket aliases share the order of the underlying byte stream. A later
+// send must not use newly available space before an earlier send does.
+pub(super) fn queued_send(net: &Net, pending: &[Transfer], endpoint: usize) -> bool {
+    pending.iter().any(|t| {
+        matches!(t.action, Action::Send(..)) && net.get(t.id).is_ok_and(|s| s.id == endpoint)
+    })
 }
 
 // Sending a packet can finish a receive, which can make a blocked send
@@ -466,14 +587,26 @@ pub(super) fn progress(net: &mut Net) {
     while !net.transfers.is_empty() {
         let mut pending = core::mem::take(&mut net.transfers);
         let before = pending.len();
-        pending.retain_mut(|t| {
+        let mut i = 0;
+        while i < pending.len() {
+            let (earlier, rest) = pending.split_at_mut(i);
+            let t = &mut rest[0];
+            if matches!(t.action, Action::Send(..))
+                && net
+                    .get(t.id)
+                    .is_ok_and(|s| s.kind == TCP && queued_send(net, earlier, s.id))
+            {
+                i += 1;
+                continue;
+            }
             let result = t.poll(net);
             if result == Err(AGAIN) {
-                return true;
+                i += 1;
+                continue;
             }
-            t.finish(result);
-            false
-        });
+            unsafe { t.delivery.finish(t.ov, result, false) };
+            pending.remove(i);
+        }
         net.transfers = pending;
         if before == net.transfers.len() {
             break;
@@ -506,7 +639,12 @@ unsafe fn submit(
         let mut descriptors = Vec::new();
         bytes.try_reserve_exact(len).map_err(|_| 10055u32)?;
         match action {
-            Action::Send(_) => {
+            Action::Send(..) => {
+                // Once the first bytes are accepted we need a worker to
+                // finish the rest, even if the submitting thread goes idle.
+                if len != 0 && net.get(id)?.stream.is_some() {
+                    transport::monitor(net)?;
+                }
                 for b in bufs {
                     if b.length != 0 {
                         bytes.extend_from_slice(slice::from_raw_parts(b.data, b.length as usize))
@@ -539,24 +677,32 @@ unsafe fn submit(
             descriptors,
             bytes,
             ov,
-            event: event_for(ov)?,
+            delivery: Delivery::begin(net.get(id)?, ov)?,
         };
-        match t.poll(net) {
+        match initial_result(t.poll(net)) {
             Err(AGAIN) => {
-                if net.get(id)?.stream.is_some() {
-                    transport::monitor(net)?;
+                if net.get(id).is_ok_and(|s| s.stream.is_some())
+                    && let Err(e) = transport::monitor(net)
+                {
+                    t.delivery.finish(ov, Err(e), true);
+                    return Err(e);
                 }
-                (*ov).internal = PENDING;
-                (*ov).internal_high = 0;
+                if matches!(t.delivery, Delivery::Event(_)) {
+                    (*ov).internal = PENDING;
+                    (*ov).internal_high = 0;
+                }
                 net.transfers.push(t);
                 Err(997)
             }
-            Err(e) => Err(e),
+            Err(e) => {
+                t.delivery.finish(ov, Err(e), true);
+                Err(e)
+            }
             Ok(n) => {
                 if !done.is_null() {
                     done.write(n as u32)
                 }
-                t.finish(Ok(n));
+                t.delivery.finish(ov, Ok(n), true);
                 progress(net);
                 Ok(0)
             }
@@ -581,7 +727,14 @@ pub unsafe extern "system" fn WSAGetOverlappedResult(
     unsafe {
         let status = AtomicUsize::from_ptr(&raw mut (*ov).internal);
         if status.load(Ordering::Acquire) == PENDING && wait != 0 {
-            if WaitForSingleObject((*ov).event as usize & !1, u32::MAX) != 0 {
+            let event = (*ov).event as usize & !1;
+            if event == 0 {
+                // There may be multiple transfers on a port-bound socket.
+                // Do not dequeue a packet belonging to another waiter.
+                while status.load(Ordering::Acquire) == PENDING {
+                    Sleep(1);
+                }
+            } else if WaitForSingleObject(event, u32::MAX) != 0 {
                 return 0;
             }
         }

@@ -59,7 +59,7 @@ pub unsafe extern "system" fn CheckRemoteDebuggerPresent(h: Handle, out: *mut i3
 }
 
 #[repr(C)]
-pub struct ModuleEntry {
+pub struct ModuleEntry<T = u16> {
     size: u32,
     id: u32,
     pid: u32,
@@ -68,8 +68,8 @@ pub struct ModuleEntry {
     base: usize,
     bytes: u32,
     module: Handle,
-    name: [u16; 256],
-    path: [u16; 260],
+    name: [T; 256],
+    path: [T; 260],
 }
 #[repr(C)]
 pub struct ModuleInfo {
@@ -80,6 +80,9 @@ pub struct ModuleInfo {
 const _: () = {
     assert!(size_of::<ModuleInfo>() == size_of::<usize>() * 3);
     assert!(offset_of!(ModuleInfo, entry) == size_of::<usize>() * 2);
+    assert!(offset_of!(ModuleEntry<u8>, name) == offset_of!(ModuleEntry, name));
+    assert!(offset_of!(ModuleEntry<u8>, path) == offset_of!(ModuleEntry, name) + 256);
+    assert!(size_of::<ModuleEntry<u8>>() == if cfg!(target_pointer_width = "64") { 568 } else { 548 });
     assert!(
         offset_of!(ModuleEntry, name)
             == if cfg!(target_pointer_width = "64") {
@@ -112,11 +115,35 @@ pub(crate) fn image(op: u64, h: u64, base: Handle) -> Result<ModuleSnapshotEntry
 fn path(m: &ModuleSnapshotEntry) -> &[u16] {
     &m.path[..m.path.iter().position(|v| *v == 0).unwrap_or(m.path.len())]
 }
-unsafe fn enumerate(op: u64, h: Handle, out: *mut ModuleEntry) -> i32 {
+fn wide_field(text: &[u16], field: &mut [u16]) {
+    let n = text.len().min(field.len() - 1);
+    field[..n].copy_from_slice(&text[..n]);
+}
+
+fn ansi_field(text: &[u16], field: &mut [u8]) {
+    let capacity = field.len() - 1;
+    for (byte, ch) in field[..capacity].iter_mut().zip(char::decode_utf16(text.iter().copied())) {
+        *byte = ch.map_or(b'?', crate::nls::codepage::encode_scalar);
+    }
+}
+
+unsafe fn enumerate<T: Copy + Default>(
+    op: u64,
+    h: Handle,
+    out: *mut ModuleEntry<T>,
+    copy: fn(&[u16], &mut [T]),
+) -> i32 {
     if out.is_null() {
         return fail(87);
     }
-    if unsafe { (*out).size } < size_of::<ModuleEntry>() as u32 {
+    let size = unsafe { (*out).size };
+    // On NT build 26100 ANSI callers may supply a larger record. Reject
+    // short records before advancing the shared snapshot cursor.
+    if size_of::<T>() == 1 {
+        if size < size_of::<ModuleEntry<u8>>() as u32 {
+            return fail(if op == 6 { 87 } else { 13 });
+        }
+    } else if size != size_of::<ModuleEntry>() as u32 {
         return fail(24);
     }
     let m = match image(op, h as u64, 0) {
@@ -124,7 +151,7 @@ unsafe fn enumerate(op: u64, h: Handle, out: *mut ModuleEntry) -> i32 {
         Err(e) => return fail(e),
     };
     let mut v = ModuleEntry {
-        size: size_of::<ModuleEntry>() as u32,
+        size,
         id: 1,
         pid: m.pid,
         // The Windows 26100 startup image reports a pinned count.
@@ -133,25 +160,33 @@ unsafe fn enumerate(op: u64, h: Handle, out: *mut ModuleEntry) -> i32 {
         base: m.base as usize,
         bytes: m.bytes,
         module: m.base as usize,
-        name: [0; 256],
-        path: [0; 260],
+        name: [T::default(); 256],
+        path: [T::default(); 260],
     };
     let full = path(&m);
     let name = full.rsplit(|c| *c == 92).next().unwrap_or_default();
-    let n = name.len().min(255);
-    v.name[..n].copy_from_slice(&name[..n]);
-    let n = full.len().min(259);
-    v.path[..n].copy_from_slice(&full[..n]);
+    copy(name, &mut v.name);
+    copy(full, &mut v.path);
     unsafe { out.write(v) };
     1
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn Module32FirstW(h: Handle, out: *mut ModuleEntry) -> i32 {
-    unsafe { enumerate(6, h, out) }
+    unsafe { enumerate(6, h, out, wide_field) }
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn Module32NextW(h: Handle, out: *mut ModuleEntry) -> i32 {
-    unsafe { enumerate(7, h, out) }
+    unsafe { enumerate(7, h, out, wide_field) }
+}
+
+// TlHelp32.h uses unsuffixed names for the single-byte entry points.
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn Module32First(h: Handle, out: *mut ModuleEntry<u8>) -> i32 {
+    unsafe { enumerate(6, h, out, ansi_field) }
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn Module32Next(h: Handle, out: *mut ModuleEntry<u8>) -> i32 {
+    unsafe { enumerate(7, h, out, ansi_field) }
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn EnumProcessModules(
@@ -489,6 +524,26 @@ pub unsafe extern "system" fn K32GetProcessImageFileNameW(
     } else {
         size
     }
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn K32GetModuleFileNameExA(
+    h: Handle,
+    base: Handle,
+    out: *mut u8,
+    count: u32,
+) -> u32 {
+    unsafe { GetModuleFileNameExA(h, base, out, count) }
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn K32GetModuleBaseNameA(
+    h: Handle,
+    base: Handle,
+    out: *mut u8,
+    count: u32,
+) -> u32 {
+    unsafe { GetModuleBaseNameA(h, base, out, count) }
 }
 
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]

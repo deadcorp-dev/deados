@@ -488,12 +488,15 @@ impl World {
         } else {
             let previous = self.scheduler.resume(tid);
             if previous == Ok(1) {
-                if let Some(child) = self.threads.iter().position(|id| *id == Some(tid)) {
+                if let Some(child) = self.threads.iter().position(|id| *id == Some(tid))
+                    && self.task(child).startup_suspended
+                {
                     let runtime = self.task_mut(child);
                     runtime.startup_suspended = false;
                     // The reservation remains owned by the child.
                     runtime.startup_data = None;
                     runtime.startup_reservation = None;
+                    self.check_startup_imports(child);
                 }
             }
             previous
@@ -713,32 +716,5 @@ impl World {
             _ => return Err(INVALID),
         }
         Ok(0)
-    }
-
-    pub(crate) fn thread_status(&self, slot: usize, handle: u64) -> Result<u32, u32> {
-        if handle == u64::MAX - 1 {
-            return Ok(259);
-        }
-        let handle = u32::try_from(handle).map_err(|_| 0xc0000008u32)?;
-        let process = self
-            .processes
-            .inspect(self.process_refs[slot].as_ref().unwrap())
-            .unwrap();
-        // THREAD_QUERY_LIMITED_INFORMATION
-        let reference = process
-            .handles()
-            .reference(Handle::from_raw(handle), 0x800)
-            .map_err(|error| {
-                if error == deados_kernel::objects::Error::AccessDenied {
-                    0xc0000022u32
-                } else {
-                    0xc0000008u32
-                }
-            })?;
-        let thread = self
-            .thread_objects
-            .inspect(reference)
-            .map_err(|_| 0xc0000024u32)?;
-        Ok(thread.exit.map_or(259, |status| status as u32))
     }
 }

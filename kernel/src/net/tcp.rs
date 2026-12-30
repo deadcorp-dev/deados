@@ -13,6 +13,26 @@ const RECEIVE_MSS: u16 = (FRAME_BYTES - 14 - 20 - 20) as u16;
 pub const MSS: usize = 536;
 const WINDOW: usize = 4096;
 
+// The probe timer is independent of retransmission
+// for application data, SYN and FIN. All deadlines use monotonic milliseconds.
+struct KeepAlive {
+    next: u64,
+    idle_ms: u32,
+    interval_ms: u32,
+    probes: u8,
+}
+
+impl KeepAlive {
+    fn idle(now: u64, idle_ms: u32, interval_ms: u32) -> Self {
+        Self {
+            next: now.saturating_add(u64::from(idle_ms)),
+            idle_ms,
+            interval_ms,
+            probes: 0,
+        }
+    }
+}
+
 pub(super) struct Stream {
     owner: u32,
     token: u32,
@@ -33,6 +53,7 @@ pub(super) struct Stream {
     retry: u64,
     attempts: u8,
     deadline: u64,
+    keepalive: Option<KeepAlive>,
     error: u32,
     out: [u8; MSS],
     sent: usize,
@@ -58,6 +79,13 @@ impl Stream {
         self.route.learn(ip, mac);
     }
 
+    fn restart_keepalive(&mut self, now: u64) {
+        if let Some(timer) = &mut self.keepalive {
+            timer.next = now.saturating_add(u64::from(timer.idle_ms));
+            timer.probes = 0;
+        }
+    }
+
     fn sending_fin(&self) -> bool {
         !self.syn && self.shutdown && self.sent == 0 && !self.finished
     }
@@ -81,13 +109,26 @@ impl Stream {
             return self.route.resolve(now, mac, c.address, out);
         }
         let send = pending && now >= self.retry;
-        if !self.ack && !send {
-            return None;
+        let probe = !self.ack && !send;
+        if probe {
+            let timer = self.keepalive.as_mut()?;
+            if pending || self.shutdown || self.eof || now < timer.next {
+                return None;
+            }
+            if timer.probes == 10 {
+                self.error = 10052; // WSAENETRESET for outstanding operations.
+                return None;
+            }
+            timer.probes += 1;
+            timer.next = now.saturating_add(u64::from(timer.interval_ms));
         }
         let mut segment = [0; 20 + MSS];
         segment[..2].copy_from_slice(&self.local.to_be_bytes());
         segment[2..4].copy_from_slice(&self.port.to_be_bytes());
-        let seq = if send {
+        let seq = if probe {
+            // RFC 9293 section 3.8.4. No payload and no sequence space consumed.
+            self.seq.wrapping_sub(1)
+        } else if send {
             self.seq
         } else {
             self.seq.wrapping_add(
@@ -192,6 +233,7 @@ impl Stream {
                 }
                 opts = &opts[len..];
             }
+            self.restart_keepalive(now);
             self.mss = mss;
             self.next = seq.wrapping_add(1);
             self.seq = ack;
@@ -222,6 +264,7 @@ impl Stream {
             self.ack = true;
             return;
         }
+        self.restart_keepalive(now);
         self.peer_window = window;
         if acknowledged != 0 {
             self.seq = ack;
@@ -255,6 +298,38 @@ impl Stream {
 }
 
 impl Client {
+    pub fn endpoints(&self) -> impl Iterator<Item = deados_abi::TcpEndpoint> + '_ {
+        let address = self.config().map(|(config, _)| config.address);
+        self.transport
+            .streams
+            .iter()
+            .flatten()
+            .filter_map(move |s| {
+                if s.error != 0 || (s.finished && s.eof) {
+                    return None;
+                }
+                let state = if s.syn {
+                    3 // SYN_SENT
+                } else if s.finished {
+                    7 // FIN_WAIT_2
+                } else if s.sending_fin() {
+                    if s.eof { 10 } else { 6 } // LAST_ACK or FIN_WAIT_1
+                } else if s.eof {
+                    8 // CLOSE_WAIT
+                } else {
+                    5 // ESTABLISHED
+                };
+                Some(deados_abi::TcpEndpoint {
+                    local: address?,
+                    remote: s.peer,
+                    local_port: s.local,
+                    remote_port: s.port,
+                    owner: s.owner,
+                    state,
+                })
+            })
+    }
+
     pub fn port_in_use(&self, port: u16) -> bool {
         self.transport.streams.iter().flatten().any(|s| s.local == port)
     }
@@ -323,6 +398,7 @@ impl Client {
             retry: 0,
             attempts: 0,
             deadline: now.saturating_add(15000),
+            keepalive: None,
             error: 0,
             out: [0; MSS],
             sent: 0,
@@ -347,6 +423,21 @@ impl Client {
             .flatten()
             .find(|s| s.owned(owner) && s.token == token)
             .ok_or(10057)
+    }
+
+    pub fn set_keepalive(
+        &mut self,
+        now: u64,
+        owner: u32,
+        token: u32,
+        timing: Option<(u32, u32)>,
+    ) -> Result<(), u32> {
+        let stream = self.stream(owner, token)?;
+        if stream.error != 0 {
+            return Err(stream.error);
+        }
+        stream.keepalive = timing.map(|(idle, interval)| KeepAlive::idle(now, idle, interval));
+        Ok(())
     }
 
     pub fn stream_status(&mut self, owner: u32, token: u32) -> Result<(usize, bool, bool), u32> {

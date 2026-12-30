@@ -85,6 +85,8 @@ struct Table {
     entries: [Entry; CAP],
     paths: [[u16; 513]; CAP],
     bases: [u64; CAP],
+    snapshots: [UnloadEvent; CAP],
+    sequence: u32,
 }
 static mut TABLE: Table = unsafe { core::mem::zeroed() };
 static mut LOCK: SrwLock = SrwLock { ptr: 0 };
@@ -143,8 +145,19 @@ impl Table {
         }
         // Keep addresses stable across removals, even when the kernel compacts
         // catalog indices. Reuse a record only once its module has disappeared.
-        for b in &mut self.bases {
-            if !order.contains(b) {
+        for (i, b) in self.bases.iter_mut().enumerate() {
+            if *b != 0 && !order.contains(b) {
+                let mut event = self.snapshots[i];
+                event.sequence = self.sequence;
+                let index = self.sequence as usize % TRACE_CAPACITY;
+                // Only write through the private storage address. The public
+                // trace descriptor and event records are application-writable.
+                unsafe {
+                    let trace = (&raw mut EVENTS).cast::<UnloadEvent>();
+                    trace.add(index).write(event);
+                    TRACE = trace;
+                }
+                self.sequence = self.sequence.wrapping_add(1);
                 *b = 0;
             }
         }
@@ -166,6 +179,7 @@ impl Table {
             record.bytes = m.bytes;
             record.full = name(full);
             record.leaf = name(leaf);
+            self.snapshots[i] = UnloadEvent::capture(record.base, m.bytes, leaf);
             self.bases[i] = base;
         }
         self.link(0, order);
@@ -188,5 +202,66 @@ pub(crate) fn refresh() -> Result<(), u32> {
         let result = (&mut *(&raw mut TABLE)).update();
         crate::ReleaseSRWLockExclusive(&raw mut LOCK);
         result
+    }
+}
+
+// RtlGetUnloadEventTraceEx exposes addresses of the descriptor variables.
+// NT 10 build 26100 AMD64 reports 64 slots with a 104-byte stride. Keep
+// the documented prefix and leave the additional storage opaque.
+const TRACE_CAPACITY: usize = 64;
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct UnloadEvent {
+    base: usize,
+    bytes: usize,
+    sequence: u32,
+    timestamp: u32,
+    checksum: u32,
+    name: [u16; 32],
+    #[cfg(target_pointer_width = "64")]
+    reserved: [u8; 8],
+}
+const _: () = {
+    assert!(offset_of!(UnloadEvent, name) == 2 * size_of::<usize>() + 12);
+    assert!(size_of::<UnloadEvent>() == if cfg!(target_pointer_width = "64") { 104 } else { 84 });
+};
+impl UnloadEvent {
+    fn capture(base: usize, bytes: u32, leaf: &[u16]) -> Self {
+        let mut event = Self { base, bytes: bytes as usize, ..Self::default() };
+        let len = leaf.len().min(event.name.len() - 1);
+        event.name[..len].copy_from_slice(&leaf[..len]);
+        // Read the PE headers while the loader still owns the mapping.
+        let word = |rva| {
+            let field = unsafe { crate::modules::mapped_bytes(base, rva, 4) }?;
+            Some(u32::from_le_bytes(field.try_into().ok()?))
+        };
+        if let Some(pe) = word(0x3c).filter(|&p| p.checked_add(92).is_some_and(|n| n <= bytes)) {
+            event.timestamp = word(pe + 8).unwrap_or(0);
+            event.checksum = word(pe + 24 + 64).unwrap_or(0);
+        }
+        event
+    }
+}
+static mut STRIDE: u32 = size_of::<UnloadEvent>() as u32;
+static mut COUNT: u32 = TRACE_CAPACITY as u32;
+static mut TRACE: *mut UnloadEvent = core::ptr::null_mut();
+static mut EVENTS: [UnloadEvent; TRACE_CAPACITY] = unsafe { core::mem::zeroed() };
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn RtlGetUnloadEventTraceEx(
+    size: *mut *mut u32,
+    count: *mut *mut u32,
+    trace: *mut *mut core::ffi::c_void,
+) {
+    unsafe {
+        if !size.is_null() {
+            size.write(&raw mut STRIDE);
+        }
+        if !count.is_null() {
+            count.write(&raw mut COUNT);
+        }
+        if !trace.is_null() {
+            trace.write((&raw mut TRACE).cast());
+        }
     }
 }

@@ -155,6 +155,7 @@ impl<'a> Catalog<'a> {
         Some(((index as u32 + 8) << 16) | 16)
     }
 
+    #[cfg(test)]
     pub fn resolve(&self, logical: &LogicalFont) -> Result<u32, Error> {
         self.resolve_for(0, logical)
     }

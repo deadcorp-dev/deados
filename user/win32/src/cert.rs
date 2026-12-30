@@ -626,3 +626,86 @@ pub unsafe extern "system" fn CryptUIDlgViewCertificateW(
     unsafe { SetLastError(50) };
     0
 }
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn CryptHashCertificate2(
+    algorithm: *const u16,
+    flags: u32,
+    reserved: *mut c_void,
+    data: *const u8,
+    len: u32,
+    output: *mut u8,
+    size: *mut u32,
+) -> i32 {
+    if size.is_null() || !reserved.is_null() || (len != 0 && data.is_null()) {
+        unsafe { SetLastError(87) };
+        return 0;
+    }
+    if flags != 0 {
+        unsafe { SetLastError(50) };
+        return 0;
+    }
+    let Some(name) = (unsafe { crate::process::units(algorithm, 128) }) else {
+        unsafe { SetLastError(87) };
+        return 0;
+    };
+    let matches = |s: &[u8]| {
+        name.len() == s.len() && name.iter().zip(s).all(|(&unit, byte)| {
+            u8::try_from(unit).is_ok_and(|b| b.eq_ignore_ascii_case(byte))
+        })
+    };
+    let (kind, needed) = if matches(b"SHA1") {
+        (SHA1, 20)
+    } else if matches(b"SHA256") {
+        (SHA256, 32)
+    } else {
+        unsafe {
+            size.write(0);
+            SetLastError(0xc0000225);
+        }
+        return 0;
+    };
+    let short = !output.is_null() && unsafe { size.read() } < needed;
+    unsafe { size.write(needed) };
+    if output.is_null() {
+        return 1;
+    }
+    if short {
+        unsafe { SetLastError(234) };
+        return 0;
+    }
+    let mut digest = Digest::new(kind);
+    if len != 0 {
+        digest.update(unsafe { slice::from_raw_parts(data, len as usize) });
+    }
+    unsafe { ptr::copy_nonoverlapping(digest.finish().as_ptr(), output, needed as usize) };
+    1
+}
+
+// The local DER reader has no ASN.1 encoder or certificate issuing provider.
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn CryptEncodeObjectEx(
+    _: u32, _: *const u8, _: *const c_void, _: u32, _: *const c_void,
+    _: *mut c_void, _: *mut u32,
+) -> i32 {
+    unsafe { SetLastError(50) };
+    0
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn CertStrToNameA(
+    _: u32, _: *const u8, _: u32, _: *mut c_void, _: *mut u8, _: *mut u32,
+    _: *mut *const u8,
+) -> i32 {
+    unsafe { SetLastError(50) };
+    0
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn CertCreateSelfSignCertificate(
+    _: usize, _: *const Blob, _: u32, _: *const c_void, _: *const Algorithm,
+    _: *const c_void, _: *const c_void, _: *const c_void,
+) -> Context {
+    unsafe { SetLastError(50) };
+    ptr::null()
+}

@@ -199,6 +199,29 @@ pub unsafe extern "system" fn GdiAlphaBlend(
     sh: i32,
     blend: u32,
 ) -> i32 {
+    composite(dst, x, y, w, h, src, sx, sy, sw, sh, blend, None)
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn AlphaBlend(
+    dst: Handle, x: i32, y: i32, w: i32, h: i32,
+    src: Handle, sx: i32, sy: i32, sw: i32, sh: i32, blend: u32,
+) -> i32 {
+    unsafe { GdiAlphaBlend(dst, x, y, w, h, src, sx, sy, sw, sh, blend) }
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn TransparentBlt(
+    dst: Handle, x: i32, y: i32, w: i32, h: i32,
+    src: Handle, sx: i32, sy: i32, sw: i32, sh: i32, color: u32,
+) -> i32 {
+    composite(dst, x, y, w, h, src, sx, sy, sw, sh, 255 << 16, Some(bits::rgb(color)))
+}
+
+fn composite(
+    dst: Handle, x: i32, y: i32, w: i32, h: i32,
+    src: Handle, sx: i32, sy: i32, sw: i32, sh: i32, blend: u32, key: Option<u32>,
+) -> i32 {
     if !local(src) || !local(dst) {
         return error(50);
     }
@@ -282,7 +305,7 @@ pub unsafe extern "system" fn GdiAlphaBlend(
             let d = t.images[dst_idx].as_ref().ok_or(6u32)?;
             s.depth == 32 && d.depth == 32
         };
-        if both_32 {
+        if both_32 && key.is_none() {
             let (s_ptr, s_w, s_h, s_td) = {
                 let s = t.images[src_idx].as_ref().ok_or(6u32)?;
                 (s.pixels(), s.width, s.height, s.top_down)
@@ -371,7 +394,18 @@ pub unsafe extern "system" fn GdiAlphaBlend(
             return Ok(1);
         }
 
-        // General non-32-bit source or target: still zero-allocation when distinct!
+        // On build 26100, BI_RGB DIB sections keep the entire destination
+        // pixel on a key match and clear the unused high byte on a copy.
+        let paint = |target: &mut Image, x, y, pixel| {
+            if let Some(color) = key {
+                if pixel & 0x00ff_ffff != color {
+                    target.write(x, y, pixel & 0x00ff_ffff);
+                }
+            } else {
+                let d = target.read(x, y);
+                target.write(x, y, over(pixel, d, k, per_pixel));
+            }
+        };
         if src_idx != dst_idx {
             let (source, target) = if src_idx < dst_idx {
                 let (lo, hi) = t.images.split_at_mut(dst_idx);
@@ -390,15 +424,14 @@ pub unsafe extern "system" fn GdiAlphaBlend(
                     for i in x0..x1 {
                         let sx_col = sxu + (i - x) as usize * swu / wu;
                         let pixel = source.read(sx_col, sy_row);
-                        let d = target.read(i as usize, j as usize);
-                        target.write(i as usize, j as usize, over(pixel, d, k, per_pixel));
+                        paint(target, i as usize, j as usize, pixel);
                     }
                 }
             }
             return Ok(1);
         }
 
-        // Same non-32-bit surface (disjoint regions, fallback snapshot).
+        // Same surface (disjoint regions, fallback snapshot).
         let mut pixels = Vec::new();
         let source = t.images[src_idx].as_ref().ok_or(6u32)?;
         pixels.try_reserve_exact(wu * hu).map_err(|_| 8u32)?;
@@ -413,8 +446,7 @@ pub unsafe extern "system" fn GdiAlphaBlend(
             for j in r.top.max(0)..r.bottom.min(target.height as i32) {
                 for i in r.left.max(0)..r.right.min(target.width as i32) {
                     let pixel = pixels[((j - y) as usize) * wu + (i - x) as usize];
-                    let d = target.read(i as usize, j as usize);
-                    target.write(i as usize, j as usize, over(pixel, d, k, per_pixel));
+                    paint(target, i as usize, j as usize, pixel);
                 }
             }
         }

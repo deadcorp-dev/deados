@@ -90,3 +90,11 @@ pub unsafe extern "system" fn SHAutoComplete(window: crate::Handle, _flags: u32)
     // No autocomplete source or edit subclass is installed.
     0x80004001u32 as i32
 }
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn SHDeleteKeyA(root: crate::Handle, key: *const u8) -> i32 {
+    match unsafe { crate::ansi::wide(key) } {
+        Ok(name) => unsafe { SHDeleteKeyW(root, crate::ansi::optional(&name)) },
+        Err(error) => error as i32,
+    }
+}

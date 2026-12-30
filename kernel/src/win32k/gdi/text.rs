@@ -2,6 +2,8 @@
 use super::Pixels;
 use super::font::Catalog;
 use deados_truetype::Glyph;
+// Private selection flag. Decoration does not change the face or advances.
+const UNDERLINE: u32 = 1 << 31;
 // Match the original GDI outline owner's whole-pixel metric policy.
 fn rounded(value: i64, divisor: i64) -> i64 {
     if value < 0 {
@@ -37,19 +39,23 @@ impl<'a> Font<'a> {
         &self,
         logical: &deados_abi::LogicalFont,
     ) -> Result<u32, deados_truetype::Error> {
-        self.catalog.resolve(logical)
+        self.resolve_for(0, logical)
     }
     pub(crate) fn add_file(&mut self, owner: u32, flags: u32, data: &'a [u8]) -> bool {
         self.catalog.add(owner, flags, data).is_ok()
     }
     pub(crate) fn release_files(&mut self, owner: u32) { self.catalog.release(owner); }
     pub(crate) fn resolve_for(&self, owner: u32, logical: &deados_abi::LogicalFont) -> Result<u32, deados_truetype::Error> {
-        self.catalog.resolve_for(owner, logical)
+        let mut face = *logical;
+        face.underline = 0;
+        let selection = self.catalog.resolve_for(owner, &face)?;
+        Ok(if logical.underline == 0 { selection } else { selection | UNDERLINE })
     }
     pub(crate) fn enumerate_added(&self, owner: u32, index: u32) -> Option<deados_abi::FontDetails> {
         self.details(self.catalog.enumerated(owner, index as usize)?)
     }
     pub fn extent(&self, text: &[u16], selection: u32) -> Option<deados_abi::Size> {
+        let selection = selection & !UNDERLINE;
         if let Some(bitmap) = self.catalog.bitmap(selection) {
             let mut width = 0i32;
             for character in char::decode_utf16(text.iter().copied()) {
@@ -95,6 +101,7 @@ impl<'a> Font<'a> {
         })
     }
     pub fn details(&self, selection: u32) -> Option<deados_abi::FontDetails> {
+        let selection = selection & !UNDERLINE;
         let strike = self.catalog.bitmap(selection);
         let (face, family) = if let Some(bitmap) = strike {
             (bitmap.face(), "System")
@@ -163,6 +170,7 @@ impl<'a> Font<'a> {
     }
 
     pub fn cell_height(&self, selection: u32) -> Option<i32> {
+        let selection = selection & !UNDERLINE;
         if let Some(bitmap) = self.catalog.bitmap(selection) {
             return Some(bitmap.cell_height());
         }
@@ -179,6 +187,7 @@ impl<'a> Font<'a> {
         .ok()
     }
     pub fn underline(&self, selection: u32) -> Option<(i32, i32)> {
+        let selection = selection & !UNDERLINE;
         if let Some(bitmap) = self.catalog.bitmap(selection) {
             return Some((bitmap.ascent() + 1, 1));
         }
@@ -219,6 +228,21 @@ impl<'a> Font<'a> {
         selection: u32,
         color: u32,
     ) {
+        let decorated = selection & UNDERLINE != 0;
+        let selection = selection & !UNDERLINE;
+        if decorated && let Some((offset, thickness)) = self.underline(selection)
+            && let Some(extent) = self.extent(text, selection)
+        {
+            let (width, height) = surface.dimensions();
+            let top = y.saturating_add(offset);
+            let bottom = top.saturating_add(thickness).min(height as i32);
+            let right = x.saturating_add(extent.width).min(width as i32);
+            for row in top.max(0)..bottom {
+                for col in x.max(0)..right {
+                    surface.write(col as u32, row as u32, color);
+                }
+            }
+        }
         if let Some(bitmap) = self.catalog.bitmap(selection) {
             let mut pen = x;
             for character in char::decode_utf16(text.iter().copied()) {
@@ -352,6 +376,30 @@ mod tests {
         let positive = font.resolve(&logical("Selawik", 16, 400)).unwrap();
         assert_eq!(font.cell_height(positive), Some(16));
     }
+    #[test]
+    fn nonzero_underline_draws_across_spaces_without_changing_advances() {
+        let mut scratch = [0; 8192];
+        let mut font = Font::from_files(files(), &mut scratch).unwrap();
+        let mut request = logical("Tahoma", 13, 800);
+        let plain = font.resolve(&request).unwrap();
+        request.underline = 2;
+        let selected = font.resolve(&request).unwrap();
+        let text = [32; 4];
+        let extent = font.extent(&text, selected).unwrap();
+        assert_eq!(extent.width, font.extent(&text, plain).unwrap().width);
+        assert_eq!(font.details(selected).unwrap().height, extent.height);
+        let (y, thickness) = font.underline(selected).unwrap();
+        let mut image = [255u8; 64 * 24 * 4];
+        let mut surface = Surface::new(&mut image, 64, 24, 64 * 4).unwrap();
+        font.draw_selected(&mut surface, &text, -1, 0, selected, 0);
+        for row in 0..24 {
+            for col in 0..64 {
+                let ink = (y..y + thickness).contains(&row) && col < extent.width - 1;
+                assert_eq!(surface.read(col as u32, row as u32) == Some(0), ink);
+            }
+        }
+    }
+
     #[test]
     fn classic_tahoma_draws_embedded_ink_and_advance_in_the_logical_cell() {
         let mut scratch = [0; 8192];

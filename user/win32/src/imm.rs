@@ -163,3 +163,24 @@ pub unsafe extern "system" fn ImmSetCompositionFontA(_: Handle, _: *const c_void
 pub unsafe extern "system" fn ImmSetCompositionFontW(_: Handle, _: *const c_void) -> i32 {
     0
 }
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn ImmCreateContext() -> Handle {
+    unsafe { crate::SetLastError(50) };
+    0
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn ImmDestroyContext(_ctx: Handle) -> i32 {
+    unsafe { crate::SetLastError(6) };
+    0
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn ImmGetCandidateListCountW(_ctx: Handle, _count: *mut u32) -> u32 {
+    unsafe { crate::SetLastError(6) };
+    0
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn ImmSetConversionStatus(_ctx: Handle, _mode: u32, _sentence: u32) -> i32 {
+    unsafe { crate::SetLastError(6) };
+    0
+}

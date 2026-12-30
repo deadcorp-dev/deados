@@ -41,6 +41,23 @@ unsafe extern "system" fn group(
     }
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn ExtractIconExA(
+    path: *const u8,
+    index: i32,
+    large: *mut Handle,
+    small: *mut Handle,
+    n: u32,
+) -> u32 {
+    match unsafe { crate::ansi::wide(path) } {
+        Ok(wide) => unsafe { ExtractIconExW(crate::ansi::optional(&wide), index, large, small, n) },
+        Err(error) => {
+            unsafe { SetLastError(error) };
+            u32::MAX
+        }
+    }
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn ExtractIconExW(
     path: *const u16,
     index: i32,
@@ -56,6 +73,15 @@ pub unsafe extern "system" fn ExtractIconExW(
         }
         let module = LoadLibraryExW(path, 0, 0x40);
         if module == 0 {
+            // The resource loader reports ERROR_MOD_NOT_FOUND. On NT 10
+            // build 26100 a missing icon file reports ERROR_FILE_NOT_FOUND
+            // and returns zero for a count query only.
+            if GetLastError() == 126 {
+                SetLastError(2);
+            }
+            if count && GetLastError() == 2 {
+                return 0;
+            }
             return u32::MAX;
         }
         let mut groups = Groups {

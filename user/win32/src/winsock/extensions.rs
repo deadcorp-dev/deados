@@ -1,7 +1,6 @@
 //! SIO_GET_EXTENSION_FUNCTION_POINTER. The GUIDs are from MSWSock.h.
 //! Only the built-in IPv4 provider is installed.
 use super::*;
-use core::sync::atomic::{AtomicUsize, Ordering};
 use deados_bindings::kernel32::Overlapped;
 
 pub(super) unsafe fn lookup(
@@ -36,24 +35,19 @@ pub(super) unsafe fn lookup(
     })
 }
 
-// Loopback connects complete in the kernel call. Retain the event until
-// completion and never publish success on a failed connection.
-unsafe fn complete(ov: *mut Overlapped, operation: impl FnOnce() -> Result<()>) -> Result<i32> {
+// Loopback extension operations finish inline. A failed operation
+// returns its reservation without posting a successful packet.
+unsafe fn complete(
+    socket: &mut Endpoint,
+    ov: *mut Overlapped,
+    operation: impl FnOnce(&mut Endpoint) -> Result<()>,
+) -> Result<i32> {
     if ov.is_null() {
-        return operation().map(|()| 1);
+        return operation(socket).map(|()| 1);
     }
-    let event = unsafe { extended::event_for(ov)? };
-    let result = operation();
-    unsafe {
-        if result.is_ok() {
-            (*ov).internal_high = 0;
-            (*ov).offset = 0;
-            (*ov).offset_high = 0;
-            AtomicUsize::from_ptr(&raw mut (*ov).internal).store(0, Ordering::Release);
-            SetEvent(event);
-        }
-        CloseHandle(event);
-    }
+    let delivery = unsafe { extended::Delivery::begin(socket, ov)? };
+    let result = operation(socket);
+    unsafe { delivery.finish(ov, result.map(|()| 0), true) };
     result.map(|()| 1)
 }
 
@@ -94,7 +88,7 @@ unsafe extern "system" fn connect_ex(
         let source = net.source(id)?;
         let s = net.get_mut(id)?;
         unsafe {
-            complete(ov, || {
+            complete(s, ov, |s| {
                 stream.connect(peer)?;
                 s.needs_context = true;
                 s.socket_error = 0;
@@ -132,7 +126,7 @@ unsafe extern "system" fn disconnect_ex(
         let stream = s.stream.ok_or(NOT_CONNECTED)?;
         let s = net.get_mut(id)?;
         unsafe {
-            complete(ov, || {
+            complete(s, ov, |s| {
                 stream.call(deados_abi::TCP_SHUTDOWN, 0, 0)?;
                 stream.close();
                 s.stream = None;

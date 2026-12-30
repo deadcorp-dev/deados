@@ -935,6 +935,49 @@ impl<const N: usize> SpaceEditor<'_, '_, '_, '_, N> {
         Ok(true)
     }
 
+    /// Discard private contents now, retaining each charge and protection.
+    /// Reserved holes and untouched demand-zero pages need no new backing.
+    pub fn reset_private(&mut self, base: u64, bytes: u64) -> Result<(), SpaceError> {
+        let end = checked_range(self.tables.layout(), base, bytes)?;
+        for mapping in self.pages.range(base, end) {
+            if mapping.locked || !matches!(
+                mapping.frame,
+                Backing::Pageable(_) | Backing::DiskResident { .. } | Backing::PagedOut(_)
+                    | Backing::DemandZero(_) | Backing::DiskDemand(_)
+            ) {
+                return Err(SpaceError::Initialization);
+            }
+            self.validate_mapping(mapping)?;
+        }
+        for index in self.pages.candidate_slots(base, end) {
+            let Some(mapping) = self.pages[index].as_mut() else { continue };
+            if !(base..end).contains(&mapping.virtual_address)
+                || matches!(mapping.frame, Backing::DemandZero(_) | Backing::DiskDemand(_))
+            {
+                continue;
+            }
+            // The root is retired for this edit. No page-in, new page tables
+            // or additional commitment are required to replace these leaves.
+            self.tables
+                .reset_private(mapping.virtual_address, mapping.frame.address(), mapping.protection)
+                .expect("validated private reset");
+            let old = core::mem::replace(&mut mapping.frame, Backing::SectionPending(None));
+            mapping.frame = match old {
+                Backing::Pageable(frame) => {
+                    self.memory.release(frame).expect("retired private frame");
+                    Backing::DemandZero(self.memory.reserve_commit().expect("restore charge"))
+                }
+                Backing::DiskResident { slot, frame } => {
+                    self.memory.release_disk_frame(frame);
+                    Backing::DiskDemand(slot)
+                }
+                Backing::PagedOut(slot) => Backing::DiskDemand(slot),
+                _ => unreachable!("checked reset backing"),
+            };
+        }
+        Ok(())
+    }
+
     /// Change private residency atomically after the caller has faulted
     /// in the range. A page has a single lock bit, not a reference count.
     pub fn set_private_lock(
@@ -3301,6 +3344,64 @@ mod tests {
             .unwrap();
         assert_eq!(space.metadata_pages(), 2);
         space.retire(&mut memory, &mut cpu).unwrap();
+        assert_eq!(memory.statistics().free_pages, free);
+    }
+
+    #[test]
+    fn reset_keeps_private_charges_without_reading_discarded_slots() {
+        struct Disk;
+        impl PageIo for Disk {
+            fn stage_page_out(&mut self, _: &PagingSlot, _: &Frame) -> Result<(), SpaceError> {
+                Ok(())
+            }
+            fn flush_page_out(&mut self) -> Result<(), SpaceError> {
+                Ok(())
+            }
+            fn page_in(&mut self, _: &PagingSlot, _: &Frame) -> Result<(), SpaceError> {
+                panic!("reset must not read old slot data")
+            }
+        }
+        let bytes = information();
+        let boot = BootInfo::parse(&bytes).unwrap();
+        let mut bits = [0; 8];
+        let mut memory = PhysicalMemory::from_boot(&boot, &mut bits, &[]).unwrap();
+        let free = memory.statistics().free_pages;
+        memory.enable_paging(1).unwrap();
+        let mut words = [[0; 512]; 8];
+        let mut space = SpaceBuilder::<8>::new(&mut words, 0x800000, TEST_KERNEL, &mut memory)
+            .unwrap()
+            .seal();
+        let base = 0x1000000000;
+        let mut cpu = Cpu { refuse: false };
+        let mut writer = Writer { initialized: 0 };
+        space.edit(&mut words, 0x800000, &mut memory, &mut cpu, |e| {
+            e.commit_zeroed(base, 3 * 4096, Protection::ReadWrite)?;
+            e.materialize(base, Access::Write, &mut writer)?;
+            e.materialize(base + 4096, Access::Write, &mut writer)?;
+            e.set_private_lock(base + 4096, 4096, true)?;
+            assert!(e.reset_private(base, 8192).is_err());
+            assert_eq!(e.trim_private(&mut Disk)?, 1);
+            e.set_private_lock(base + 4096, 4096, false)?;
+            e.protect_range(base + 4096, 4096, Protection::Read)?;
+            e.reset_private(base, 4 * 4096)
+        }).unwrap();
+        assert_eq!(memory.committed_pages(), 3);
+        assert_eq!(memory.paging_used_pages(), 1);
+        assert_eq!(memory.pending_commit_pages(), 2);
+        assert_eq!(space.page_count(), 0);
+        assert!(space.is_demand(base) && space.is_demand(base + 4096));
+        assert!(space.is_demand(base + 8192) && !space.is_demand(base + 12288));
+        space.edit(&mut words, 0x800000, &mut memory, &mut cpu, |e| {
+            assert!(e.page_in_private(base, Access::Read, &mut Disk, &mut writer)?);
+            assert!(e.materialize(base + 4096, Access::Write, &mut writer).is_err());
+            e.reset_private(base, 4096)
+        }).unwrap();
+        assert_eq!(writer.initialized, 3);
+        assert_eq!(memory.committed_pages(), 3);
+        assert!(space.is_demand(base));
+        space.retire(&mut memory, &mut cpu).unwrap();
+        assert_eq!(memory.paging_used_pages(), 0);
+        assert_eq!(memory.pending_commit_pages(), 0);
         assert_eq!(memory.statistics().free_pages, free);
     }
 

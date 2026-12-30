@@ -1,5 +1,13 @@
 {
   "kernel32.dll": [
+    "Wow64DisableWow64FsRedirection",
+    "Wow64RevertWow64FsRedirection",
+    "SetThreadContext",
+    "SetSystemPowerState",
+    "DebugActiveProcess",
+    "DebugActiveProcessStop",
+    "GenerateConsoleCtrlEvent",
+    "K32GetModuleBaseNameA",
     "K32GetModuleBaseNameW",
     "CreateNamedPipeA",
     "GetOverlappedResultEx",
@@ -288,6 +296,7 @@
     "LoadLibraryExA",
     "LoadLibraryExW",
     "LoadLibraryW",
+    "SetDllDirectoryA",
     "SetDllDirectoryW",
     "LoadResource",
     "FreeResource",
@@ -527,10 +536,13 @@
     "GetProcessHandleCount",
     "IsWow64Process",
     "CheckRemoteDebuggerPresent",
+    "Module32First",
+    "Module32Next",
     "Module32FirstW",
     "Module32NextW",
     "K32EnumProcessModules",
     "K32GetModuleInformation",
+    "K32GetModuleFileNameExA",
     "K32GetModuleFileNameExW",
     "RtlPcToFileHeader",
     "AddVectoredExceptionHandler",
@@ -595,6 +607,7 @@
     "PowerSetRequest",
     "PowerClearRequest",
     "GetSystemFirmwareTable",
+    "CreateJobObjectA",
     "CreateJobObjectW",
     "AssignProcessToJobObject",
     "TerminateJobObject",
@@ -707,6 +720,13 @@
     "InterlockedCompareExchange"
   ],
   "user32.dll": [
+    "SetCoalescableTimer",
+    "CopyIcon",
+    "ShutdownBlockReasonCreate",
+    "GetRawInputBuffer",
+    "DisplayConfigSetDeviceInfo",
+    "InitializeTouchInjection",
+    "InjectTouchInput",
     "GetGUIThreadInfo",
     "SetClassLongPtrW",
     "InSendMessage",
@@ -923,6 +943,7 @@
     "RemovePropW",
     "SendMessageCallbackW",
     "SendMessageTimeoutW",
+    "SendNotifyMessageA",
     "SendNotifyMessageW",
     "SetPropA",
     "SetPropW",
@@ -1013,6 +1034,7 @@
     "GetMenu",
     "SetMenu",
     "DestroyWindow",
+    "DialogBoxIndirectParamA",
     "DialogBoxIndirectParamW",
     "DialogBoxParamW",
     "DispatchMessageW",
@@ -1096,6 +1118,7 @@
     "GetThreadDesktop",
     "UnregisterClassA",
     "UnregisterClassW",
+    "GetClassLongPtrA",
     "GetClassLongPtrW",
     "RegisterSuspendResumeNotification",
     "UnregisterSuspendResumeNotification",
@@ -1138,7 +1161,9 @@
     "GetLastInputInfo",
     "GetQueueStatus",
     "MapVirtualKeyW",
+    "MapVirtualKeyExA",
     "MapVirtualKeyExW",
+    "VkKeyScanExA",
     "GetKeyboardLayout",
     "GetKeyboardLayoutList",
     "GetKeyboardLayoutNameW",
@@ -1205,6 +1230,9 @@
     "EnumDisplaySettingsA"
   ],
   "gdi32.dll": [
+    "AddFontResourceA",
+    "AddFontResourceExA",
+    "RemoveFontResourceA",
     "SetLayout",
     "GetCharABCWidthsI",
     "GetCharABCWidthsFloatW",
@@ -1438,6 +1466,8 @@
     "CreateHalftonePalette"
   ],
   "ntdll.dll": [
+    "NtQueryInformationThread",
+    "RtlGetUnloadEventTraceEx",
     "NtOpenDirectoryObject",
     "NtQueryDirectoryObject",
     "RtlDosPathNameToNtPathName_U_WithStatus",
@@ -1576,6 +1606,7 @@
     "SHParseDisplayName",
     "FindExecutableA",
     "SHGetSpecialFolderLocation",
+    "ExtractIconExA",
     "ExtractIconExW",
     "RunFileDlg",
     "IsUserAnAdmin",
@@ -1626,6 +1657,7 @@
     "ChooseColorW"
   ],
   "shlwapi.dll": [
+    "SHDeleteKeyA",
     "AssocQueryStringW",
     "PathCombineA",
     "PathStripPathA",
@@ -1973,6 +2005,8 @@
     "CM_Get_Device_Interface_List_SizeW"
   ],
   "iphlpapi.dll": [
+    "GetIfEntry2",
+    "ConvertInterfaceGuidToLuid",
     "NotifyIpInterfaceChange",
     "CancelMibChangeNotify2",
     "GetExtendedTcpTable",
@@ -1995,6 +2029,12 @@
     "GetInterfaceInfo"
   ],
   "advapi32.dll": [
+    "RegDisablePredefinedCache",
+    "CloseEventLog",
+    "OpenEventLogA",
+    "QueryServiceStatusEx",
+    "ReadEventLogW",
+    "RegDeleteTreeA",
     "AllocateLocallyUniqueId",
     "CreatePrivateObjectSecurityEx",
     "CredDeleteA",
@@ -2362,6 +2402,10 @@
     "GetHostNameW"
   ],
   "crypt32.dll": [
+    "CryptHashCertificate2",
+    "CryptEncodeObjectEx",
+    "CertStrToNameA",
+    "CertCreateSelfSignCertificate",
     "CertDeleteCertificateFromStore",
     "CertCreateCTLContext",
     "CertFreeCTLContext",
@@ -2425,6 +2469,7 @@
     "VerQueryValueA"
   ],
   "winmm.dll": [
+    "mixerGetDevCapsA",
     "mixerGetControlDetailsW",
     "mixerGetLineControlsW",
     "mixerGetLineInfoW",
@@ -2501,6 +2546,8 @@
     "ProcessPrng"
   ],
   "userenv.dll": [
+    "CreateAppContainerProfile",
+    "DeriveAppContainerSidFromAppContainerName",
     "LoadUserProfileW",
     "UnloadUserProfile",
     "CreateEnvironmentBlock",
@@ -2537,6 +2584,10 @@
     "WTSUnRegisterSessionNotification"
   ],
   "winhttp.dll": [
+    "WinHttpCreateProxyResolver",
+    "WinHttpGetProxyForUrlEx",
+    "WinHttpGetProxyResult",
+    "WinHttpFreeProxyResult",
     "WinHttpGetDefaultProxyConfiguration",
     "WinHttpGetProxyForUrl",
     "WinHttpQueryAuthSchemes",
@@ -2599,6 +2650,9 @@
     "QueryUnbiasedInterruptTimePrecise"
   ],
   "secur32.dll": [
+    "ApplyControlToken",
+    "QueryContextAttributesA",
+    "SetContextAttributesA",
     "AcquireCredentialsHandleA",
     "InitializeSecurityContextA",
     "CompleteAuthToken",
@@ -2654,6 +2708,10 @@
     "DwmEnableBlurBehindWindow"
   ],
   "imm32.dll": [
+    "ImmCreateContext",
+    "ImmDestroyContext",
+    "ImmGetCandidateListCountW",
+    "ImmSetConversionStatus",
     "ImmGetCompositionFontW",
     "ImmGetDescriptionW",
     "ImmGetProperty",
@@ -2690,6 +2748,8 @@
     "PdhEnumObjectsW"
   ],
   "setupapi.dll": [
+    "SetupDiClassGuidsFromNameA",
+    "SetupDiGetDeviceInstanceIdA",
     "SetupDiCreateDeviceInfoList",
     "SetupDiDestroyDeviceInfoList",
     "SetupDiEnumDeviceInfo",
@@ -2768,6 +2828,7 @@
     "HidP_MaxUsageListLength"
   ],
   "opengl32.dll": [
+    "glRenderMode",
     "glGetFloatv",
     "glReadBuffer",
     "glAlphaFunc",
@@ -3217,6 +3278,8 @@
     "GetProcessDpiAwareness"
   ],
   "msimg32.dll": [
+    "AlphaBlend",
+    "TransparentBlt",
     "GradientFill"
   ],
   "gdiplus.dll": [
@@ -3258,6 +3321,9 @@
     "GdiplusStartup"
   ],
   "imagehlp.dll": [
+    "ImageAddCertificate",
+    "ImageEnumerateCertificates",
+    "ImageRemoveCertificate",
     "SymCleanup",
     "SymEnumerateModules",
     "SymGetModuleInfo",
@@ -3336,6 +3402,8 @@
     "ScriptShape"
   ],
   "ncrypt.dll": [
+    "NCryptSetProperty",
+    "NCryptDeleteKey",
     "NCryptCreatePersistedKey",
     "NCryptExportKey",
     "NCryptFinalizeKey",

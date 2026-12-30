@@ -160,10 +160,11 @@ pub(crate) unsafe fn thread_mask(list: *const List) -> Result<usize, u32> {
 pub(crate) unsafe fn validate(
     list: *const List,
     options: &mut deados_abi::SpawnOptions,
-) -> Result<(), u32> {
+) -> Result<u32, u32> {
     if list.is_null() {
-        return Ok(());
+        return Ok(0);
     }
+    let mut child_policy = 0;
     for item in unsafe { contents(list) }? {
         if item.value.is_null() {
             return Err(87);
@@ -208,22 +209,35 @@ pub(crate) unsafe fn validate(
                 }
             }
             MITIGATION if matches!(item.bytes, 4 | 8 | 16) => {
-                let bytes =
-                    unsafe { core::slice::from_raw_parts(item.value.cast::<u8>(), item.bytes) };
-                if bytes[0] & !1 != 0 || bytes[1..].iter().any(|b| *b != 0) {
+                // Both ABIs enforce DEP and run without user shadow stacks.
+                // Accept only requests satisfied by that fixed configuration.
+                const DEP_ENABLE: u64 = 1;
+                const CET_USER_SHADOW_STACKS_ALWAYS_OFF: u64 = 2 << 28;
+                let first = if item.bytes == 4 {
+                    u64::from(unsafe { item.value.cast::<u32>().read_unaligned() })
+                } else {
+                    unsafe { item.value.cast::<u64>().read_unaligned() }
+                };
+                let second = if item.bytes == 16 {
+                    unsafe { item.value.cast::<u64>().add(1).read_unaligned() }
+                } else {
+                    0
+                };
+                if first & !DEP_ENABLE != 0
+                    || !matches!(second, 0 | CET_USER_SHADOW_STACKS_ALWAYS_OFF)
+                {
                     return Err(50);
                 }
             }
             CHILD if item.bytes == 4 => {
-                if unsafe { core::slice::from_raw_parts(item.value.cast::<u8>(), item.bytes) }
-                    .iter()
-                    .any(|v| *v != 0)
-                {
+                child_policy = unsafe { item.value.cast::<u32>().read_unaligned() };
+                // No override or secure-process exceptions in this profile.
+                if child_policy > 1 {
                     return Err(50);
                 }
             }
             _ => return Err(50),
         }
     }
-    Ok(())
+    Ok(child_policy)
 }

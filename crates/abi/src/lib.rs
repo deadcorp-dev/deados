@@ -124,6 +124,8 @@ pub const THREAD_DESCRIPTION_UNITS: usize = 512;
 pub const CURRENT_PROCESSOR_SERVICE: u64 = 0x100f;
 /// Private KERNEL32-to-executive dispatcher object transport.
 pub const SYNC_SERVICE: u64 = 0x1010;
+/// SYNC_CREATE and SYNC_CREATE_EX pass a SyncCreate pointer, the optional
+/// access mask and an optional caller-width absolute security descriptor.
 pub const SYNC_CREATE: u64 = 0;
 pub const SYNC_SET_EVENT: u64 = 1;
 pub const SYNC_RESET_EVENT: u64 = 2;
@@ -709,6 +711,33 @@ pub const TCP_ACCEPT: u64 = 9;
 pub const TCP_NAME: u64 = 10;
 pub const TCP_PEER: u64 = 11;
 pub const TCP_RECV_LIMIT: u64 = 12;
+/// After the stream token, pass 0 to disable, 1 for the defaults, or 2
+/// with idle milliseconds in the low DWORD and probe interval in the high.
+pub const TCP_KEEPALIVE: u64 = 13;
+/// Copy the session's TCP endpoints in one operation. The caller supplies
+/// an array of TCP_ENDPOINTS entries and its byte length. Return the count.
+pub const TCP_SNAPSHOT: u64 = 14;
+pub const TCP_LOCAL_LIMIT: usize = 256;
+pub const TCP_ADAPTER_LIMIT: usize = 8;
+pub const TCP_ENDPOINTS: usize = TCP_LOCAL_LIMIT + NETWORK_LIMIT * TCP_ADAPTER_LIMIT;
+
+/// Private snapshot. Addresses are network bytes, ports are host order and
+/// state uses the MIB_TCP_STATE values in tcpmib.h. No socket tokens cross
+/// the process boundary.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct TcpEndpoint {
+    pub local: [u8; 4],
+    pub remote: [u8; 4],
+    pub local_port: u16,
+    pub remote_port: u16,
+    pub owner: u32,
+    pub state: u32,
+}
+const _: () = {
+    assert!(core::mem::size_of::<TcpEndpoint>() == 20);
+    assert!(core::mem::offset_of!(TcpEndpoint, owner) == 12);
+};
 pub const TCP_ERROR: u64 = 1 << 63;
 pub const TCP_EOF: u64 = 1 << 32;
 pub const TCP_WRITABLE: u64 = 1 << 33;
@@ -1359,6 +1388,14 @@ pub const COMPLETION_SERVICE: u64 = 0x1029;
 /// Completion operation: wait (port, milliseconds) until the port holds a
 /// packet. Returns 0 or STATUS_TIMEOUT and dequeues nothing.
 pub const COMPLETION_WAIT: u64 = 11;
+/// Winsock owns socket identities within a process. The kernel retains
+/// the bound port and reserves packet space before an overlapped transfer.
+pub const COMPLETION_SOCKET_BIND: u64 = 12;
+/// Begin a transfer (endpoint, OVERLAPPED pointer, notification modes).
+pub const COMPLETION_SOCKET_BEGIN: u64 = 13;
+pub const COMPLETION_SOCKET_INLINE: u64 = 14;
+pub const COMPLETION_SOCKET_FINISH: u64 = 15;
+pub const COMPLETION_SOCKET_CLOSE: u64 = 16;
 pub const CHANNEL_SERVICE: u64 = 0x102a;
 pub const CHANNEL_CREATE_UNNAMED: u64 = 0x100;
 pub const SELF_PROCESS_SERVICE: u64 = 0x102b;
@@ -1524,6 +1561,13 @@ const _: () = {
     assert!(core::mem::size_of::<ModuleTls>() == 32);
     assert!(core::mem::offset_of!(ModuleTls, block_offset) == 20);
 };
+/// Fixed file security policy for the single-account guest. The kernel
+/// checks the same ACL that ADVAPI32 copies into file descriptors.
+pub const FILE_DEFAULT_DACL: [u8; 28] = [
+    2, 0, 28, 0, 1, 0, 0, 0, // ACL_REVISION, one ACE
+    0, 0, 20, 0, 0xff, 0x01, 0x1f, 0, // ACCESS_ALLOWED_ACE, FILE_ALL_ACCESS
+    1, 1, 0, 0, 0, 0, 0, 5, 18, 0, 0, 0, // S-1-5-18 (LocalSystem)
+];
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct FilePath {
@@ -2827,11 +2871,14 @@ pub struct SpawnOptions {
     pub desktop: u64,
     pub desktop_units: u32,
     /// One-based indices into the explicit inherited handle list.
-    /// Zero means no corresponding standard stream.
+    /// Zero means no stream. INVALID_STREAM preserves INVALID_HANDLE_VALUE
+    /// as startup data without requesting an object transfer.
     pub standard: [u8; 3],
     pub detached: u8,
 }
 impl SpawnOptions {
+    pub const INVALID_STREAM: u8 = u8::MAX;
+
     pub fn valid_window(&self) -> bool {
         self.detached <= 1
             && self.startup_flags & !0x181 == 0
@@ -2840,7 +2887,8 @@ impl SpawnOptions {
             && self.show <= (self.startup_flags & 1)
             && self.standard.iter().all(|&index| {
                 index == 0
-                    || self.startup_flags & 0x100 != 0 && u32::from(index) <= self.handle_count
+                    || self.startup_flags & 0x100 != 0
+                        && (index == Self::INVALID_STREAM || u32::from(index) <= self.handle_count)
             })
     }
 }
@@ -2867,7 +2915,9 @@ pub struct Spawn {
     pub inherit_all: u32,
     pub directory: u64,
     pub directory_units: u32,
-    pub reserved2: u32,
+    /// PROCESS_CREATION_CHILD_PROCESS_RESTRICTED or zero. This uses a
+    /// formerly reserved word so existing callers still request no change.
+    pub child_policy: u32,
     pub environment: u64,
     pub environment_units: u32,
     pub reserved3: u32,
@@ -2895,6 +2945,7 @@ pub struct Spawned32 {
 const _: () = {
     use core::mem::{offset_of, size_of};
     assert!(size_of::<Spawn>() == 72);
+    assert!(offset_of!(Spawn, child_policy) == 44);
     assert!(offset_of!(Spawn, output) == 64);
     assert!(size_of::<Spawned>() == 24);
     assert!(offset_of!(Spawned, thread) == 8);

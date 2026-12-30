@@ -124,3 +124,17 @@ pub unsafe extern "system" fn glGetString(name: u32) -> *const u8 {
         }
     })
 }
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn glRenderMode(mode: u32) -> i32 {
+    current(|c, _| {
+        if c.outside() {
+            match mode {
+                0x1c00 => {} // GL_RENDER is the only active mode.
+                0x1c01 | 0x1c02 => c.error(0x502), // No feedback or selection buffer.
+                _ => c.error(0x500),
+            }
+        }
+        0
+    })
+}

@@ -47,3 +47,15 @@ pub unsafe extern "system" fn IsDebuggerPresent() -> i32 {
     // PEB.BeingDebugged occupies the third byte on both PE machines.
     i32::from(unsafe { crate::arch::peb().add(2).read_volatile() } != 0)
 }
+
+// The debug sink has no process attachment or debug event facility.
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn DebugActiveProcess(_pid: u32) -> i32 {
+    unsafe { crate::SetLastError(50) };
+    0
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn DebugActiveProcessStop(_pid: u32) -> i32 {
+    unsafe { crate::SetLastError(50) };
+    0
+}

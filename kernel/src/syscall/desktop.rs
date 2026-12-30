@@ -38,6 +38,42 @@ pub(crate) fn admitted(world: &World, slot: usize, op: u64) -> bool {
     }
 }
 
+// A rendering subprocess can acquire its own common client DC on a child
+// window of its parent. Keep this subset on the same interactive desktop
+// and logon, with equal integrity and unrestricted primary tokens.
+fn parent_client_dc(world: &mut World, slot: usize, window: u32) -> Result<u32, ()> {
+    let process = world
+        .processes
+        .inspect(world.process_refs[slot].as_ref().ok_or(())?)
+        .map_err(|_| ())?;
+    let parent = process.parent().ok_or(())?.raw();
+    let target = world.pids.iter().position(|&pid| pid == parent).ok_or(())?;
+    let host = world
+        .processes
+        .inspect(world.process_refs[target].as_ref().ok_or(())?)
+        .map_err(|_| ())?;
+    let source = process.token();
+    let dest = host.token();
+    if !core::ptr::eq(source, world.effective_token(slot))
+        || source.filtered()
+        || dest.filtered()
+        || source.user() != dest.user()
+        || source.session != dest.session
+        || source.authentication_id != dest.authentication_id
+        || source.integrity() != dest.integrity()
+        || !world.interactive_station(slot)
+        || !world.interactive_station(target)
+        || world.private_desktop(slot)
+        || world.private_desktop(target)
+    {
+        return Err(());
+    }
+    world
+        .gui
+        .acquire_child_dc(world.pids[slot], parent, window)
+        .map_err(|_| ())
+}
+
 pub(crate) fn call(world: &mut World, slot: usize, frame: &Context) -> Result<Option<u64>, ()> {
     let owner = world.pids[slot];
     let op = frame.arg(0);
@@ -151,6 +187,9 @@ pub(crate) fn call(world: &mut World, slot: usize, frame: &Context) -> Result<Op
         return Err(());
     }
     let value = match op {
+        abi::RAW_INPUT if matches!(c, 1 | 2) => {
+            world.gui.buffered_keyboard(owner, route, c == 2).map_or(0, u64::from)
+        }
         abi::RAW_INPUT => match u32::try_from(b) {
             Ok(window) => world
                 .gui
@@ -813,6 +852,13 @@ pub(crate) fn call(world: &mut World, slot: usize, frame: &Context) -> Result<Op
             let previous = match c {
                 0 => world.gui.show_from(owner, a as u32, b as u32),
                 1 if matches!(b, 1 | 3 | 9) => world.gui.show_inline(owner, a as u32, b as u32),
+                2 if b == 4 => {
+                    let changed = world.gui.raise_visible(owner, a as u32).map_err(|_| ())?;
+                    if changed {
+                        world.present_desktop();
+                    }
+                    return Ok(Some(u64::from(changed)));
+                }
                 _ => return Err(()),
             }.map_err(|_| ())?;
             world.present_desktop();
@@ -949,7 +995,13 @@ pub(crate) fn call(world: &mut World, slot: usize, frame: &Context) -> Result<Op
         }
         abi::GET_DC if b == 2 => world.gui.acquire_cached_dc(owner, a as u32).map_err(|_| ())? as u64,
         abi::GET_DC if b == 1 => world.gui.acquire_window_dc(owner, a as u32).map_err(|_| ())? as u64,
-        abi::GET_DC if b == 0 => world.gui.acquire_dc(owner, a as u32).map_err(|_| ())? as u64,
+        abi::GET_DC if b == 0 => match world.gui.acquire_dc(owner, a as u32) {
+            Ok(id) => u64::from(id),
+            Err(deados_kernel::win32k::session::Error::Owner) => {
+                u64::from(parent_client_dc(world, slot, a as u32)?)
+            }
+            Err(_) => return Err(()),
+        },
         abi::STOCK_OBJECT => {
             let index = u32::try_from(a).map_err(|_| ())?;
             world.gui.stock_object(index).map_err(|_| ())? as u64

@@ -304,7 +304,7 @@ pub unsafe extern "system" fn GetActiveWindow() -> Handle {
     {
         id
     } else {
-        0
+        placement::hidden_active().map_or(0, |w| w.id)
     }
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]

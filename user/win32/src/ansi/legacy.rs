@@ -14,6 +14,19 @@ pub unsafe extern "system" fn CreateDirectoryA(name: *const u8, security: *const
     unsafe { crate::CreateDirectoryW(optional(&path), security) }
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn SetDllDirectoryA(path: *const u8) -> i32 {
+    let path = convert!(path, 0);
+    unsafe { crate::SetDllDirectoryW(optional(&path)) }
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn CreateJobObjectA(
+    attributes: *const deados_bindings::SecurityAttributes,
+    name: *const u8,
+) -> Handle {
+    let name = convert!(name, 0);
+    unsafe { crate::jobs::CreateJobObjectW(attributes, optional(&name)) }
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn GetDriveTypeA(root: *const u8) -> u32 {
     let path = convert!(root, 0);
     unsafe { crate::GetDriveTypeW(optional(&path)) }
@@ -130,6 +143,14 @@ pub unsafe extern "system" fn GetWindowLongA(hwnd: Handle, index: i32) -> i32 {
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn GetClassLongA(hwnd: Handle, index: i32) -> u32 {
     unsafe { crate::GetClassLongW(hwnd, index) }
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn GetClassLongPtrA(hwnd: Handle, index: i32) -> usize {
+    unsafe { crate::class_info::GetClassLongPtrW(hwnd, index) }
+}
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn SendNotifyMessageA(hwnd: Handle, message: u32, w: usize, l: isize) -> i32 {
+    unsafe { crate::SendNotifyMessageW(hwnd, message, w, l) }
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn PostMessageA(hwnd: Handle, message: u32, w: usize, l: isize) -> i32 {
