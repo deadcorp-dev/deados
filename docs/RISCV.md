@@ -102,8 +102,8 @@ ABI. It may change until step 6 is done:
 | Registers after a system call | The same, except for `a0` and the vector registers, `vl`, `vtype` and `vcsr` |
 | User addresses | 64 KiB to 256 GiB, less the last 64 KiB |
 
-A stub is therefore `li t0, number`, `ecall` and `ret`. System calls and the
-TEB register work as in LiberNT. The thread context layout is still open.
+A stub is therefore `li t0, number`, `ecall` and `ret`. The thread context
+layout is still open.
 
 Stock Rust has no RISC-V Windows target. Programs are built for
 `riscv64gc-unknown-none-elf`, and [riscv_pe.py](../scripts/riscv_pe.py)
@@ -209,7 +209,7 @@ Before booting DeadOS:
 2. Save the full vendor boot log, including U-Boot and OpenSBI versions.
 3. Save the device tree used by the vendor system.
 4. Back up needed data from eMMC. Use a spare SD card for all tests.
-5. Optionally boot LiberNT's BPI-F3 image to check serial and HDMI.
+5. Check serial output and HDMI with the vendor system.
 
 Keep the vendor firmware and do not write SPI flash or eMMC. Mainline U-Boot's
 [K1 first stage](https://docs.u-boot.org/en/latest/board/spacemit/k1-spl.html)
@@ -218,11 +218,10 @@ initializes RAM but cannot yet load the next stage.
 Load the flat image from SD with U-Boot. Confirm that `booti` is available. The
 image already has the header it needs. The load address must be 2 MiB aligned.
 Compare the console's `compatible`, `reg-shift` and `reg-io-width` with the
-saved device tree, because the vendor's may differ from upstream. LiberNT uses
-`0x10000000` for its loader and `0x11000000` for the device tree. DeadOS needs
-more than the 16 MiB between them, so place its device tree higher. LiberNT also
-stops the K1 and power-chip watchdogs before booting. Without that, the board may
-reset during a long test.
+saved device tree, because the vendor's may differ from upstream. Place the
+device tree in free RAM outside the full kernel memory range, including the
+zero-filled sections. Check the K1 and power-chip watchdog settings before
+long tests to avoid unexpected resets.
 
 Checks:
 
@@ -387,33 +386,16 @@ them on every core is separate work that helps both processors.
 
 ## References and licensing
 
-[LiberNT](https://github.com/LiberNT/LiberNT) has a RISC-V kernel and a BPI-F3
-image. Revision `ea9c0899a4673bfb1f7396c1a063df77cb1085ab` was read for this
-plan. It was not run.
+See [design references](../DESIGN-REFERENCES.txt) for the private ABI's
+register conventions. For the first display test, keep the HDMI mode set by
+U-Boot. Setting other modes is later work.
 
-| Topic | LiberNT path |
-| --- | --- |
-| Kernel entry, traps and context switch | `ntos/ke/riscv64` |
-| Sv39 page tables | `ntos/mm/arch/riscv64` |
-| PLIC, timer, SBI and DMA | `hal/halriscv64` |
-| SD and eMMC | `drivers/bus/sd/k1x.c` |
-| USB | `drivers/usb/k1xdwc3`, `drivers/usb/k1xehci` |
-| Ethernet | `drivers/network/dd/k1xemac` |
-| Display | `drivers/directx/k1xdpu` |
-| PowerVR GPU | `drivers/directx/powervr` |
-| SD card layout and U-Boot script | `media/boot/spacemit-k1` |
-
-LiberNT's display driver reuses the HDMI mode set by U-Boot. DeadOS should
-do the same first. Setting other modes is later work.
-
-Most of these files state GPL-3.0-or-later. Check each file before adapting
-it, keep its notices and record the reuse in `DESIGN-REFERENCES.txt`. Linux
-is generally GPL-2.0-only, so use its drivers to understand hardware but do
-not copy their code. The PowerVR kernel driver files checked are dual-licensed
-GPL-2.0-only or MIT, so they can be adapted under MIT. The GPU firmware is a
-binary with its own redistribution license, like the Intel 6300 firmware.
-LiberNT's x64 emulator is a third-party project and
-cannot be included under the [first-party code rule](../CONTRIBUTING.md#pull-requests).
+Check each file's license before adapting it, keep its notices and record
+reuse in `DESIGN-REFERENCES.txt`. Use GPL-2.0-only Linux drivers to understand
+hardware without copying their code. Check the license on each PowerVR file
+for an MIT option. The GPU firmware has separate redistribution terms.
+The [first-party code rule](../CONTRIBUTING.md#pull-requests) applies to the
+x86 and x64 translator.
 
 ## Proposed AGENTS.md change
 
