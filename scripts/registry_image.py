@@ -73,8 +73,11 @@ class Image:
         u32(header,508,1 if checksum==0 else checksum-1 if checksum==NIL else checksum)
         return header+hbin
 
-def build(root,tests=False,device_case=None,output=None):
+def build(root,tests=False,device_case=None,output=None,nt_build=None):
     configuration=json.loads((root/'boot/registry.json').read_text(encoding='utf-8'))
+    if nt_build is not None:
+        profile=configuration['SOFTWARE'][r'Microsoft\Windows NT\CurrentVersion']
+        profile['CurrentBuildNumber']['data']=str(nt_build)
     output=Path(output) if output is not None else root/'target/registry'
     output.mkdir(parents=True,exist_ok=True)
     if device_case=='device-disabled':

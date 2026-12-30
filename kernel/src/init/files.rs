@@ -42,24 +42,28 @@ macro_rules! path {
 }
 // Verification trees use a single boot module to avoid a loader
 // command per texture. Each record holds a relative ASCII path and a
-// page-aligned payload. Version 2 marks private RAM files in the high bit of the path length.
+// page-aligned payload. Bit 31 marks private RAM files since version 2.
+// Version 3 adds bit 30 for a directory accepting new DOSFS entries.
 fn mount_tree(
     volume: &mut SystemVolume,
     names: &mut core::slice::IterMut<'static, [u16; 128]>,
     mut bytes: &'static [u8],
     memory: &mut deados_kernel::memory::PhysicalMemory<'_>,
 ) -> Result<(), &'static str> {
-    let version_two = bytes.starts_with(b"DOSTREE2");
-    if !version_two && !bytes.starts_with(b"DOSTREE1") {
-        return Err("bad fixture signature");
-    }
+    let flags = match bytes.get(..8) {
+        Some(b"DOSTREE1") => 0,
+        Some(b"DOSTREE2") => 1 << 31,
+        Some(b"DOSTREE3") => 3 << 30,
+        _ => return Err("bad fixture signature"),
+    };
     bytes = &bytes[8..];
     let mut offset = 8usize;
     while !bytes.is_empty() {
         let header = bytes.get(..8).ok_or("short fixture header")?;
         let record = u32::from_le_bytes(header[..4].try_into().unwrap());
-        let writable = version_two && record >> 31 != 0;
-        let name_len = if writable { record & 0x7fff_ffff } else { record } as usize;
+        let writable = record & flags & (1 << 31) != 0;
+        let directory = record & flags & (1 << 30) != 0;
+        let name_len = (record & !flags) as usize;
         let size = u32::from_le_bytes(header[4..].try_into().unwrap()) as usize;
         let path = names.next().ok_or("fixture file capacity")?;
         let prefix = ROOT.len() + 1;
@@ -84,7 +88,12 @@ fn mount_tree(
             times: [0; 4],
             attributes: if writable { 0x20 } else { 0x21 },
         };
-        if writable {
+        if directory {
+            if writable || size != 0 {
+                return Err("invalid fixture directory flags or size");
+            }
+            volume.add_boot_directory(path).map_err(|_| "invalid fixture directory")?;
+        } else if writable {
             let name = names.next().ok_or("fixture name capacity")?;
             let run = memory.allocate_run(size.div_ceil(4096).max(1))
                 .map_err(|_| "insufficient fixture RAM")?;

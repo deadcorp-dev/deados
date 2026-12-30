@@ -9,23 +9,30 @@ once before the first process. Firmware RAM modules remain immutable files in
 the same namespace.
 
 `scripts/storage_image.py` exclusively creates a new raw disk. It never rewrites
-an existing path. The current format has 65,792 sectors (33,685,504 bytes).
-This is an owned data format; it does not parse NTFS or Windows installations.
+an existing path. The default format has 65,792 sectors (33,685,504 bytes).
+The device length selects one of three supported layouts before either
+root is trusted. The desktop installer still uses 30 records.
 
-Two 65,536-byte root banks occupy sectors 0–127 and 128–255. Each root contains
+| Records | Sectors | Bytes per root | First data sector |
+| ---: | ---: | ---: | ---: |
+| 16 | 65,792 | 65,536 | 256 |
+| 30 | 123,136 | 65,536 | 256 |
+| 320 | 1,313,536 | 720,896 | 2,816 |
+
+Two consecutive root banks start at sector zero. Each root contains
 the eight-byte `DOSFS01\0` signature, format version, entry count, monotonically
 increasing commit sequence and next file identifier, declared geometry and
 record size. Integers are little endian. The root's final four bytes contain
 the IEEE CRC-32 of all preceding bytes. Reserved bytes must be zero.
 
-Sixteen 2,112-byte records begin at root byte 64. Each contains the retained
+The 2,112-byte records begin at root byte 64. Each contains the retained
 64-bit file identifier, logical byte length, four NT timestamps, attributes,
 extent-bank selector, file/directory kind, UTF-16 name length, data CRC-32 and
 up to 1,024 UTF-16 units of absolute namespace path. Unused records are zero.
 The selected name policy admits ASCII and compares case insensitively; it does
 not claim the full NT Unicode collation policy.
 
-Data starts at sector 256. Each record has two fixed 1 MiB extents. A write
+Data follows the second root. Each record has two fixed 1 MiB extents. A write
 fills the inactive extent and flushes the device before writing the inactive
 root with its new length, checksum and sequence. A second device flush precedes
 publication of that root and the corresponding RAM state. EOF changes use the

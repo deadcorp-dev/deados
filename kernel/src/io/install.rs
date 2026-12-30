@@ -13,7 +13,7 @@ const END: usize = (START + VOLUME) * SECTOR;
 const DATA: Partition = Partition {
     number: 2,
     start: (START + VOLUME) as u64,
-    sectors: fs::sectors_for(fs::MAX_FILES),
+    sectors: fs::sectors_for(fs::INSTALL_FILES),
     kind: Kind::Mbr {
         type_id: 0xda,
         bootable: false,

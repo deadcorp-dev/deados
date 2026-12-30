@@ -10,17 +10,21 @@ use super::{
 const FILES: usize = 16;
 pub const CAPACITY: usize = 1 << 20;
 pub const ROOT_BYTES: usize = 65536;
-const ROOT_SECTORS: usize = ROOT_BYTES / SECTOR;
 pub const RECORD_BYTES: usize = 2112;
-// Preserve the original geometry. A larger image can use the unused
-// record space in the same 64 KiB root without moving either root bank.
-pub const MAX_FILES: usize = (ROOT_BYTES - 64 - 4) / RECORD_BYTES;
-const _: () = assert!(MAX_FILES == 30);
+pub const INSTALL_FILES: usize = 30;
+pub const MAX_FILES: usize = 320;
+// Both legacy geometries use 64 KiB banks. Determine the size from the
+// device length, never from an unverified root (either bank may be torn).
+pub const fn root_bytes(files: usize) -> usize {
+    (64 + files * RECORD_BYTES + 4).div_ceil(ROOT_BYTES) * ROOT_BYTES
+}
+pub const MAX_ROOT_BYTES: usize = root_bytes(MAX_FILES);
+const _: () = assert!(root_bytes(INSTALL_FILES) == ROOT_BYTES);
 pub(super) const fn sectors_for(files: usize) -> u64 {
-    (2 * ROOT_BYTES / SECTOR + files * 2 * CAPACITY / SECTOR) as u64
+    (2 * root_bytes(files) / SECTOR + files * 2 * CAPACITY / SECTOR) as u64
 }
 pub fn geometry(sectors: u64) -> Option<usize> {
-    [FILES, MAX_FILES].into_iter().find(|&n| sectors_for(n) == sectors)
+    [FILES, INSTALL_FILES, MAX_FILES].into_iter().find(|&n| sectors_for(n) == sectors)
 }
 pub const MAGIC: &[u8; 8] = b"DOSFS01\0";
 const FIRST_ID: u64 = 1 << 40;
@@ -37,10 +41,10 @@ pub struct Record {
 }
 pub struct Store<'a, D> {
     device: D,
-    roots: &'a mut [[u8; ROOT_BYTES]; 2],
+    roots: [&'a mut [u8]; 2],
     // Differences between the two roots on disk, independent of any
     // uncommitted changes to the staging buffer.
-    different: [bool; ROOT_SECTORS],
+    different: [u64; (MAX_ROOT_BYTES / SECTOR).div_ceil(64)],
     slots: usize,
     active: usize,
     poisoned: bool,
@@ -101,10 +105,10 @@ pub(super) fn empty_roots(mut emit: impl FnMut(&[u8]) -> Result<(), Error>) -> R
     let mut chunk = [0; 4096];
     chunk[..8].copy_from_slice(MAGIC);
     chunk[8..12].copy_from_slice(&1u32.to_le_bytes());
-    chunk[12..16].copy_from_slice(&(MAX_FILES as u32).to_le_bytes());
+    chunk[12..16].copy_from_slice(&(INSTALL_FILES as u32).to_le_bytes());
     chunk[16..24].copy_from_slice(&1u64.to_le_bytes());
     chunk[24..32].copy_from_slice(&FIRST_ID.to_le_bytes());
-    chunk[32..40].copy_from_slice(&sectors_for(MAX_FILES).to_le_bytes());
+    chunk[32..40].copy_from_slice(&sectors_for(INSTALL_FILES).to_le_bytes());
     chunk[40..48].copy_from_slice(&(CAPACITY as u64).to_le_bytes());
     chunk[48..52].copy_from_slice(&(RECORD_BYTES as u32).to_le_bytes());
     let mut crc = u32::MAX;
@@ -141,8 +145,8 @@ fn valid_name(name: &[u16]) -> bool {
         && !name.windows(2).any(|p| p == [92, 92])
         && !name.split(|u| *u == 92).any(|p| p == [46] || p == [46, 46])
 }
-fn record(root: &[u8; ROOT_BYTES], slot: usize) -> Result<Option<Record>, Error> {
-    if slot >= MAX_FILES {
+fn record(root: &[u8], slot: usize) -> Result<Option<Record>, Error> {
+    if slot >= (root.len() - 68) / RECORD_BYTES {
         return Err(Error::Range);
     }
     let at = 64 + slot * RECORD_BYTES;
@@ -203,7 +207,7 @@ fn record(root: &[u8; ROOT_BYTES], slot: usize) -> Result<Option<Record>, Error>
         checksum,
     }))
 }
-fn put_record(root: &mut [u8; ROOT_BYTES], slot: usize, rec: &Record) {
+fn put_record(root: &mut [u8], slot: usize, rec: &Record) {
     let at = 64 + slot * RECORD_BYTES;
     let bytes = &mut root[at..at + RECORD_BYTES];
     bytes.fill(0);
@@ -224,24 +228,32 @@ fn put_record(root: &mut [u8; ROOT_BYTES], slot: usize, rec: &Record) {
         pair.copy_from_slice(&unit.to_le_bytes());
     }
 }
-fn data_sector(slot: usize, bank: usize) -> u64 {
-    (2 * ROOT_BYTES / SECTOR + (slot * 2 + bank) * CAPACITY / SECTOR) as u64
+fn data_sector(slots: usize, slot: usize, bank: usize) -> u64 {
+    (2 * root_bytes(slots) / SECTOR + (slot * 2 + bank) * CAPACITY / SECTOR) as u64
 }
 impl<'a, D: Block> Store<'a, D> {
-    pub fn mount(mut device: D, roots: &'a mut [[u8; ROOT_BYTES]; 2]) -> Result<Self, Error> {
+    pub fn mount<const N: usize>(mut device: D, roots: &'a mut [[u8; N]; 2]) -> Result<Self, Error> {
         let slots = geometry(device.sectors()).ok_or(Error::Unsupported)?;
+        let bytes = root_bytes(slots);
+        if N < bytes {
+            return Err(Error::Range);
+        }
+        let [a, b] = roots;
+        let mut roots = [&mut a[..bytes], &mut b[..bytes]];
         for (bank, root) in roots.iter_mut().enumerate() {
             for (i, chunk) in root.chunks_exact_mut(SECTOR).enumerate() {
                 device.read(
-                    (bank * ROOT_BYTES / SECTOR + i) as u64,
+                    (bank * bytes / SECTOR + i) as u64,
                     chunk.try_into().unwrap(),
                 )?;
             }
         }
-        let different = core::array::from_fn(|i| {
-            let range = i * SECTOR..(i + 1) * SECTOR;
-            roots[0][range.clone()] != roots[1][range]
-        });
+        let mut different = [0; (MAX_ROOT_BYTES / SECTOR).div_ceil(64)];
+        for (i, (a, b)) in roots[0].chunks_exact(SECTOR).zip(roots[1].chunks_exact(SECTOR)).enumerate() {
+            if a != b {
+                different[i / 64] |= 1 << (i % 64);
+            }
+        }
         let mut mounted = Self {
             device,
             roots,
@@ -277,10 +289,10 @@ impl<'a, D: Block> Store<'a, D> {
             || u64_at(root, 16) == 0
             || u64_at(root, 24) < FIRST_ID
             || root[52..64].iter().any(|b| *b != 0)
-            || root[64 + self.slots * RECORD_BYTES..ROOT_BYTES - 4]
+            || root[64 + self.slots * RECORD_BYTES..root.len() - 4]
                 .iter()
                 .any(|b| *b != 0)
-            || checksum(&root[..ROOT_BYTES - 4]) != u32_at(root, ROOT_BYTES - 4)
+            || checksum(&root[..root.len() - 4]) != u32_at(root, root.len() - 4)
         {
             return Ok(None);
         }
@@ -308,7 +320,7 @@ impl<'a, D: Block> Store<'a, D> {
             let mut index = 0;
             while remaining != 0 {
                 self.device
-                    .read(data_sector(i, rec.bank) + index, &mut sector)?;
+                    .read(data_sector(self.slots, i, rec.bank) + index, &mut sector)?;
                 let take = remaining.min(SECTOR);
                 crc = update(crc, &sector[..take]);
                 remaining -= take;
@@ -362,7 +374,7 @@ impl<'a, D: Block> Store<'a, D> {
         let mut at = 0;
         while at < rec.length {
             self.device.read(
-                data_sector(slot, rec.bank) + (at / SECTOR) as u64,
+                data_sector(self.slots, slot, rec.bank) + (at / SECTOR) as u64,
                 &mut sector,
             )?;
             let take = (rec.length - at).min(SECTOR);
@@ -391,7 +403,7 @@ impl<'a, D: Block> Store<'a, D> {
         if rec.kind != Kind::File {
             return Err(Error::Range);
         }
-        let base = data_sector(slot, rec.bank) * SECTOR as u64;
+        let base = data_sector(self.slots, slot, rec.bank) * SECTOR as u64;
         action(rec.length, &mut |offset, output| {
             read_old_extent(&mut self.device, base, rec.length, offset, output)
         })
@@ -423,18 +435,21 @@ impl<'a, D: Block> Store<'a, D> {
             .checked_add(1)
             .ok_or(Error::Full)?;
         self.roots[next][16..24].copy_from_slice(&sequence.to_le_bytes());
-        let crc = checksum(&self.roots[next][..ROOT_BYTES - 4]);
-        self.roots[next][ROOT_BYTES - 4..].copy_from_slice(&crc.to_le_bytes());
+        let bytes = self.roots[next].len();
+        let crc = checksum(&self.roots[next][..bytes - 4]);
+        self.roots[next][bytes - 4..].copy_from_slice(&crc.to_le_bytes());
         self.poisoned = true;
         for (i, chunk) in self.roots[next].chunks_exact(SECTOR).enumerate() {
             // The inactive bank may be a generation behind, or invalid at
             // mount. Skip only sectors known equal across all three images.
             let changed = chunk != &self.roots[self.active][i * SECTOR..(i + 1) * SECTOR];
-            if changed || self.different[i] {
+            let mask = 1u64 << (i % 64);
+            let word = &mut self.different[i / 64];
+            if changed || *word & mask != 0 {
                 self.device
-                    .write((next * ROOT_SECTORS + i) as u64, chunk.try_into().unwrap())?;
+                    .write((next * bytes / SECTOR + i) as u64, chunk.try_into().unwrap())?;
             }
-            self.different[i] = changed;
+            *word = (*word & !mask) | if changed { mask } else { 0 };
         }
         self.device.flush()?;
         self.active = next;
@@ -515,12 +530,12 @@ impl<'a, D: Block> Store<'a, D> {
             return Err(Error::Range);
         }
         let next = self.stage()?;
-        let old = data_sector(slot, rec.bank) * SECTOR as u64;
+        let old = data_sector(self.slots, slot, rec.bank) * SECTOR as u64;
         let old_length = rec.length;
         rec.bank = 1 - rec.bank;
         rec.length = length;
         rec.basic = basic;
-        let base = data_sector(slot, rec.bank);
+        let base = data_sector(self.slots, slot, rec.bank);
         let mut crc = u32::MAX;
         match stream_replacement(
             &mut self.device,
@@ -748,7 +763,8 @@ mod tests {
         }
         fn with_slots(slots: usize) -> Self {
             let mut disk = Self { sectors: sectors_for(slots), ..Self::default() };
-            let mut root = Box::new([0; ROOT_BYTES]);
+            let bytes = root_bytes(slots);
+            let mut root = std::vec![0; bytes];
             root[..8].copy_from_slice(MAGIC);
             root[8..12].copy_from_slice(&1u32.to_le_bytes());
             root[12..16].copy_from_slice(&(slots as u32).to_le_bytes());
@@ -757,8 +773,8 @@ mod tests {
             root[32..40].copy_from_slice(&disk.sectors.to_le_bytes());
             root[40..48].copy_from_slice(&(CAPACITY as u64).to_le_bytes());
             root[48..52].copy_from_slice(&(RECORD_BYTES as u32).to_le_bytes());
-            let crc = checksum(&root[..ROOT_BYTES - 4]);
-            root[ROOT_BYTES - 4..].copy_from_slice(&crc.to_le_bytes());
+            let crc = checksum(&root[..bytes - 4]);
+            root[bytes - 4..].copy_from_slice(&crc.to_le_bytes());
             for (i, chunk) in root.chunks_exact(SECTOR).enumerate() {
                 disk.stable.insert(i as u64, chunk.try_into().unwrap());
             }
@@ -819,14 +835,14 @@ mod tests {
     #[test]
     fn enlarged_volume_checks_geometry_and_recovers_the_last_slot() {
         let mut roots = Box::new([[0; ROOT_BYTES]; 2]);
-        let mut wrong = Disk::with_slots(MAX_FILES);
+        let mut wrong = Disk::with_slots(INSTALL_FILES);
         wrong.sectors = sectors_for(FILES);
         assert!(matches!(Store::mount(wrong, &mut roots), Err(Error::Corrupt)));
-        assert_eq!(geometry(sectors_for(MAX_FILES) - 1), None);
+        assert_eq!(geometry(sectors_for(INSTALL_FILES) - 1), None);
 
-        let mut store = Store::mount(Disk::with_slots(MAX_FILES), &mut roots).unwrap();
+        let mut store = Store::mount(Disk::with_slots(INSTALL_FILES), &mut roots).unwrap();
         let mut path = PATH;
-        for i in 0..MAX_FILES {
+        for i in 0..INSTALL_FILES {
             *path.last_mut().unwrap() = u16::from(b"0123456789bcdefghijklmnopqrstu"[i]);
             store.create(&path, Kind::File, basic()).unwrap();
         }
@@ -834,10 +850,48 @@ mod tests {
         assert_eq!(store.create(&PATH, Kind::File, basic()), Err(Error::Full));
         let disk = store.device.power_loss(false);
         let mut store = Store::mount(disk, &mut roots).unwrap();
-        let last = store.entry(MAX_FILES - 1).unwrap().unwrap();
+        let last = store.entry(INSTALL_FILES - 1).unwrap().unwrap();
         assert_eq!(&last.name[..last.units], &path);
         store.remove(last.id).unwrap();
         assert_eq!(store.free_slots(), Ok(1));
+    }
+
+    #[test]
+    fn large_volume_round_trips_last_extent_and_recovers_older_root() {
+        assert_eq!(geometry(1_313_536), Some(MAX_FILES));
+        assert_eq!(geometry(1_313_535), None);
+        let mut small = Box::new([[0; ROOT_BYTES]; 2]);
+        assert!(matches!(
+            Store::mount(Disk::with_slots(MAX_FILES), &mut small),
+            Err(Error::Range)
+        ));
+        let mut buffer = std::vec![0u8; 2 * MAX_ROOT_BYTES];
+        let roots: &mut [[u8; MAX_ROOT_BYTES]; 2] =
+            buffer.as_chunks_mut::<MAX_ROOT_BYTES>().0.try_into().unwrap();
+        let mut store = Store::mount(Disk::with_slots(MAX_FILES), roots).unwrap();
+        let id = store.create(&PATH, Kind::File, basic()).unwrap();
+        // A sparse directory exercises the final record without 319 commits.
+        let next = store.stage().unwrap();
+        let at = 64 + (MAX_FILES - 1) * RECORD_BYTES;
+        store.roots[next].copy_within(64..64 + RECORD_BYTES, at);
+        store.roots[next][64..64 + RECORD_BYTES].fill(0);
+        store.commit(next).unwrap();
+        store.replace_data(id, b"old", basic()).unwrap();
+        let contents = std::vec![0xab; CAPACITY];
+        store.replace_data(id, &contents, basic()).unwrap();
+        let disk = store.into_device().power_loss(false);
+        let mut store = Store::mount(disk, roots).unwrap();
+        assert_eq!(store.free_slots(), Ok(MAX_FILES - 1));
+        let mut bytes = [0; 8];
+        assert_eq!(store.read_at(id, CAPACITY - 8, &mut bytes), Ok(8));
+        assert_eq!(bytes, [0xab; 8]);
+        let active = store.active;
+        let mut disk = store.into_device();
+        let sector = ((active + 1) * MAX_ROOT_BYTES / SECTOR - 1) as u64;
+        disk.stable.get_mut(&sector).unwrap()[SECTOR - 1] ^= 1;
+        let mut store = Store::mount(disk, roots).unwrap();
+        assert_eq!(store.load(id, &mut bytes), Ok(3));
+        assert_eq!(&bytes[..3], b"old");
     }
 
     #[test]
@@ -1020,7 +1074,7 @@ mod tests {
         fs.replace_data(id, b"second", basic()).unwrap();
         let rec = fs.entry(0).unwrap().unwrap();
         let mut disk = fs.into_device();
-        disk.stable.get_mut(&data_sector(0, rec.bank)).unwrap()[0] ^= 1;
+        disk.stable.get_mut(&data_sector(FILES, 0, rec.bank)).unwrap()[0] ^= 1;
         let mut fs = Store::mount(disk, &mut roots).unwrap();
         let mut bytes = [0; 8];
         assert_eq!(fs.load(id, &mut bytes), Ok(5));

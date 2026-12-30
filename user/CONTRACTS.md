@@ -3201,8 +3201,11 @@ input. A successful call leaves the last error unchanged.
 
 The mounted system namespace has a shared 8192-node budget. Writable data buffers,
 handles, loaded-image tables and individual object pools retain separate bounds.
-The writable [DOSFS data volume](../docs/HARDWARE.md) has 16 records by
-default or 30 when created with `--files 30`.
+The writable [DOSFS data volume](../boot/storage.md) has 16 records by
+default. For a new image, `scripts/storage_image.py` also accepts
+`--files 30` or `--files 320`. The desktop installer uses 30 records.
+Each file or directory consumes one record. The file size limit is 1 MiB
+in all three layouts.
 
 ## Shared OS data
 

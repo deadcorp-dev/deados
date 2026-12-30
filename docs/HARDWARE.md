@@ -2435,14 +2435,16 @@ implicit parent path also consumes an entry. The on-disk DOSFS record
 limit is independent of this table.
 
 A fresh DOSFS volume uses five records for the Default user directory tree,
-including Local and Roaming under AppData. The default geometry has 16
-records. For a new 30-record disk, use `python scripts/storage_image.py
---files 30 new-data.raw`. Each directory or file uses one record. Both
-profiles use 64 KiB alternating roots and two 1 MiB banks per record.
+including Local and Roaming under AppData. Each directory or file uses one
+record with two 1 MiB banks. Only one bank contributes to usable capacity.
+The default 16-record and optional 30-record images use 64 KiB root banks.
+For a larger disposable data disk, run
+`python scripts/storage_image.py --files 320 new-data.raw`. This geometry
+uses 704 KiB root banks and retains the 1 MiB limit per file.
 The [desktop installer](#desktop-installer) uses the 30-record layout
 for the data partition on eligible fixed disks.
-The sector count and root geometry must match. Older kernels only recognize
-the 16-record profile. A full older volume without a roaming directory
+The sector count and root geometry must match. Existing images keep their
+original geometry. A full older volume without a roaming directory
 stays mounted without that directory.
 
 FAT12/16/32, exFAT and NTFS are first-party Rust implementations based on

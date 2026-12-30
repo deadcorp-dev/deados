@@ -8,7 +8,7 @@ use deados_kernel::io::{
     fs::{self, Store},
     storage::Error,
 };
-static mut ROOTS: [[u8; fs::ROOT_BYTES]; 2] = [[0; fs::ROOT_BYTES]; 2];
+static mut ROOTS: [[u8; fs::MAX_ROOT_BYTES]; 2] = [[0; fs::MAX_ROOT_BYTES]; 2];
 static mut NAMES: [[u16; 1024]; fs::MAX_FILES] = [[0; 1024]; fs::MAX_FILES];
 static mut STAGING: [u8; fs::CAPACITY] = [0; fs::CAPACITY];
 /// Called once before any user process, on the BSP with exclusive static

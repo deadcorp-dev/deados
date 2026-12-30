@@ -51,6 +51,10 @@ parser.add_argument('--fixture-tree', type=Path,
     help='Add a verification-only tree of boot files to a new, private ISO')
 parser.add_argument('--fixture-writable', action='append', default=[], metavar='PATH',
     help='Copy a relative verification tree file into private RAM at boot')
+parser.add_argument('--fixture-writable-dir', action='append', default=[], metavar='PATH',
+    help='Allow new DOSFS entries directly inside a verification tree directory')
+parser.add_argument('--fixture-nt-build', type=int, metavar='NUMBER',
+    help='Set the NT build in the private boot registry for version-dependent API tests')
 controller = parser.add_mutually_exclusive_group()
 controller.add_argument('--verify-ehci', action='store_true',
     help='Check EHCI storage and DMA teardown on a separate verification ISO')
@@ -71,14 +75,17 @@ if (args.wifi_profile_key or args.wifi_profile_drive) and not args.iwl6300_wifi:
     parser.error('Wi-Fi profile options require --iwl6300-wifi')
 verify_controller = args.verify_hda or args.verify_xhci or args.verify_ehci
 writable = set(args.fixture_writable)
+directories = set(args.fixture_writable_dir)
 if args.virgl_kernel and not args.dev_lab:
     parser.error('--virgl-kernel requires --dev-lab')
 if args.d3d11_lab_runtime and not args.dev_lab:
     parser.error('--d3d11-lab-runtime requires --dev-lab')
 if args.dev_lab and not args.fixture_tree:
     parser.error('--dev-lab requires a private fixture ISO')
-if writable and not args.fixture_tree:
-    parser.error('--fixture-writable requires --fixture-tree')
+if (writable or directories) and not args.fixture_tree:
+    parser.error('Writable fixtures require --fixture-tree')
+if args.fixture_nt_build is not None and (not args.fixture_tree or not 0 <= args.fixture_nt_build <= 65535):
+    parser.error('--fixture-nt-build requires --fixture-tree and a build number in 0..65535')
 if args.fixture_tree and (args.compat32_fixture or verify_controller or args.provider_fixture
         or not args.output or args.output.exists() or not args.fixture_tree.is_dir()
         or args.output.resolve() == (args.root/'target/deados.iso').resolve()):
@@ -155,7 +162,7 @@ if args.iwl6300_wifi:
     modules.append(('wifi.key', 'wifi-profile-key'))
     print('Private Wi-Fi image includes the profile key. Keep it private.', flush=True)
 from registry_image import build
-for name in build(root,output=image/'boot'):
+for name in build(root,output=image/'boot',nt_build=args.fixture_nt_build):
     modules.append((name,'registry-'+name))
 for name in ['explorer.exe','control.exe','run.exe','winver.exe','taskmgr.exe','devmgmt.exe','dxdiag.exe','cmd.exe','winmine.exe','glxgears.exe','notepad.exe','calc.exe']:
     shutil.copyfile(root/'target/user'/name,image/'boot'/name)
@@ -231,24 +238,30 @@ if args.fixture_tree:
     # Keep the executable, configuration and media in the same boot
     # volume. A single module also preserves spaces in asset names.
     with (image/'boot/fixture-tree').open('xb') as archive:
-        archive.write(b'DOSTREE2' if writable else b'DOSTREE1')
+        archive.write(b'DOSTREE3' if directories else b'DOSTREE2' if writable else b'DOSTREE1')
         for source in sorted(args.fixture_tree.rglob('*')):
             if source.is_symlink():
                 parser.error('Verification files cannot be symlinks')
-            if not source.is_file():
-                continue
             name = source.relative_to(args.fixture_tree).as_posix()
-            size = source.stat().st_size
+            directory = name in directories and source.is_dir()
+            if not directory and not source.is_file():
+                continue
+            size = 0 if directory else source.stat().st_size
             if (len(name) > 109 or not name.isascii() or not name.isprintable()
                     or any(c in name for c in '\\:*?"<>|') or size >= 1 << 32):
                 parser.error(f'Unsupported boot file {name}')
             flags = 0
-            if name in writable:
+            if directory:
+                directories.remove(name)
+                flags = 1 << 30
+            elif name in writable:
                 writable.remove(name)
                 flags = 1 << 31
             archive.write(struct.pack('<II', len(name) | flags, size))
             archive.write(name.encode('ascii'))
             archive.write(bytes(-archive.tell() % 4096))
+            if directory:
+                continue
             start = archive.tell()
             with source.open('rb') as data:
                 shutil.copyfileobj(data, archive)
@@ -256,6 +269,8 @@ if args.fixture_tree:
                 parser.error(f'File changed during verification build: {name}')
     if writable:
         parser.error(f'Unknown writable fixture files: {sorted(writable)}')
+    if directories:
+        parser.error(f'Unknown writable fixture directories: {sorted(directories)}')
     modules.append(('fixture-tree','fixture-tree'))
 if args.provider_fixture:
     shutil.copyfile(args.provider_fixture, image/'boot/ct.exe')

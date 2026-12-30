@@ -373,10 +373,19 @@ impl<'a, const N: usize> Volume<'a, N> {
         self.install_owned(path, Kind::File, basic, bytes, None)
     }
     fn prepare_file(&mut self, path: &'a [u16], basic: Basic) -> Result<(), Error> {
-        self.admit_name(path)?;
         if basic.attributes & 16 != 0 {
             return Err(Error::Name);
         }
+        self.prepare_boot_path(path)
+    }
+    /// Create a fixed boot directory whose new children belong to the
+    /// data volume. Implicit ancestors and immutable files stay read-only.
+    pub fn add_boot_directory(&mut self, path: &'a [u16]) -> Result<(), Error> {
+        self.prepare_boot_path(path)?;
+        self.mount_directory(path, true).map(|_| ())
+    }
+    fn prepare_boot_path(&mut self, path: &'a [u16]) -> Result<(), Error> {
+        self.admit_name(path)?;
         if self.find(path, true).is_some() {
             return Err(Error::Duplicate);
         }
@@ -1592,6 +1601,27 @@ mod tests {
         volume.delete(node).unwrap();
         assert!(volume.lookup(None, &path, false).is_err());
     }
+    #[test]
+    fn boot_directory_accepts_new_children_only_at_the_requested_level() {
+        let root = wide("\\Device\\BootVolume");
+        let dir = wide("\\Device\\BootVolume\\App\\Cache");
+        let file = wide("\\Device\\BootVolume\\App\\Cache\\data");
+        let new = wide("\\Device\\BootVolume\\App\\Cache\\new");
+        let sibling = wide("\\Device\\BootVolume\\App\\other");
+        let mut name = [0; 128];
+        let mut volume = Volume::<6>::new(&root).unwrap();
+        volume.donate(Buffers { name: &mut name, data: &mut [] }).unwrap();
+        volume.add_boot_directory(&dir).unwrap();
+        assert_eq!(volume.add_boot_directory(&dir), Err(Error::Duplicate));
+        volume.add_file(&file, b"immutable", Basic { times: [0; 4], attributes: 0x21 }).unwrap();
+        assert_eq!(volume.can_create(&new), Ok(()));
+        assert_eq!(volume.can_create(&sibling), Err(Error::ReadOnly));
+        let dir = volume.lookup(None, &dir, true).unwrap();
+        let file = volume.lookup(None, &file, true).unwrap();
+        assert_eq!(volume.can_delete(dir), Err(Error::ReadOnly));
+        assert!(!volume.info(file).unwrap().writable);
+    }
+
     #[test]
     fn persistent_root_can_admit_files_but_mount_points_are_not_removable() {
         let root = wide("\\Device\\BootVolume");

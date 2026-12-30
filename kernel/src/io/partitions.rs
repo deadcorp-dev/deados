@@ -483,13 +483,13 @@ impl PartitionDisks {
         Some(Discovery::Valid { table, children })
     }
     fn authored_ata(disk: &mut Ata) -> bool {
-        if fs::geometry(disk.sectors()).is_none() {
+        let Some(slots) = fs::geometry(disk.sectors()) else {
             return false;
-        }
+        };
         // Either alternating root may be the active one. Full DOSFS
         // validation still belongs to Store::mount, never to this sniff.
         let mut b = [0; SECTOR];
-        [0, (fs::ROOT_BYTES / SECTOR) as u64]
+        [0, (fs::root_bytes(slots) / SECTOR) as u64]
             .into_iter()
             .any(|lba| disk.read(lba, &mut b).is_ok() && &b[..8] == fs::MAGIC)
     }
