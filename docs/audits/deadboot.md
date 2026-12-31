@@ -588,3 +588,28 @@ raw disk image.
 
 These runs did not test a transfer that never completes, other IDE
 controllers or a physical disk.
+
+## Recorded verification for a C: volume that cannot be mounted
+
+A whole-disk C: image that could not be mounted stopped the boot with a
+panic. An installed C: partition already let the desktop start without it.
+[Both now do](../../boot/storage.md).
+
+The guests used QEMU 11.0.3 with KVM and 30-record images on the primary IDE
+channel. The kernel before the change panicked in every failing case.
+
+| C: image | Error | Result after the change |
+| --- | --- | --- |
+| Both roots fail their checksum | Corrupt | Desktop, image unchanged |
+| Valid roots with an orphaned folder, after a file was imported | Corrupt | Desktop, image unchanged |
+| Lasting read error in a stored file | Device | Desktop, image unchanged |
+| Lasting write error while the first mount creates the profile folders | Device | Desktop; mounted again without the error |
+| Healthy, three boots | None | Mounted, file written and read back |
+
+In each failing case, creating a file on C: failed and the guest shut down
+cleanly. Notepad reported error 5 and kept its document. The live ISO also
+started beside a damaged image, and Setup did not offer that disk.
+
+`scripts/verify_ssd.py` now starts the live ISO with a damaged whole-disk
+image. That phase failed before the change. All phases passed afterward, as
+did the 1,126 library tests, with 18 ignored. No physical disk was tested.

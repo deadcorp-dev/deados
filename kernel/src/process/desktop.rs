@@ -518,8 +518,7 @@ pub(crate) unsafe fn run(
             &mut devices.manager,
             &mut memory,
         )
-    }
-    .expect("owned data volume mount");
+    };
     if let Some(storage) = storage.as_mut() {
         devices.sync_storage(storage, files, &mut memory, &registry, 0);
         devices.removable.notify = false; // no windows have been created yet
@@ -547,8 +546,8 @@ pub(crate) unsafe fn run(
         }
     }
     bootlog::line(format_args!(
-        "deados: persistent storage mounted={}",
-        storage.is_some()
+        "deados: persistent C: mounted={}",
+        storage.as_ref().is_some_and(|s| s.store.borrow().has_boot())
     ));
     if boot
         .command()

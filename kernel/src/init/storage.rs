@@ -14,6 +14,8 @@ static mut STAGING: [u8; fs::STAGING_BYTES] = [0; fs::STAGING_BYTES];
 /// Called once before any user process, on the BSP with exclusive static
 /// storage and an already identified DOSFS owner. Every donated region is
 /// disjoint and retained; transport discovery belongs to device initialization.
+/// If C: cannot be mounted, the desktop starts without it. Boot neither
+/// repairs nor formats it. None means that no disk exists or can appear.
 pub(crate) unsafe fn mount(
     volume: &mut crate::init::files::SystemVolume,
     device: Option<BootDisk>,
@@ -22,14 +24,14 @@ pub(crate) unsafe fn mount(
     partitions: &mut PartitionDisks,
     manager: &mut deados_kernel::io::pnp::Manager<DEVICE_CAPACITY>,
     memory: &mut deados_kernel::memory::PhysicalMemory<'_>,
-) -> Result<Option<DataVolume>, Error> {
+) -> Option<DataVolume> {
     let mut slots = [const { None }; deados_kernel::io::foreign::VOLUME_SLOTS];
     for (dst, disk) in slots.iter_mut().zip(external) {
         *dst = disk.map(MountDisk::Whole);
     }
     partitions.candidates(manager, &mut slots);
     if !removable && device.is_none() && slots.iter().all(Option::is_none) {
-        return Ok(None);
+        return None;
     }
     let scratch = unsafe { &mut *(&raw mut STAGING) };
     let mut cache = unsafe { Cache::new() };
@@ -50,7 +52,7 @@ pub(crate) unsafe fn mount(
             }
             store
         }
-        Err(error) if child.is_some() => {
+        Err(error) => {
             // A valid checksum does not guarantee a usable directory tree.
             // Retire unpublished children before their parents and leave the
             // immutable desktop available without exposing a partial profile.
@@ -58,19 +60,19 @@ pub(crate) unsafe fn mount(
                 volume.discard_import(node).expect("unpublished DOSFS node");
                 cache.discard_import(memory, node);
             }
+            let kind = if child.is_some() { "installed" } else { "whole-disk" };
             crate::drivers::bootlog::line(format_args!(
-                "deados: installed DOSFS unavailable ({error:?}); C: persistence disabled"
+                "deados: {kind} DOSFS unavailable ({error:?}); C: persistence disabled"
             ));
             None
         }
-        Err(error) => return Err(error),
     };
     let store = unsafe {
         Stores::mount(
             boot, slots, partitions, manager, volume, &mut cache, memory, scratch,
         )
     };
-    Ok(Some(DataVolume::new(store, cache, scratch)))
+    Some(DataVolume::new(store, cache, scratch))
 }
 unsafe fn mount_boot(
     volume: &mut crate::init::files::SystemVolume,

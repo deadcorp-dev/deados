@@ -9,7 +9,7 @@ import tempfile
 import time
 import zlib
 
-from storage_image import RECORD_BYTES, geometry, sparse
+from storage_image import RECORD_BYTES, create, geometry, sparse
 from verify_usb_write import click, digest, guest, point_at
 
 START = 65 << 20
@@ -66,13 +66,17 @@ def check_disk(disk, files, expected):
 def boot(folder, args, phase):
     log = folder / (phase + ".log")
     command = guest(args.iso.resolve(), log, args.kvm, desktop=True)
-    if phase not in ("setup", "live"):
+    if phase not in ("setup", "live", "whole"):
         # Boot only the installed disk. The common helper appends the CD at -boot.
         command = command[:command.index("-boot")]
     command += ["-device", "qemu-xhci,id=hc", "-device", "usb-kbd,bus=hc.0,port=1",
-                "-device", "usb-mouse,bus=hc.0,port=2", "-device", "ich9-ahci,id=sata",
-                "-drive", "if=none,file=test.raw,id=ssd,format=raw",
-                "-device", "ide-hd,drive=ssd,bus=sata.0"]
+                "-device", "usb-mouse,bus=hc.0,port=2"]
+    if phase == "whole":
+        command += ["-drive", "if=ide,index=0,file=whole.raw,format=raw"]
+    else:
+        command += ["-device", "ich9-ahci,id=sata",
+                    "-drive", "if=none,file=test.raw,id=ssd,format=raw",
+                    "-device", "ide-hd,drive=ssd,bus=sata.0"]
     if phase == "duplicate":
         command += ["-drive", "if=none,file=clone.raw,id=clone,format=raw",
                     "-device", "ide-hd,drive=clone,bus=sata.1"]
@@ -124,9 +128,10 @@ def boot(folder, args, phase):
                 time.sleep(0.6)
                 send("screendump complete.ppm")
                 select(648, 480)
-            elif phase in ("duplicate", "corrupt", "orphan", "live"):
+            elif phase in ("duplicate", "corrupt", "orphan", "live", "whole"):
                 if phase != "live":
-                    wait("duplicate installed DOSFS tag" if phase == "duplicate" else "installed DOSFS unavailable")
+                    wait({"duplicate": "duplicate installed DOSFS tag",
+                          "whole": "whole-disk DOSFS unavailable"}.get(phase, "installed DOSFS unavailable"))
                 if "mounted installed DOSFS" in log.read_text(errors="replace"):
                     raise RuntimeError("Unsafe boot store selection")
             else:
@@ -160,6 +165,15 @@ def boot(folder, args, phase):
 
 def run(folder, args):
     print(folder, flush=True)
+    # A whole-disk C: image whose only root fails its checksum.
+    whole = create(folder / "whole.raw", files=30)
+    with whole.open("r+b") as stream:
+        stream.seek(geometry(30)[0] - 4)
+        stream.write(bytes(4))
+    before = digest(whole)
+    boot(folder, args, "whole")
+    if digest(whole) != before:
+        raise RuntimeError("Modified damaged whole-disk image")
     disk = folder / "test.raw"
     root_bytes, _, sectors = geometry(args.files)
     with disk.open("xb") as stream:

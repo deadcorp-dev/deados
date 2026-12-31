@@ -51,7 +51,9 @@ A failed data write, root write or transaction flush poisons that mount for
 further mutations. Recovery reads both roots, validates record names, geometry,
 identities and all retained data checksums, and chooses the newest complete
 valid root. An older valid root can recover a torn transaction or corrupt new
-extent. No valid root is an error, never a request to format the disk. An extent
+extent. No valid root is an error, never a request to format the disk. If C:
+cannot be mounted for this or any other reason, the desktop starts without it
+and creating a file there fails with access denied. An extent
 that both roots retain is read once. Mount time therefore grows with the amount
 of stored data. Capacity is exact: directories also consume entries, files cannot
 exceed the layout's file size, and full media returns an error.
