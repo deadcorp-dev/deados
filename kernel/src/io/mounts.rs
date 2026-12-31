@@ -25,13 +25,13 @@ pub(crate) struct DataVolume {
     // The stopped BSP owns disk transport and independent staging.
     pub(crate) store: RefCell<Stores>,
     pub(crate) cache: Cache,
-    pub(crate) scratch: &'static mut [u8; fs::CAPACITY],
+    pub(crate) scratch: &'static mut [u8; fs::STAGING_BYTES],
 }
 impl DataVolume {
     pub(crate) fn new(
         store: Stores,
         cache: Cache,
-        scratch: &'static mut [u8; fs::CAPACITY],
+        scratch: &'static mut [u8; fs::STAGING_BYTES],
     ) -> Self {
         Self {
             store: RefCell::new(store),
@@ -1535,7 +1535,7 @@ impl Stores {
     }
     pub(crate) fn boot_space(&self) -> Result<(u64, u64), Error> {
         let Some(store) = &self.boot else { return Ok((0, 0)) };
-        let sectors = (fs::CAPACITY / 512) as u64;
+        let sectors = (store.file_limit() / 512) as u64;
         Ok((store.slots() as u64 * sectors, store.free_slots()? as u64 * sectors))
     }
     pub(crate) fn has_boot(&self) -> bool {
@@ -1645,7 +1645,8 @@ impl Stores {
             }
             external.layout().format.file_limit()
         } else {
-            fs::CAPACITY
+            // Without a data volume the creation itself is refused.
+            self.boot.as_ref().map_or(fs::STAGING_BYTES, Store::file_limit)
         })
     }
     pub(crate) fn read_file_at(

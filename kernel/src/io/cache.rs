@@ -19,7 +19,8 @@ use deados_kernel::{
 
 const PAGE: usize = 4096;
 const GROUP: usize = PAGE * READ_GROUP_PAGES;
-const SMALL: usize = fs::CAPACITY / PAGE;
+const SMALL_BYTES: usize = 1 << 20;
+const SMALL: usize = SMALL_BYTES / PAGE;
 const PAGES: usize = foreign::MAX_FILE_BYTES / PAGE;
 // A file's logical page budget is independent of the system's resident
 // cache budget. Compact indexes avoid a full Frame capability for every
@@ -88,8 +89,8 @@ impl FramePool {
 
 const FILES: usize = fs::MAX_FILES + foreign::NAMESPACE_SLOTS;
 const NO_MEMORY: u32 = 0xc000009a;
-// Keep one DOSFS bank's worth of page metadata inline per identity.
-// Larger foreign files borrow an additional physical allocation. Indices contain
+// Keep page metadata for the first `SMALL_BYTES` inline per identity.
+// Larger files borrow an additional physical allocation. Indices contain
 // frame-pool slot numbers, never independent owners of resident frames.
 struct Index<const N: usize> {
     stamps: [u32; N],
@@ -141,7 +142,7 @@ impl Record {
         if length > limit || self.large.as_ref().is_some_and(|l| l.frames.len() < needed) {
             return Err(Error::Range);
         }
-        if length <= fs::CAPACITY || self.large.is_some() {
+        if length <= SMALL_BYTES || self.large.is_some() {
             return Ok(());
         }
         let n = PAGES.max(needed);
@@ -175,7 +176,7 @@ impl Record {
     // After shrinking or rolling back, the caller has already released
     // all resident pages outside the retained range.
     fn trim(&mut self, memory: &mut PhysicalMemory<'_>) {
-        if self.length <= fs::CAPACITY
+        if self.length <= SMALL_BYTES
             && let Some(Extended {
                 stamps,
                 frames,
@@ -234,7 +235,7 @@ impl Record {
         }
     }
     fn stamp(&mut self, node: Node<'static>, data: &[u8]) {
-        assert!(data.len() <= fs::CAPACITY);
+        assert!(data.len() <= SMALL_BYTES);
         self.node = Some(node);
         self.length = data.len();
         for (index, chunk) in data.chunks(PAGE).enumerate() {

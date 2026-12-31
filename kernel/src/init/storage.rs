@@ -10,7 +10,7 @@ use deados_kernel::io::{
 };
 static mut ROOTS: [[u8; fs::MAX_ROOT_BYTES]; 2] = [[0; fs::MAX_ROOT_BYTES]; 2];
 static mut NAMES: [[u16; 1024]; fs::MAX_FILES] = [[0; 1024]; fs::MAX_FILES];
-static mut STAGING: [u8; fs::CAPACITY] = [0; fs::CAPACITY];
+static mut STAGING: [u8; fs::STAGING_BYTES] = [0; fs::STAGING_BYTES];
 /// Called once before any user process, on the BSP with exclusive static
 /// storage and an already identified DOSFS owner. Every donated region is
 /// disjoint and retained; transport discovery belongs to device initialization.
@@ -38,7 +38,7 @@ pub(crate) unsafe fn mount(
         _ => None,
     };
     let mut imported = [None; fs::MAX_FILES];
-    let boot = match unsafe { mount_boot(volume, device, &mut cache, scratch, &mut imported) } {
+    let boot = match unsafe { mount_boot(volume, device, &mut cache, memory, &mut imported) } {
         Ok(store) => {
             if let Some(id) = child {
                 manager
@@ -76,7 +76,7 @@ unsafe fn mount_boot(
     volume: &mut crate::init::files::SystemVolume,
     device: Option<BootDisk>,
     cache: &mut Cache,
-    scratch: &mut [u8; fs::CAPACITY],
+    memory: &mut deados_kernel::memory::PhysicalMemory<'_>,
     imported: &mut [Option<Node<'static>>; fs::MAX_FILES],
 ) -> Result<Option<Store<'static, BootDisk>>, Error> {
     let Some(device) = device else {
@@ -108,20 +108,21 @@ unsafe fn mount_boot(
         volume
             .parent(&rec.name[..rec.units])
             .map_err(|_| Error::Corrupt)?;
-        store.load(rec.id, scratch)?;
         let node = volume
             .install_persistent(
                 &rec.name[..rec.units],
                 rec.kind,
                 rec.basic,
                 rec.length,
-                fs::CAPACITY,
+                store.file_limit(),
                 rec.id,
             )
             .map_err(|_| Error::Corrupt)?;
         *pending.next().ok_or(Error::Full)? = Some(node);
         if rec.kind == Kind::File {
-            cache.register(node, &scratch[..rec.length])?;
+            store.load_with(rec.id, |length, read| {
+                cache.register_from(memory, node, length, read)
+            })?;
         }
     }
     const ROAMING: &str = "\\Device\\BootVolume\\Users\\Default\\AppData\\Roaming";
@@ -153,7 +154,7 @@ unsafe fn mount_boot(
                     result => result?,
                 };
                 let node = volume
-                    .install_persistent(name, Kind::Directory, basic, 0, fs::CAPACITY, id)
+                    .install_persistent(name, Kind::Directory, basic, 0, store.file_limit(), id)
                     .map_err(|_| Error::Full)?;
                 *pending.next().ok_or(Error::Full)? = Some(node);
             }
@@ -194,13 +195,13 @@ pub(crate) fn verify(
                 times: [1, 2, 3, 4],
                 attributes: 32,
             };
-            let id = mounted
-                .store
-                .get_mut()
+            let store = mounted.store.get_mut();
+            let limit = store.file_limit(&PATH).expect("mounted data volume");
+            let id = store
                 .create(&PATH, Kind::File, basic, memory)
                 .expect("persistent file creation");
             let node = volume
-                .install_persistent(&PATH, Kind::File, basic, 0, fs::CAPACITY, id)
+                .install_persistent(&PATH, Kind::File, basic, 0, limit, id)
                 .expect("persistent node publication");
             mounted.scratch[..expected.len()].copy_from_slice(&expected);
             mounted

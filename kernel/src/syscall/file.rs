@@ -738,7 +738,7 @@ fn create(world: &mut World, slot: usize, frame: &Context) -> Result<u32, u32> {
             .file_limit(&name.path[..name.units])
             .map_err(storage_error)?
     } else {
-        deados_kernel::io::fs::CAPACITY
+        deados_kernel::io::fs::STAGING_BYTES
     };
     if changing {
         if args[1] as u32 & !VALID_ATTRIBUTES != 0 {
@@ -1070,7 +1070,7 @@ fn write(world: &mut World, slot: usize, frame: &Context) -> Result<u32, u32> {
         let size = (info.length.unwrap() as usize).max(end);
         let time = world.clock.file_time().ok_or(0xc0000185u32)?;
         let basic = file(world, slot, frame.arg(0), 0)?.written_basic(info.basic, time);
-        if length > deados_kernel::io::fs::CAPACITY {
+        if length > deados_kernel::io::fs::STAGING_BYTES {
             if !persistent {
                 return Err(UNSUPPORTED);
             }

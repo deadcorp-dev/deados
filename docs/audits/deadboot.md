@@ -214,10 +214,12 @@ from sector one, the shared package and the corresponding suffix.
 On a target with space for both volumes, it substitutes a nonzero
 16-digit hexadecimal timestamp-counter tag in the package header.
 This tag selects a disk and provides no authentication. Setup writes an
-empty DOSFS root and clears the alternate root at LBA 133120. Its second
-MBR entry uses type `0xDA` as a private convention and spans exactly
-123136 sectors. The kernel checks the table, both extents, the stage
-locator and the package tag before opening a bounded partition view.
+empty DOSFS root at LBA 133120 and clears the alternate root after it. The
+second MBR entry uses type `0xDA` as a private convention. It spans exactly
+20976896, 1313536 or 123136 sectors, the largest
+[DOSFS layout](../../boot/storage.md) that fits. The kernel checks the
+table, both extents, the stage locator and the package tag before opening
+a bounded partition view.
 The DOSFS driver then validates roots and file checksums before
 publishing any names.
 
@@ -498,3 +500,55 @@ installed packages found the Wi-Fi command, firmware and key only on
 the Wi-Fi installation. Neither contained the live installer. These
 runs did not test radio association, UEFI, FAT16, physical power loss
 or a physical SSD.
+
+## Recorded verification for larger C: volumes
+
+The [disk format](../../boot/storage.md) gained a layout of 640 records with
+8 MiB per file. Setup now creates the largest layout that fits instead of
+always using 30 records. Existing images and installations keep their layout.
+
+The x86-64 Windows workspace library suite passed 1,121 tests with 18
+ignored. New checks cover layout selection from the device length, a quick
+format of every layout, a file of exactly the size limit in the last extent,
+recovery of the older root, repeated names and IDs, appends that write only
+changed pages, and recognition of each installed partition at boot.
+
+`python3 scripts/verify_ssd.py IMAGE --kvm --files N` passed with 30, 320 and
+640 records on the standard image. It used QEMU/KVM with SeaBIOS, an emulated
+ICH9 AHCI controller and disposable raw disks. The dialog showed the chosen
+entries and limit per file.
+
+The [limit probe](../../user/tests/modules/boot_volume_limits.rs) fills C:
+with one file of the maximum size, a writable mapping of half that size and
+empty files until no record is left. It checks that a write, a new end of
+file and a mapping past the limit fail. After a restart with the same disk it
+compares every byte, deletes the files and checks the free space. Build the
+kernel and both provider sets, then create the probe, a data disk and an
+image from the repository root:
+
+```powershell
+$dir = "target/boot-volume-$(New-Guid)"
+$null = New-Item -ItemType Directory "$dir/tree"
+python -B -c "import sys; sys.path.insert(0,'scripts'); from pathlib import Path; from verify_gl import compile_fixture; compile_fixture(Path(sys.argv[1]),'user/tests/modules/boot_volume_limits.rs','limits.exe')" "$dir/tree"
+python -B scripts/storage_image.py --files 640 "$dir/data.raw"
+wsl -d Debian -- python3 -B scripts/image.py . --fixture-tree "$dir/tree" --output "$dir/limits.iso"
+```
+
+Boot the image with `data.raw` as the primary IDE disk and start
+`C:\limits.exe` through Run. The kernel log reports its exit status. Shut
+the guest down and repeat with the same disk. For an installed disk, supply
+the probe on a separate FAT32 disk.
+
+| Kernel and C: disk | First run | After restart |
+| --- | --- | --- |
+| Before, 640-record image on legacy ATA | 40005: no C: volume | not run |
+| After, 30- and 640-record images on legacy ATA | 0 | 0 |
+| After, installed 30, 320 and 640 records on AHCI | 0 | 0 |
+| After, installed 640 records on VirtIO | 0 | 0 |
+
+Under QEMU/KVM, legacy ATA writes stay slow. The driver uses programmed I/O,
+and one MiB took 6 to 12 seconds, before and after the change. Reads
+improved from 731 to 17 milliseconds per MiB with multiple-sector commands
+and pauses between status reads. Prefer an installed AHCI or VirtIO disk
+for large files. These runs did not test physical disks or physical power
+loss.

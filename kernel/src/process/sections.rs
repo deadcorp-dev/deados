@@ -1063,8 +1063,8 @@ impl World {
         let result = (|| {
             let backing = self.section_backings.bodies().find(|b| b.matches(node));
             let mounted = self.storage.as_mut().ok_or(UNSUPPORTED)?;
-            for at in (0..bytes).step_by(fs::CAPACITY) {
-                let count = (bytes - at).min(fs::CAPACITY);
+            for at in (0..bytes).step_by(fs::STAGING_BYTES) {
+                let count = (bytes - at).min(fs::STAGING_BYTES);
                 let memory = if warm { Some(&mut self.memory) } else { None };
                 if let Some(backing) = backing {
                     backing.stage(&self.files, mounted, memory, offset + at, count)?;
@@ -1115,7 +1115,7 @@ impl World {
         if !persistent && backing.is_none() {
             return Ok(false);
         }
-        if bytes > deados_kernel::io::fs::CAPACITY {
+        if bytes > deados_kernel::io::fs::STAGING_BYTES {
             self.read_large_file(slot, node, offset as usize, bytes, destination)?;
             return Ok(true);
         }

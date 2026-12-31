@@ -1,7 +1,8 @@
 # Owned data volume
 
 The selected QEMU PC guest uses a primary-master legacy IDE disk with 512-byte
-logical sectors. `drivers/storage` owns ATA PIO and cache flush commands;
+logical sectors. `drivers/storage` owns cache flush commands and
+ATA PIO, with several sectors per data block when the disk supports it;
 `io/storage` defines the sector contract; `io/fs` owns the disk format and
 transaction protocol. `io/volume` owns live names, handles' node identities,
 metadata and donated byte buffers. `init/storage` mounts and donates storage
@@ -10,14 +11,19 @@ the same namespace.
 
 `scripts/storage_image.py` exclusively creates a new raw disk. It never rewrites
 an existing path. The default format has 65,792 sectors (33,685,504 bytes).
-The device length selects one of three supported layouts before either
-root is trusted. The desktop installer still uses 30 records.
+The device length selects one of four supported layouts before either
+root is trusted. The desktop installer uses the largest one with at least
+30 records that fits the disk.
 
-| Records | Sectors | Bytes per root | First data sector |
-| ---: | ---: | ---: | ---: |
-| 16 | 65,792 | 65,536 | 256 |
-| 30 | 123,136 | 65,536 | 256 |
-| 320 | 1,313,536 | 720,896 | 2,816 |
+| Records | Bytes per file | Sectors | Bytes per root | First data sector |
+| ---: | ---: | ---: | ---: | ---: |
+| 16 | 1,048,576 | 65,792 | 65,536 | 256 |
+| 30 | 1,048,576 | 123,136 | 65,536 | 256 |
+| 320 | 1,048,576 | 1,313,536 | 720,896 | 2,816 |
+| 640 | 8,388,608 | 20,976,896 | 1,376,256 | 5,376 |
+
+The 640-record image is 10 GiB long. The script leaves unwritten space
+unallocated on filesystems that support sparse files.
 
 Two consecutive root banks start at sector zero. Each root contains
 the eight-byte `DOSFS01\0` signature, format version, entry count, monotonically
@@ -32,7 +38,8 @@ up to 1,024 UTF-16 units of absolute namespace path. Unused records are zero.
 The selected name policy admits ASCII and compares case insensitively; it does
 not claim the full NT Unicode collation policy.
 
-Data follows the second root. Each record has two fixed 1 MiB extents. A write
+Data follows the second root. Each record has two fixed extents of the layout's
+file size. A write
 fills the inactive extent and flushes the device before writing the inactive
 root with its new length, checksum and sequence. A second device flush precedes
 publication of that root and the corresponding RAM state. EOF changes use the
@@ -43,9 +50,14 @@ A failed data write, root write or transaction flush poisons that mount for
 further mutations. Recovery reads both roots, validates record names, geometry,
 identities and all retained data checksums, and chooses the newest complete
 valid root. An older valid root can recover a torn transaction or corrupt new
-extent. No valid root is an error, never a request to format the disk. Capacity
-is exact: directories also consume entries, files cannot exceed their donated
-1 MiB buffers, and full media returns an error.
+extent. No valid root is an error, never a request to format the disk. An extent
+that both roots retain is read once. Mount time therefore grows with the amount
+of stored data. Capacity is exact: directories also consume entries, files cannot
+exceed the layout's file size, and full media returns an error.
+
+Every write produces the complete file in its other extent. The driver reads that
+extent first and writes only the 4 KiB pages that differ. It often holds the
+previous version of the file, so appending to a large file mostly costs reads.
 
 Host tests inject incomplete root writes and data corruption. The guest check
 creates one fresh disk, boots a real PE writer, shuts down that QEMU process,

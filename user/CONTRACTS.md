@@ -2029,11 +2029,12 @@ Buffered updates to pending pages are published to the volume cache without allo
 flushes inspect only resident backing pages. Section/file growth reserves
 additional capabilities transactionally, and teardown releases both unused
 charges and residents. File-backed sections and views can span up to
-32 MiB on FAT32 and 8 MiB on FAT12/16, exFAT and NTFS. Read-only mappings
+32 MiB on FAT32 and 8 MiB on FAT12/16, exFAT and NTFS. On DOSFS they can
+span up to the volume's file size limit, 1 or 8 MiB. Read-only mappings
 of immutable boot files can span up to 96 MiB. Section backing metadata
 uses one supervisor frame per 128 pages, allocated on growth and returned
 on rollback or final release. Anonymous sections support up to 96 MiB
-within the shared commitment budget. DOSFS sections remain at 1 MiB.
+within the shared commitment budget.
 There are up to 512 live section objects, 512 backing objects, 384
 views per process, and 131072 global shared-record slots including system
 data. Reservations consume a shared-record slot and RAM commitment but
@@ -2401,7 +2402,7 @@ independent of a contiguous full-image allocation; file parser, module,
 mapping, ordinary RAM and filesystem limits still apply. Persistent
 source snapshots also no longer require adjacent physical pages. The
 source aperture has a 1 GiB virtual slot per snapshot; the authored
-C: persistent store limits each file to 1 MiB, and
+C: persistent store limits each file to 1 or 8 MiB, and
 non-executable resource views retain their separate staging path.
 Writable image sections follow the PE initialization and zero-fill rules:
 [IMAGE_SECTION_HEADER documentation](https://learn.microsoft.com/en-us/windows/win32/api/winnt/ns-winnt-image_section_header).
@@ -2559,9 +2560,11 @@ asynchronous file page-ins/lazy writing and a general NT cache manager
 are not implemented. Published baseline pages for resident shared PFNs
 and unlinked data remain pinned. The complete replacement allocation is
 still written to disk for copy-on-write durability; only the caller's
-patch and bounded page windows are staged in RAM. FAT32 regular files can
-grow to 32 MiB. FAT12/16, exFAT and NTFS retain an 8 MiB limit and DOSFS
-v1 retains its fixed 1 MiB banks. The resident volume cache has a global
+patch and bounded page windows are staged in RAM. DOSFS skips pages that
+its replacement extent already holds. FAT32 regular files can
+grow to 32 MiB. FAT12/16, exFAT and NTFS retain an 8 MiB limit. DOSFS
+v1 has fixed banks of 8 MiB in the 640-record layout and 1 MiB in the
+others. The resident volume cache has a global
 4096-page (16 MiB) slot budget. Files above 1 MiB use an additional
 56 KiB contiguous index while cached. Shrinking back to 1 MiB or less
 releases this index. Linked files can read cold pages directly. Unlinking
@@ -3004,7 +3007,7 @@ existing ASCII module-name, path length and module count limits still apply.
 Disk PE discovery supports up to 64 MiB of admitted foreign-file bytes.
 Files exceeding the normal 1 MiB I/O scratch use a temporary contiguous
 physical run, returned on success or failure; only selected raw metadata pages
-remain retained. The C: DOSFS file-length bound is unchanged. Fragmented or
+remain retained. The C: DOSFS file-length bound still applies. Fragmented or
 insufficient physical RAM can still refuse the temporary loan.
 
 The common PE decoder recognizes I386 (PE32), AMD64 (PE32+) and ARM64
@@ -3336,9 +3339,10 @@ The mounted system namespace has a shared 8192-node budget. Writable data buffer
 handles, loaded-image tables and individual object pools retain separate bounds.
 The writable [DOSFS data volume](../boot/storage.md) has 16 records by
 default. For a new image, `scripts/storage_image.py` also accepts
-`--files 30` or `--files 320`. The desktop installer uses 30 records.
-Each file or directory consumes one record. The file size limit is 1 MiB
-in all three layouts.
+`--files 30`, `--files 320` or `--files 640`. The desktop installer uses
+the largest of these three that fits the disk. Each file or directory
+consumes one record. The file size limit is 8 MiB with 640 records and
+1 MiB in the other layouts.
 
 ## Shared OS data
 

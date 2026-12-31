@@ -2496,8 +2496,26 @@ pub enum ProjectionStatus {
     UnsupportedLink = 13,
 }
 pub const INSTALL_TARGETS: usize = 5;
-/// 1 MiB prefix, 64 MiB system volume, two DOSFS roots and 30 paired extents.
-pub const INSTALL_PERSISTENT_SECTORS: u64 = 125 * 2048 + 256;
+/// The DOSFS partition that Setup creates after the system volume.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InstallStore {
+    pub sectors: u64,
+    pub files: u32,
+    pub file_mib: u32,
+}
+/// 1 MiB prefix and 64 MiB system volume.
+pub const INSTALL_STORE_START: u64 = 65 * 2048;
+/// Two DOSFS roots and paired extents, largest volume first.
+pub const INSTALL_STORES: [InstallStore; 3] = [
+    InstallStore { sectors: 20_976_896, files: 640, file_mib: 8 },
+    InstallStore { sectors: 1_313_536, files: 320, file_mib: 1 },
+    InstallStore { sectors: 123_136, files: 30, file_mib: 1 },
+];
+/// The largest store that fits a disk, or none on a system-only target.
+pub fn install_store(disk_sectors: u64) -> Option<InstallStore> {
+    let available = disk_sectors.checked_sub(INSTALL_STORE_START)?;
+    INSTALL_STORES.into_iter().find(|store| store.sectors <= available)
+}
 pub const INSTALL_ATA: u32 = 1;
 pub const INSTALL_AHCI: u32 = 2;
 pub const INSTALL_VIRTIO: u32 = 3;

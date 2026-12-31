@@ -1114,7 +1114,7 @@ impl World {
                 let bitmap = bitmap
                     .get_mut(..length.div_ceil(4096).div_ceil(8))
                     .ok_or(8u32)?;
-                if length > deados_kernel::io::fs::CAPACITY {
+                if length > deados_kernel::io::fs::STAGING_BYTES {
                     return self.capture_large_disk_image(node, length, bitmap);
                 }
                 let bytes = self.storage.as_mut().unwrap().stage_image_metadata(node, length, bitmap)?;

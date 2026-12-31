@@ -189,12 +189,20 @@ can leave the disk unusable. Setup invalidates the old boot record and
 replaces both [GPT headers](https://uefi.org/specs/UEFI/2.10/05_GUID_Partition_Table_Format.html)
 when present.
 
-Setup writes a 64 MiB system volume at the 1 MiB boundary. On disks of at
-least 125.125 MiB (256,256 sectors) it also initializes a 60.125 MiB
-DOSFS partition for C: user files. Setup flushes and verifies both
-volumes' new metadata and the system package before publishing the MBR.
-Smaller targets receive a system-only install. Any remaining space is
-unallocated. Use FAT32 for UEFI or legacy BIOS and FAT16 for legacy BIOS.
+Setup writes a 64 MiB system volume at the 1 MiB boundary. It also
+initializes the largest of these DOSFS partitions for C: user files that
+fits the disk:
+
+| Disk sectors, at least | Partition | Entries | Limit per file |
+| ---: | ---: | ---: | ---: |
+| 21,110,016 (10.07 GiB) | 10,242.6 MiB | 640 | 8 MiB |
+| 1,446,656 (706.4 MiB) | 641.4 MiB | 320 | 1 MiB |
+| 256,256 (125.1 MiB) | 60.1 MiB | 30 | 1 MiB |
+
+Setup flushes and verifies both volumes' new metadata and the system
+package before publishing the MBR. Smaller targets receive a system-only
+install. Any remaining space is unallocated. Use FAT32 for UEFI or
+legacy BIOS and FAT16 for legacy BIOS.
 Keep boot files in place because the BIOS loader and the installed data
 volume selector address them by sector. After success, remove
 the ISO and boot the selected disk. The installed system starts directly
@@ -202,8 +210,9 @@ from its own DeadBoot package and omits the live installer.
 
 System files remain immutable. The installed desktop stores user-created
 files, supported application settings and saved Wi-Fi profiles on the
-same disk. DOSFS provides 30 entries including directories, with a 1 MiB
-limit per file. The default profile tree uses five entries. The second
+same disk. Directories count as DOSFS entries too. An existing
+installation keeps the partition and limits it was created with. The
+default profile tree uses five entries. The second
 bank of each file is reserved for transactional replacement. Registry
 hives remain read-only.
 
@@ -2441,13 +2450,14 @@ limit is independent of this table.
 
 A fresh DOSFS volume uses five records for the Default user directory tree,
 including Local and Roaming under AppData. Each directory or file uses one
-record with two 1 MiB banks. Only one bank contributes to usable capacity.
-The default 16-record and optional 30-record images use 64 KiB root banks.
-For a larger disposable data disk, run
-`python scripts/storage_image.py --files 320 new-data.raw`. This geometry
-uses 704 KiB root banks and retains the 1 MiB limit per file.
-The [desktop installer](#desktop-installer) uses the 30-record layout
-for the data partition on eligible fixed disks.
+record with two banks. Only one bank contributes to usable capacity.
+The default 16-record and optional 30-record images use 1 MiB banks and
+64 KiB root banks. For a larger disposable data disk, run
+`python scripts/storage_image.py --files 640 new-data.raw`. This geometry
+uses 1,344 KiB root banks and allows 8 MiB per file. With `--files 320`,
+the root banks are 704 KiB and files stay limited to 1 MiB.
+The [desktop installer](#desktop-installer) chooses the layout of the
+data partition from the disk size.
 The sector count and root geometry must match. Existing images keep their
 original geometry. A full older volume without a roaming directory
 stays mounted without that directory.

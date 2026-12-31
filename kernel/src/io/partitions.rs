@@ -151,6 +151,10 @@ impl Block for BootDisk {
     fn write_sectors(&mut self, sector: u64, data: &[u8]) -> Result<(), Error> {
         boot_block!(self, d => d.write_sectors(sector, data))
     }
+    // Every write still completes before the next one, in larger requests.
+    fn replacement_pages(&self) -> usize {
+        8
+    }
     fn flush(&mut self) -> Result<(), Error> {
         boot_block!(self, d => d.flush())
     }
@@ -483,13 +487,13 @@ impl PartitionDisks {
         Some(Discovery::Valid { table, children })
     }
     fn authored_ata(disk: &mut Ata) -> bool {
-        let Some(slots) = fs::geometry(disk.sectors()) else {
+        let Some(layout) = fs::geometry(disk.sectors()) else {
             return false;
         };
         // Either alternating root may be the active one. Full DOSFS
         // validation still belongs to Store::mount, never to this sniff.
         let mut b = [0; SECTOR];
-        [0, (fs::root_bytes(slots) / SECTOR) as u64]
+        [0, (layout.root_bytes() / SECTOR) as u64]
             .into_iter()
             .any(|lba| disk.read(lba, &mut b).is_ok() && &b[..8] == fs::MAGIC)
     }

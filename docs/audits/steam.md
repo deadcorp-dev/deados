@@ -1192,8 +1192,26 @@ of closing the service prompt. Remember me was cleared, stayed clear after
 a minimize and restore, and was set again. Parts of the form sit one pixel
 lower than in the previous captures. The cause was not traced.
 
-The regular kernel still cannot hold this client on C:. Its DOSFS volumes
-stop at 320 records and 1 MiB per file.
+## Steam on the regular kernel
+
+DOSFS volumes with [640 records and 8 MiB per file](../../boot/storage.md)
+hold this client without a private kernel. The offline guest used the
+regular kernel and providers, the same client files and launch options, and
+an empty profile. Its C: disk came from
+`python scripts/storage_image.py --files 640 NEW-DATA.raw` and was the
+primary legacy IDE disk.
+
+During the first start, C: held 326 records and a file of 7.1 MB. Both
+exceed the previous limits of 320 records and 1 MiB. The sign-in window
+opened after about four minutes and still showed its loading animation when
+the run ended at 15 minutes. Two more starts used the same disk. Their
+windows opened within about four minutes and the complete form was visible
+about 12 minutes after launch. Remember me was cleared, stayed clear after
+a minimize and restore, and was set again.
+
+The private kernel above needed less than five minutes with C: on a VirtIO
+disk. [Slow legacy ATA writes](deadboot.md#recorded-verification-for-larger-c-volumes)
+are the likely cause of the difference, which was not measured separately.
 
 ## Interface references
 

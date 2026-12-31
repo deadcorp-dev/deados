@@ -1,9 +1,15 @@
 //! Primary-master ATA PIO for the selected legacy IDE guest controller.
 use crate::arch::{in8, in16, out8, read_words, write_words};
-use deados_kernel::io::storage::{Block, Error, SECTOR};
+use deados_kernel::io::storage::{Block, Error, SECTOR, check_sectors};
 pub(crate) struct Ata {
     sectors: u64,
+    /// Sectors in each data block of the multiple-sector commands. One
+    /// selects the ordinary commands, which request every sector.
+    block: usize,
 }
+// The sector count register holds eight bits; zero means 256.
+const COMMAND_SECTORS: usize = 256;
+const BUSY_SPINS: usize = 64;
 impl Ata {
     /// The caller grants exclusive primary IDE task-file/control ports on the
     /// BSP. No AP, DMA, IRQ handler, firmware or second driver may use them.
@@ -42,7 +48,22 @@ impl Ata {
         if sectors == 0 || sectors > 1 << 28 {
             return Err(Error::Unsupported);
         }
-        Ok(Self { sectors })
+        // Word 47 gives the largest block of READ and WRITE MULTIPLE.
+        let block = words[47] as u8;
+        let multiple = block > 1 && Self::set_multiple(block).is_ok();
+        Ok(Self {
+            sectors,
+            block: if multiple { block.into() } else { 1 },
+        })
+    }
+    fn set_multiple(block: u8) -> Result<(), Error> {
+        Self::wait_command_ready()?;
+        unsafe {
+            out8(0x1f2, block);
+            out8(0x1f7, 0xc6);
+        }
+        Self::delay();
+        Self::wait(false)
     }
     fn delay() {
         for _ in 0..4 {
@@ -66,7 +87,11 @@ impl Ata {
                 return Err(Error::Absent);
             }
             if status & 0x80 != 0 {
-                core::hint::spin_loop();
+                // An emulated controller completes the command on a thread
+                // that each status read holds up. Leave it time to run.
+                for _ in 0..BUSY_SPINS {
+                    core::hint::spin_loop();
+                }
                 continue;
             }
             if status & 0x20 != 0 || status & 1 != 0 && (!command_ready || status & 8 != 0) {
@@ -78,24 +103,21 @@ impl Ata {
         }
         Err(Error::Timeout)
     }
-    fn command(&mut self, sector: u64, command: u8) -> Result<(), Error> {
-        if sector >= self.sectors {
-            return Err(Error::Range);
-        }
+    fn command(&mut self, sector: u64, count: usize, command: u8) -> Result<(), Error> {
         Self::wait_command_ready()?;
         unsafe {
             out8(0x1f6, 0xe0 | ((sector >> 24) as u8 & 15));
         }
         Self::delay();
         unsafe {
-            out8(0x1f2, 1);
+            out8(0x1f2, count as u8);
             out8(0x1f3, sector as u8);
             out8(0x1f4, (sector >> 8) as u8);
             out8(0x1f5, (sector >> 16) as u8);
             out8(0x1f7, command);
         }
         Self::delay();
-        Self::wait(true)
+        Ok(())
     }
 }
 impl Block for Ata {
@@ -103,18 +125,42 @@ impl Block for Ata {
         self.sectors
     }
     fn read(&mut self, sector: u64, output: &mut [u8; SECTOR]) -> Result<(), Error> {
-        self.command(sector, 0x20)?;
-        // SAFETY: the exclusive ATA data port signaled DRQ for one sector.
-        unsafe { read_words(0x1f0, output) };
-        Self::delay();
-        Self::wait(false)
+        self.read_sectors(sector, output)
     }
     fn write(&mut self, sector: u64, input: &[u8; SECTOR]) -> Result<(), Error> {
-        self.command(sector, 0x30)?;
-        // SAFETY: the exclusive ATA data port signaled DRQ for one sector.
-        unsafe { write_words(0x1f0, input) };
-        Self::delay();
-        Self::wait(false)
+        self.write_sectors(sector, input)
+    }
+    fn read_sectors(&mut self, sector: u64, output: &mut [u8]) -> Result<(), Error> {
+        check_sectors(self.sectors, sector, output.len())?;
+        let command = if self.block > 1 { 0xc4 } else { 0x20 };
+        for (i, group) in output.chunks_mut(COMMAND_SECTORS * SECTOR).enumerate() {
+            let first = sector + (i * COMMAND_SECTORS) as u64;
+            self.command(first, group.len() / SECTOR, command)?;
+            for block in group.chunks_mut(self.block * SECTOR) {
+                Self::wait(true)?;
+                // SAFETY: the exclusive ATA data port signaled DRQ for this block.
+                unsafe { read_words(0x1f0, block) };
+                Self::delay();
+            }
+            Self::wait(false)?;
+        }
+        Ok(())
+    }
+    fn write_sectors(&mut self, sector: u64, input: &[u8]) -> Result<(), Error> {
+        check_sectors(self.sectors, sector, input.len())?;
+        let command = if self.block > 1 { 0xc5 } else { 0x30 };
+        for (i, group) in input.chunks(COMMAND_SECTORS * SECTOR).enumerate() {
+            let first = sector + (i * COMMAND_SECTORS) as u64;
+            self.command(first, group.len() / SECTOR, command)?;
+            for block in group.chunks(self.block * SECTOR) {
+                Self::wait(true)?;
+                // SAFETY: the exclusive ATA data port signaled DRQ for this block.
+                unsafe { write_words(0x1f0, block) };
+                Self::delay();
+            }
+            Self::wait(false)?;
+        }
+        Ok(())
     }
     fn flush(&mut self) -> Result<(), Error> {
         Self::wait_command_ready()?;

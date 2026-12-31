@@ -64,5 +64,5 @@ if the server provides it.
 
 DeadOS initiates the connection. Uploads and downloads both work in that
 connection. This image adds no listening SSH service. Storage limits still
-apply, including the [1 MiB per file limit on installed DOSFS](HARDWARE.md#desktop-installer).
+apply, including the [limit per file on installed DOSFS](HARDWARE.md#desktop-installer).
 Start with small files. See [guest verification and limits](audits/putty.md).

@@ -3,50 +3,63 @@ import argparse
 from hashlib import sha256
 from pathlib import Path
 import re
-import shutil
 import struct
 import subprocess
 import tempfile
 import time
 import zlib
 
-from storage_image import CAPACITY, RECORD_BYTES, ROOT_BYTES
+from storage_image import RECORD_BYTES, geometry, sparse
 from verify_usb_write import click, digest, guest, point_at
 
 START = 65 << 20
-END = START + 2 * ROOT_BYTES + 60 * CAPACITY
+CHUNK = 1 << 20
 
 
-def check_disk(disk, expected):
+def copy_disk(source, target):
+    """Keep the unwritten parts of a large disk unallocated in its copy."""
+    with source.open("rb") as stream, target.open("xb") as copy:
+        sparse(copy)
+        while chunk := stream.read(CHUNK):
+            if any(chunk):
+                copy.write(chunk)
+            else:
+                copy.seek(len(chunk) - 1, 1)
+                copy.write(b"\0")
+
+
+def check_disk(disk, files, expected):
+    root_bytes, capacity, sectors = geometry(files)
+    end = START + sectors * 512
     with disk.open("rb") as stream:
         prefix = stream.read(START)
         if (prefix[450] != 0xef or prefix[466] != 0xda
                 or struct.unpack_from("<II", prefix, 454) != (2048, 131072)
-                or struct.unpack_from("<II", prefix, 470) != (START // 512, (END - START) // 512)):
+                or struct.unpack_from("<II", prefix, 470) != (START // 512, sectors)):
             raise RuntimeError("Unexpected system/data partition boundaries")
-        roots = [stream.read(ROOT_BYTES) for _ in range(2)]
-        if expected is None and roots[1] != bytes(ROOT_BYTES):
+        roots = [stream.read(root_bytes) for _ in range(2)]
+        if expected is None and roots[1] != bytes(root_bytes):
             raise RuntimeError("Setup retained old alternate metadata")
         for root in roots[:1] if expected is None else roots:
             if (root[:8] != b"DOSFS01\0"
-                    or zlib.crc32(root[:-4]) != struct.unpack_from("<I", root, ROOT_BYTES - 4)[0]):
+                    or zlib.crc32(root[:-4]) != struct.unpack_from("<I", root, root_bytes - 4)[0]):
                 raise RuntimeError("Bad DOSFS root")
         if expected is not None:
             current = max(roots, key=lambda root: struct.unpack_from("<Q", root, 16))
-            for i in range(30):
+            for i in range(files):
                 offset = 64 + i * RECORD_BYTES
                 units, = struct.unpack_from("<H", current, offset + 54)
                 path = current[offset + 64:offset + 64 + 2 * units].decode("utf-16le")
                 if path.lower() == r"\device\bootvolume\ssd.txt":
                     size, = struct.unpack_from("<Q", current, offset + 8)
                     bank = current[offset + 52]
-                    stream.seek(START + 2 * ROOT_BYTES + (2 * i + bank) * CAPACITY)
+                    stream.seek(START + 2 * root_bytes + (2 * i + bank) * capacity)
                     if size != len(expected) or stream.read(size) != expected:
                         raise RuntimeError("Wrong saved document")
                     break
             else:
                 raise RuntimeError("Missing document")
-        stream.seek(END)
+        stream.seek(end)
         return sha256(prefix).digest(), sha256(stream.read()).digest()
 
 
@@ -148,20 +161,23 @@ def boot(folder, args, phase):
 def run(folder, args):
     print(folder, flush=True)
     disk = folder / "test.raw"
+    root_bytes, _, sectors = geometry(args.files)
     with disk.open("xb") as stream:
-        stream.truncate(160 << 20)
+        sparse(stream)
         stream.seek(START)
-        stream.write(b"\xa5" * (2 * ROOT_BYTES))
-        stream.seek(END)
+        stream.write(b"\xa5" * (2 * root_bytes))
+        stream.seek(START + sectors * 512)
         stream.write(b"sentinel")
+        stream.seek(START + sectors * 512 + CHUNK - 1)
+        stream.write(b"\0")
     boot(folder, args, "setup")
-    guards = check_disk(disk, None)
+    guards = check_disk(disk, args.files, None)
     for phase, contents in [("first", b"persist"), ("second", b"againpersist")]:
         boot(folder, args, phase)
-        if check_disk(disk, contents) != guards:
+        if check_disk(disk, args.files, contents) != guards:
             raise RuntimeError("Changed bytes outside DOSFS")
     clone = folder / "clone.raw"
-    shutil.copyfile(disk, clone)
+    copy_disk(disk, clone)
     before = digest(disk)
     for phase in ("live", "duplicate"):
         boot(folder, args, phase)
@@ -171,12 +187,12 @@ def run(folder, args):
     # entries have been imported. Both imports must be safe to unwind.
     with disk.open("r+b") as stream:
         for i in range(2):
-            stream.seek(START + i * ROOT_BYTES)
-            root = bytearray(stream.read(ROOT_BYTES))
+            stream.seek(START + i * root_bytes)
+            root = bytearray(stream.read(root_bytes))
             pos = root.index(r"Users\Default".encode("utf-16le"))
             root[pos:pos + 10] = "Other".encode("utf-16le")
-            struct.pack_into("<I", root, ROOT_BYTES - 4, zlib.crc32(root[:-4]))
-            stream.seek(START + i * ROOT_BYTES)
+            struct.pack_into("<I", root, root_bytes - 4, zlib.crc32(root[:-4]))
+            stream.seek(START + i * root_bytes)
             stream.write(root)
     before = digest(disk)
     boot(folder, args, "orphan")
@@ -184,7 +200,7 @@ def run(folder, args):
         raise RuntimeError("Modified orphaned directory tree")
     with disk.open("r+b") as stream:
         stream.seek(START)
-        stream.write(bytes(2 * ROOT_BYTES))
+        stream.write(bytes(2 * root_bytes))
     before = digest(disk)
     boot(folder, args, "corrupt")
     if digest(disk) != before:
@@ -196,6 +212,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("iso", type=Path)
     parser.add_argument("--kvm", action="store_true")
+    parser.add_argument("--files", type=int, choices=(30, 320, 640), default=30,
+                        help="Size the disk so that Setup creates this many DOSFS records")
     parser.add_argument("--keep", action="store_true", help="Keep private disks and screenshots")
     args = parser.parse_args()
     if args.keep:

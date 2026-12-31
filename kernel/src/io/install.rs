@@ -5,21 +5,38 @@ use super::{
     partition::{Kind, Partition, Scheme, Table},
     storage::{Block, Error, SECTOR},
 };
+use deados_abi::{INSTALL_STORE_START, INSTALL_STORES, InstallStore, install_store};
 
 const START: usize = 2048;
 const VOLUME: usize = 64 * 2048;
 const END: usize = (START + VOLUME) * SECTOR;
 
-const DATA: Partition = Partition {
-    number: 2,
-    start: (START + VOLUME) as u64,
-    sectors: fs::sectors_for(fs::INSTALL_FILES),
-    kind: Kind::Mbr {
-        type_id: 0xda,
-        bootable: false,
-    },
+const DATA_START: u64 = (START + VOLUME) as u64;
+const DATA_TYPE: u8 = 0xda;
+const _: () = {
+    assert!(DATA_START == INSTALL_STORE_START);
+    // Setup offers every layout except the smallest, largest first.
+    let mut i = 0;
+    while i < INSTALL_STORES.len() {
+        let layout = fs::LAYOUTS[fs::LAYOUTS.len() - 1 - i];
+        let store = INSTALL_STORES[i];
+        assert!(store.sectors == layout.sectors());
+        assert!(store.files as usize == layout.files);
+        assert!((store.file_mib as usize) << 20 == layout.file_bytes);
+        i += 1;
+    }
 };
-const _: () = assert!(DATA.start + DATA.sectors == deados_abi::INSTALL_PERSISTENT_SECTORS);
+const fn data_partition(store: InstallStore) -> Partition {
+    Partition {
+        number: 2,
+        start: DATA_START,
+        sectors: store.sectors,
+        kind: Kind::Mbr {
+            type_id: DATA_TYPE,
+            bootable: false,
+        },
+    }
+}
 const PREFIX: &[u8] = b"verbose-boot dosfs=";
 const ID: usize = 24 + PREFIX.len();
 
@@ -40,6 +57,7 @@ pub fn store_tag(command: &str) -> Option<&[u8]> {
 /// ownership from a private partition type or DOSFS magic alone.
 pub fn installed_store(disk: &mut impl Block, table: &Table, tag: &[u8]) -> Option<Partition> {
     let system = table.entries().next()?;
+    let data = table.entries().nth(1)?;
     if !matches!(table.scheme, Scheme::Mbr { .. })
         || table.count() != 2
         || system.number != 1
@@ -52,8 +70,10 @@ pub fn installed_store(disk: &mut impl Block, table: &Table, tag: &[u8]) -> Opti
                 bootable: true
             }
         )
-        || table.entries().nth(1)? != DATA
-        || disk.sectors() < DATA.start + DATA.sectors
+        || !INSTALL_STORES
+            .into_iter()
+            .any(|store| data == data_partition(store))
+        || disk.sectors() < data.start + data.sectors
     {
         return None;
     }
@@ -79,7 +99,7 @@ pub fn installed_store(disk: &mut impl Block, table: &Table, tag: &[u8]) -> Opti
         && &sector[24..ID] == PREFIX
         && &sector[ID..ID + 16] == tag
         && matches!(sector[ID + 16], 0 | b' '))
-    .then_some(DATA)
+    .then_some(data)
 }
 
 /// Remember the exact boot record and both GPT header locations. The fixed
@@ -169,11 +189,20 @@ impl<'a> Image<'a> {
     }
 }
 
+/// Bytes copied or verified in one step.
+const STEP: usize = 512 * 1024;
+struct Persistent {
+    tag: [u8; 16],
+    partition: Partition,
+    roots: fs::EmptyRoots,
+}
+
 pub struct CopyJob<'a> {
     image: Image<'a>,
+    /// Bytes done: first the image, then the empty data volume.
     position: usize,
     verifying: bool,
-    tag: Option<[u8; 16]>,
+    data: Option<Persistent>,
     clear_mbr: bool,
     clear_backup: Option<u64>,
 }
@@ -193,16 +222,22 @@ impl<'a> CopyJob<'a> {
         // unless the verified image itself reaches the last sector.
         let last = now.sectors - 1;
         let backup = last >= (image.size / SECTOR) as u64 && &now.records[2][..8] == b"EFI PART";
+        let data = install_store(now.sectors).map(|store| {
+            let stamp = stamp.max(1);
+            let partition = data_partition(store);
+            Persistent {
+                tag: core::array::from_fn(|i| {
+                    b"0123456789abcdef"[((stamp >> (60 - 4 * i)) & 15) as usize]
+                }),
+                partition,
+                roots: fs::EmptyRoots::new(fs::geometry(partition.sectors).unwrap()),
+            }
+        });
         Ok(Self {
             image,
             position: SECTOR,
             verifying: false,
-            tag: (now.sectors >= DATA.start + DATA.sectors).then(|| {
-                let stamp = stamp.max(1);
-                core::array::from_fn(|i| {
-                    b"0123456789abcdef"[((stamp >> (60 - 4 * i)) & 15) as usize]
-                })
-            }),
+            data,
             clear_mbr: now.records[0] != [0; SECTOR],
             clear_backup: backup.then_some(last),
         })
@@ -227,6 +262,22 @@ impl<'a> CopyJob<'a> {
                 }
             }
         }
+        let total = self.image.size + self.data.as_ref().map_or(0, |data| data.roots.bytes());
+        if let Some(data) = &self.data
+            && self.position >= self.image.size
+        {
+            let first = self.position - self.image.size;
+            for at in (first..data.roots.bytes().min(first + STEP)).step_by(fs::EmptyRoots::PIECE) {
+                let sector = data.partition.start + (at / SECTOR) as u64;
+                let piece = data.roots.piece(at);
+                if self.verifying {
+                    verify(disk, sector, &piece)?;
+                } else {
+                    disk.write_sectors(sector, &piece)?;
+                }
+                self.position += piece.len();
+            }
+        }
         let mut offset = self.position;
         for (index, part) in self.image.parts.into_iter().enumerate() {
             if offset >= part.len() {
@@ -236,13 +287,13 @@ impl<'a> CopyJob<'a> {
             let mut header = [0; SECTOR];
             let bytes = if index == 1
                 && offset == 0
-                && let Some(tag) = self.tag
+                && let Some(data) = &self.data
             {
                 header.copy_from_slice(&part[..SECTOR]);
-                header[ID..ID + 16].copy_from_slice(&tag);
+                header[ID..ID + 16].copy_from_slice(&data.tag);
                 &header[..]
             } else {
-                &part[offset..part.len().min(offset + 512 * 1024)]
+                &part[offset..part.len().min(offset + STEP)]
             };
             let sector = (self.position / SECTOR) as u64;
             if self.verifying {
@@ -253,30 +304,15 @@ impl<'a> CopyJob<'a> {
             self.position += bytes.len();
             break;
         }
-        if self.position == self.image.size {
-            if self.tag.is_some() {
-                let mut sector = DATA.start;
-                fs::empty_roots(|chunk| {
-                    if self.verifying {
-                        verify(disk, sector, chunk)?;
-                    } else {
-                        disk.write_sectors(sector, chunk)?;
-                    }
-                    sector += (chunk.len() / SECTOR) as u64;
-                    Ok(())
-                })?;
-            }
+        if self.position == total {
             if self.verifying {
                 let mut mbr = [0; SECTOR];
                 mbr.copy_from_slice(&self.image.parts[0][..SECTOR]);
-                if self.tag.is_some() {
-                    let Kind::Mbr { type_id, .. } = DATA.kind else {
-                        unreachable!()
-                    };
+                if let Some(Persistent { partition, .. }) = &self.data {
                     mbr[462..470]
-                        .copy_from_slice(&[0, 0xfe, 0xff, 0xff, type_id, 0xfe, 0xff, 0xff]);
-                    mbr[470..474].copy_from_slice(&(DATA.start as u32).to_le_bytes());
-                    mbr[474..478].copy_from_slice(&(DATA.sectors as u32).to_le_bytes());
+                        .copy_from_slice(&[0, 0xfe, 0xff, 0xff, DATA_TYPE, 0xfe, 0xff, 0xff]);
+                    mbr[470..474].copy_from_slice(&(partition.start as u32).to_le_bytes());
+                    mbr[474..478].copy_from_slice(&(partition.sectors as u32).to_le_bytes());
                 }
                 disk.write(0, &mbr)?;
                 disk.flush()?;
@@ -287,7 +323,7 @@ impl<'a> CopyJob<'a> {
             self.position = SECTOR;
             self.verifying = true;
         }
-        Ok(if self.verifying { 50 } else { 0 } + (50 * self.position / self.image.size) as u32)
+        Ok(if self.verifying { 50 } else { 0 } + (50 * self.position / total) as u32)
     }
 }
 
@@ -309,6 +345,7 @@ mod tests {
     extern crate std;
     use super::*;
     use std::{vec, vec::Vec};
+    const DATA: Partition = data_partition(INSTALL_STORES[INSTALL_STORES.len() - 1]);
 
     struct Disk {
         capacity: u64,
@@ -338,11 +375,11 @@ mod tests {
                 sector as usize
             }
         }
-        fn persistent() -> Self {
+        fn persistent(data: Partition) -> Self {
             let mut disk = Self::new();
-            disk.capacity = DATA.start + DATA.sectors;
-            disk.data
-                .resize(5 + 2 * fs::ROOT_BYTES / SECTOR, [0xa5; SECTOR]);
+            disk.capacity = data.start + data.sectors;
+            let roots = 2 * fs::geometry(data.sectors).unwrap().root_bytes();
+            disk.data.resize(5 + roots / SECTOR, [0xa5; SECTOR]);
             disk
         }
     }
@@ -352,7 +389,8 @@ mod tests {
             self.capacity
         }
         fn read(&mut self, sector: u64, out: &mut [u8; SECTOR]) -> Result<(), Error> {
-            *out = self.data[self.index(sector)];
+            let stored = self.data.get(self.index(sector));
+            *out = stored.copied().unwrap_or([0; SECTOR]);
             Ok(())
         }
         fn write(&mut self, sector: u64, input: &[u8; SECTOR]) -> Result<(), Error> {
@@ -478,50 +516,112 @@ mod tests {
         use core::cell::RefCell;
         use std::boxed::Box;
 
-        let mut disk = Disk::persistent();
-        disk.capacity -= 1;
-        let saved = Snapshot::read(&mut disk).unwrap();
-        assert!(
-            CopyJob::begin(IMAGE, &mut disk, &saved, 7)
-                .unwrap()
-                .tag
-                .is_none()
-        );
-        disk.capacity += 1;
-        let saved = Snapshot::read(&mut disk).unwrap();
-        let mut job = CopyJob::begin(IMAGE, &mut disk, &saved, 7).unwrap();
-        while job.advance(&mut disk).unwrap() != 100 {
-            assert_eq!(disk.data[0], [0; SECTOR]);
+        let mut roots: Box<[[u8; fs::MAX_ROOT_BYTES]; 2]> =
+            vec![[0; fs::MAX_ROOT_BYTES]; 2].try_into().unwrap();
+        for (i, store) in INSTALL_STORES.into_iter().enumerate() {
+            let data = data_partition(store);
+            let layout = fs::geometry(data.sectors).unwrap();
+            let mut disk = Disk::persistent(data);
+            // One sector less selects the next smaller store, if any.
+            disk.capacity -= 1;
+            let saved = Snapshot::read(&mut disk).unwrap();
+            let job = CopyJob::begin(IMAGE, &mut disk, &saved, 7).unwrap();
+            assert_eq!(
+                job.data.map(|data| data.partition),
+                INSTALL_STORES.get(i + 1).copied().map(data_partition)
+            );
+            disk.capacity += 1;
+            let saved = Snapshot::read(&mut disk).unwrap();
+            let mut job = CopyJob::begin(IMAGE, &mut disk, &saved, 7).unwrap();
+            let mut last = 0;
+            loop {
+                let before = job.position;
+                let progress = job.advance(&mut disk).unwrap();
+                assert!(progress >= last && job.position <= before + STEP);
+                last = progress;
+                if progress == 100 {
+                    break;
+                }
+                assert_eq!(disk.data[0], [0; SECTOR]);
+            }
+            assert_eq!(&disk.data[2][ID..ID + 16], b"0000000000000007");
+            assert_eq!(number(&disk.data[0], 470), data.start as usize);
+            assert_eq!(number(&disk.data[0], 474), data.sectors as usize);
+            assert!(
+                disk.data[5 + layout.root_bytes() / SECTOR..]
+                    .iter()
+                    .all(|b| *b == [0; SECTOR])
+            );
+            let owner = RefCell::new(Some(disk));
+            let mut view = SharedWritable::new(&owner, data).unwrap();
+            assert_eq!(view.write(data.sectors, &[9; SECTOR]), Err(Error::Range));
+            let mut store = fs::Store::mount(view, &mut roots).unwrap();
+            assert_eq!(store.free_slots(), Ok(layout.files));
+            assert_eq!(store.file_limit(), layout.file_bytes);
+            let basic = Basic {
+                times: [0; 4],
+                attributes: 0,
+            };
+            let name = r"\Device\BootVolume\file.txt"
+                .encode_utf16()
+                .collect::<Vec<_>>();
+            let id = store.create(&name, Kind::File, basic).unwrap();
+            store.replace_data(id, b"saved", basic).unwrap();
+            let view = store.into_device();
+            let mut reopened = fs::Store::mount(view, &mut roots).unwrap();
+            let mut bytes = [0; 5];
+            assert_eq!(reopened.load(id, &mut bytes), Ok(5));
+            assert_eq!(&bytes, b"saved");
+            assert_eq!(owner.borrow().as_ref().unwrap().data[1], [1; SECTOR]);
         }
-        assert_eq!(&disk.data[2][ID..ID + 16], b"0000000000000007");
-        assert_eq!(number(&disk.data[0], 470), DATA.start as usize);
-        assert_eq!(number(&disk.data[0], 474), DATA.sectors as usize);
-        assert!(
-            disk.data[5 + fs::ROOT_BYTES / SECTOR..]
-                .iter()
-                .all(|b| *b == [0; SECTOR])
-        );
-        let owner = RefCell::new(Some(disk));
-        let mut view = SharedWritable::new(&owner, DATA).unwrap();
-        assert_eq!(view.write(DATA.sectors, &[9; SECTOR]), Err(Error::Range));
-        let mut roots = Box::new([[0; fs::ROOT_BYTES]; 2]);
-        let mut store = fs::Store::mount(view, &mut roots).unwrap();
-        assert_eq!(store.free_slots(), Ok(30));
-        let basic = Basic {
-            times: [0; 4],
-            attributes: 0,
+    }
+
+    #[test]
+    fn boot_accepts_every_installed_store_and_no_other_partition() {
+        use crate::io::partition::scan;
+
+        const TAG: &[u8; 16] = b"0123456789abcdef";
+        let put = |sector: &mut [u8; SECTOR], at: usize, value: u32| {
+            sector[at..at + 4].copy_from_slice(&value.to_le_bytes());
         };
-        let name = r"\Device\BootVolume\file.txt"
-            .encode_utf16()
-            .collect::<Vec<_>>();
-        let id = store.create(&name, Kind::File, basic).unwrap();
-        store.replace_data(id, b"saved", basic).unwrap();
-        let view = store.into_device();
-        let mut reopened = fs::Store::mount(view, &mut roots).unwrap();
-        let mut bytes = [0; 5];
-        assert_eq!(reopened.load(id, &mut bytes), Ok(5));
-        assert_eq!(&bytes, b"saved");
-        assert_eq!(owner.borrow().as_ref().unwrap().data[1], [1; SECTOR]);
+        for store in INSTALL_STORES {
+            for (sectors, capacity, found) in [
+                (store.sectors, store.sectors, true),
+                (store.sectors - 1, store.sectors, false),
+                (fs::LAYOUTS[0].sectors(), store.sectors, false),
+            ] {
+                let mut disk = Disk::new();
+                disk.capacity = DATA_START + capacity + 1;
+                disk.data.resize(START + 1, [0; SECTOR]);
+                let mbr = &mut disk.data[0];
+                mbr[424] = 4;
+                mbr[446] = 0x80;
+                mbr[450] = 0xef;
+                put(mbr, 454, START as u32);
+                put(mbr, 458, VOLUME as u32);
+                mbr[466] = DATA_TYPE;
+                put(mbr, 470, DATA_START as u32);
+                put(mbr, 474, sectors as u32);
+                mbr[510..].copy_from_slice(&[0x55, 0xaa]);
+                let loader = &mut disk.data[4];
+                loader[64..72].copy_from_slice(b"DBBIOS01");
+                put(loader, 72, 1);
+                put(loader, 76, START as u32 / 4);
+                put(loader, 80, SECTOR as u32);
+                let package = &mut disk.data[START];
+                package[..8].copy_from_slice(b"DBPK0001");
+                put(package, 8, SECTOR as u32);
+                package[24..ID].copy_from_slice(PREFIX);
+                package[ID..ID + 16].copy_from_slice(TAG);
+                let table = scan(&mut disk).unwrap().unwrap();
+                let expected = found.then(|| data_partition(store));
+                assert_eq!(installed_store(&mut disk, &table, TAG), expected);
+                assert_eq!(
+                    installed_store(&mut disk, &table, b"0000000000000001"),
+                    None
+                );
+            }
+        }
     }
 
     #[test]
@@ -544,7 +644,7 @@ mod tests {
     #[test]
     fn metadata_failure_withholds_mbr() {
         for fault in [true, false] {
-            let mut disk = Disk::persistent();
+            let mut disk = Disk::persistent(DATA);
             let saved = Snapshot::read(&mut disk).unwrap();
             let mut job = CopyJob::begin(IMAGE, &mut disk, &saved, 9).unwrap();
             if fault {

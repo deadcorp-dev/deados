@@ -175,12 +175,14 @@ unsafe extern "system" fn dialog(w: Handle, msg: u32, wp: usize, lp: isize) -> i
                 let selected = selection(w, setup);
                 if matches!(id, DISK | FORMAT) && (wp >> 16) as u16 == CBN_SELCHANGE {
                     if let Some(target) = selected {
-                        let layout = if target.sectors >= abi::INSTALL_PERSISTENT_SECTORS {
-                            "64 MiB system + DOSFS (30 entries, 1 MiB per file)."
-                        } else {
-                            "64 MiB system only. No persistent user storage."
+                        let layout = match abi::install_store(target.sectors) {
+                            Some(store) => format!(
+                                "64 MiB system + DOSFS ({} entries, {} MiB per file).",
+                                store.files, store.file_mib
+                            ),
+                            None => "64 MiB system only. No persistent user storage.".into(),
                         };
-                        text(w, 106, layout);
+                        text(w, 106, &layout);
                     }
                     EnableWindow(GetDlgItem(w, INSTALL), selected.is_some() as i32);
                     return 1;
