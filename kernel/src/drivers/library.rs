@@ -9,6 +9,7 @@ pub mod tpm_random;
 pub mod resources;
 pub mod interrupt;
 pub mod ahci_protocol;
+pub mod ide_protocol;
 pub mod hda_protocol;
 pub mod intel_display_protocol;
 pub mod intel_gigabit_protocol;

@@ -1970,6 +1970,16 @@ request queues with a power of two between 4 and 1,024 entries, which covers
 QEMU's `queue-size` range, and keeps up to 16 requests in flight. Other queue
 sizes leave the disk unavailable.
 
+The legacy ATA driver uses [bus-master DMA](https://pdos.csail.mit.edu/6.828/2018/readings/hardware/IDE-BusMaster.pdf)
+on QEMU's PIIX3 IDE function (`8086:7010`, subsystem `1af4:1100`). The drive
+must report a selected DMA mode, and a first 64 KiB read must match programmed
+I/O. Each command moves up to 64 KiB through a pinned buffer below 4 GiB.
+Completion is polled and the primary IDE interrupt line stays masked. If a
+transfer fails, the driver disables bus mastering, resets the drive and repeats
+the request with programmed I/O, which it then uses until restart. Other
+controllers always use programmed I/O, because the driver does not program
+transfer timings. Shutdown disables bus mastering.
+
 The existing FAT16/FAT32/NTFS/exFAT and paging implementations use a common
 block owner (VirtIO or AHCI). The [installer](#desktop-installer) can
 place the DOSFS C: store on AHCI, VirtIO or legacy ATA. Unpartitioned
@@ -2219,7 +2229,7 @@ An exFAT partition on an internal AHCI or VirtIO disk that reports itself
 writable mounts read-write through the same on-demand tree owner. Its
 partition view checks every request against the partition extent before
 it reaches the shared disk owner, so writes cannot touch the partition
-table or another partition. USB and ATA-PIO disks, FAT and NTFS
+table or another partition. USB and legacy ATA disks, FAT and NTFS
 partitions stay read-only. A volume whose VolumeDirty flag is set, or
 whose allocation bitmap cannot be loaded, mounts read-only instead.
 

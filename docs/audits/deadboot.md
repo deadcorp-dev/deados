@@ -546,9 +546,45 @@ the probe on a separate FAT32 disk.
 | After, installed 30, 320 and 640 records on AHCI | 0 | 0 |
 | After, installed 640 records on VirtIO | 0 | 0 |
 
-Under QEMU/KVM, legacy ATA writes stay slow. The driver uses programmed I/O,
-and one MiB took 6 to 12 seconds, before and after the change. Reads
+Under QEMU/KVM, legacy ATA writes stayed slow. The driver used programmed
+I/O, and one MiB took 6 to 12 seconds, before and after the change. Reads
 improved from 731 to 17 milliseconds per MiB with multiple-sector commands
-and pauses between status reads. Prefer an installed AHCI or VirtIO disk
-for large files. These runs did not test physical disks or physical power
-loss.
+and pauses between status reads. The [next section](#recorded-verification-for-legacy-ide-dma)
+covers faster writes. These runs did not test physical disks or physical
+power loss.
+
+## Recorded verification for legacy IDE DMA
+
+KVM leaves the guest once per 16-bit word of a programmed write. The driver
+now uses [bus-master DMA](../HARDWARE.md#native-ahci-storage)
+on QEMU's PIIX3 IDE function. The x86-64 Windows workspace library suite
+passed 1,126 tests with 18 ignored. New checks cover the descriptors at
+64 KiB boundaries, every controller status, the drive's transfer modes and
+the accepted controller.
+
+The guests used QEMU 11.0.3 with KVM, one CPU and disposable raw disks. A
+private probe wrote a 1 MiB file on C: three times, changing every page,
+and compared what it read back. A host script then compared the file in the
+raw disk image.
+
+| Kernel, idle host | Milliseconds per 1 MiB write |
+| --- | --- |
+| Before, programmed I/O | 6,635, 6,479, 6,463 |
+| After, DMA | 57, 50, 49 |
+
+* The [limit probe](../../user/tests/modules/boot_volume_limits.rs) returned 0
+  before and after a restart on 30- and 640-record images.
+* The write probe also passed under OVMF, on two boots with one disk.
+* `scripts/verify_ssd.py` passed in a private copy that attached the target
+  disk to the primary IDE channel. Setup, two Notepad boots and the refusal
+  checks completed.
+* QEMU traces of an installed disk and of a whole-disk C: image showed bus
+  mastering enabled once at startup and disabled at shutdown.
+* QEMU's `blkdebug` driver injected single write errors into file data and
+  into a root. Each time the driver reset the drive, repeated the request
+  with programmed I/O and stored the correct file. Read errors during the
+  startup comparison left DMA off. A lasting write error reached the probe
+  as a failed `WriteFile`.
+
+These runs did not test a transfer that never completes, other IDE
+controllers or a physical disk.

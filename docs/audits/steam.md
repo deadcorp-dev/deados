@@ -1209,9 +1209,13 @@ windows opened within about four minutes and the complete form was visible
 about 12 minutes after launch. Remember me was cleared, stayed clear after
 a minimize and restore, and was set again.
 
-The private kernel above needed less than five minutes with C: on a VirtIO
-disk. [Slow legacy ATA writes](deadboot.md#recorded-verification-for-larger-c-volumes)
-are the likely cause of the difference, which was not measured separately.
+These starts wrote C: with programmed I/O, at
+[several seconds per MiB](deadboot.md#recorded-verification-for-larger-c-volumes).
+After the kernel gained [bus-master DMA](deadboot.md#recorded-verification-for-legacy-ide-dma),
+one first start on a new 640-record IDE disk showed the complete form less
+than six minutes after launch. The checkbox, minimize and restore steps
+passed again. The private kernel above needed less than five minutes with C:
+on a VirtIO disk.
 
 ## Interface references
 

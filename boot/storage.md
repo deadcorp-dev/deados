@@ -1,8 +1,9 @@
 # Owned data volume
 
 The selected QEMU PC guest uses a primary-master legacy IDE disk with 512-byte
-logical sectors. `drivers/storage` owns cache flush commands and
-ATA PIO, with several sectors per data block when the disk supports it;
+logical sectors. `drivers/storage` owns the ATA commands, with
+[bus-master DMA](../docs/HARDWARE.md#native-ahci-storage) on QEMU's PIIX3 and
+programmed I/O elsewhere;
 `io/storage` defines the sector contract; `io/fs` owns the disk format and
 transaction protocol. `io/volume` owns live names, handles' node identities,
 metadata and donated byte buffers. `init/storage` mounts and donates storage

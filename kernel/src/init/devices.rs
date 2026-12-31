@@ -3,6 +3,7 @@ use crate::drivers::{
     ahci, bootlog, hda, sdhci,
     display::Display,
     hal::DmaPool,
+    ide_dma,
     input::Controller,
     pci, intel_gigabit, iwl6300,
     rtl8139::{Adapter, Rtl8139},
@@ -14,6 +15,7 @@ use crate::io::{Devices, Network};
 use core::fmt::Write;
 use deados_bootinfo::Framebuffer;
 use deados_kernel::{
+    drivers::ide_protocol,
     io::{
         pnp::{DeviceId, Error, Manager, Resource, State},
         storage,
@@ -104,20 +106,26 @@ impl Devices {
                 ],
             )
             .unwrap();
+        let bus_master = ide_dma::Controller::find(inventory);
+        let legacy_ports = [
+            Resource::Ports {
+                start: 0x1f0,
+                count: 8,
+            },
+            Resource::Ports {
+                start: 0x3f6,
+                count: 1,
+            },
+            Resource::Ports {
+                start: bus_master.map_or(0, |controller| controller.port),
+                count: ide_protocol::PORTS,
+            },
+        ];
         let storage = manager
             .discover(
                 "LEGACY\\IDE\\PRIMARY",
                 "DEADOS\\ATA_PIO",
-                &[
-                    Resource::Ports {
-                        start: 0x1f0,
-                        count: 8,
-                    },
-                    Resource::Ports {
-                        start: 0x3f6,
-                        count: 1,
-                    },
-                ],
+                &legacy_ports[..if bus_master.is_some() { 3 } else { 2 }],
             )
             .unwrap();
         let display_owner = manager.start(display, registry, display_service, || {
@@ -229,7 +237,24 @@ impl Devices {
             });
         report(&manager, storage);
         let disk_owner = match disk_owner {
-            Ok(disk) => disk,
+            Ok(mut disk) => {
+                if let (Some(disk), Some(controller)) = (&mut disk, bus_master) {
+                    // SAFETY: the started node reserves both port ranges, and
+                    // no driver claims the primary IDE interrupt line.
+                    match unsafe { disk.enable_dma(controller, &mut dma, memory) } {
+                        Ok(()) => {
+                            manager
+                                .describe(storage, "Primary ATA controller (bus-master DMA)")
+                                .expect("started ATA node");
+                            bootlog::line(format_args!("deados: legacy ATA uses DMA"));
+                        }
+                        Err(reason) => bootlog::line(format_args!(
+                            "deados: legacy ATA uses programmed I/O: {reason}"
+                        )),
+                    }
+                }
+                disk
+            }
             Err(Error::Disabled) => None,
             Err(e) => {
                 bootlog::line(format_args!(

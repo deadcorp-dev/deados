@@ -1,21 +1,43 @@
-//! Primary-master ATA PIO for the selected legacy IDE guest controller.
+//! Primary-master ATA disk on the selected legacy IDE guest controller, by
+//! bus-master DMA or programmed I/O.
+use super::{hal::DmaPool, ide_dma, serial::Serial};
 use crate::arch::{in8, in16, out8, read_words, write_words};
-use deados_kernel::io::storage::{Block, Error, SECTOR, check_sectors};
+use core::fmt::Write;
+use deados_kernel::{
+    drivers::ide_protocol::{DATA_BYTES, mode_selected},
+    io::storage::{Block, Error, SECTOR, check_sectors},
+    memory::PhysicalMemory,
+};
 pub(crate) struct Ata {
     sectors: u64,
+    dma_mode: bool,
+    /// Present while transfers use DMA. A failed one retires it.
+    dma: Option<ide_dma::Engine>,
     /// Sectors in each data block of the multiple-sector commands. One
     /// selects the ordinary commands, which request every sector.
     block: usize,
 }
 // The sector count register holds eight bits; zero means 256.
 const COMMAND_SECTORS: usize = 256;
-const BUSY_SPINS: usize = 64;
+/// Status reads before a command counts as lost.
+pub(super) const POLLS: usize = 2_000_000;
+/// An emulated controller completes a command on a thread that each status
+/// read holds up. Leave it time to run between two reads.
+pub(super) fn pause() {
+    for _ in 0..64 {
+        core::hint::spin_loop();
+    }
+}
+// Device control: the drive's interrupt is off, except during DMA.
+const CONTROL: u16 = 0x3f6;
+const QUIET: u8 = 2;
+const RESET: u8 = 4;
 impl Ata {
     /// The caller grants exclusive primary IDE task-file/control ports on the
-    /// BSP. No AP, DMA, IRQ handler, firmware or second driver may use them.
+    /// BSP. No AP, IRQ handler, firmware or second driver may use them.
     pub(crate) unsafe fn probe() -> Result<Self, Error> {
         unsafe {
-            out8(0x3f6, 2);
+            out8(CONTROL, QUIET);
             out8(0x1f6, 0xa0);
         }
         Self::delay();
@@ -53,8 +75,104 @@ impl Ata {
         let multiple = block > 1 && Self::set_multiple(block).is_ok();
         Ok(Self {
             sectors,
+            dma_mode: mode_selected(&words),
+            dma: None,
             block: if multiple { block.into() } else { 1 },
         })
+    }
+    /// Use DMA from now on, if the start of the disk reads the same way.
+    /// SAFETY: as for `probe`. The controller serves the same channel, and
+    /// its interrupt line stays masked.
+    pub(crate) unsafe fn enable_dma(
+        &mut self,
+        controller: ide_dma::Controller,
+        pool: &mut DmaPool,
+        memory: &mut PhysicalMemory<'_>,
+    ) -> Result<(), &'static str> {
+        if !self.dma_mode {
+            return Err("no selected transfer mode");
+        }
+        let mut engine = unsafe { ide_dma::Engine::start(controller, pool, memory) }?;
+        let sample = self.sectors.min((DATA_BYTES / SECTOR) as u64);
+        let mut sector = [0; SECTOR];
+        // Start from the inverse, so that a transfer has to deliver each byte.
+        for lba in 0..sample {
+            self.read_pio(lba, &mut sector)
+                .map_err(|_| "programmed read")?;
+            let stale = sector.map(|byte| !byte);
+            // SAFETY: the sample fits the engine's buffer; no transfer is live.
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    stale.as_ptr(),
+                    engine.data().add(lba as usize * SECTOR),
+                    SECTOR,
+                )
+            };
+        }
+        self.dma = Some(engine);
+        let checked = self.transfer(0, sample as usize * SECTOR, false).is_ok()
+            && (0..sample).all(|lba| {
+                let engine = self.dma.as_mut().unwrap();
+                let mut copy = [0; SECTOR];
+                // SAFETY: as above.
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        engine.data().add(lba as usize * SECTOR),
+                        copy.as_mut_ptr(),
+                        SECTOR,
+                    )
+                };
+                self.read_pio(lba, &mut sector).is_ok() && sector == copy
+            });
+        if checked {
+            Ok(())
+        } else {
+            self.retire_dma();
+            Err("test read")
+        }
+    }
+    /// One DMA command between the disk and the start of the engine's buffer.
+    fn transfer(&mut self, sector: u64, bytes: usize, write: bool) -> Result<(), Error> {
+        let engine = self.dma.as_mut().ok_or(Error::Unsupported)?;
+        // Reading the status also clears an earlier command's interrupt.
+        Self::wait_command_ready()?;
+        engine.prepare(bytes, !write)?;
+        // The controller reports completion through the drive's interrupt.
+        // SAFETY: the driver owns the control port. The line is masked.
+        unsafe { out8(CONTROL, 0) };
+        let command = if write { 0xca } else { 0xc8 };
+        let result = Self::command(sector, bytes / SECTOR, command).and_then(|()| engine.run());
+        unsafe { out8(CONTROL, QUIET) };
+        result?;
+        Self::wait(false)
+    }
+    /// Return to programmed I/O. The drive may still hold the failed command,
+    /// so reset it. If that fails too, the next command reports it.
+    fn retire_dma(&mut self) {
+        self.dma = None;
+        // SAFETY: the driver owns the channel and the engine is stopped.
+        // Hold the reset for 5 us, then give the drive 2 ms to report busy.
+        unsafe { out8(CONTROL, QUIET | RESET) };
+        for _ in 0..13 {
+            Self::delay();
+        }
+        unsafe { out8(CONTROL, QUIET) };
+        for _ in 0..5000 {
+            Self::delay();
+        }
+        unsafe { out8(0x1f6, 0xa0) };
+        Self::delay();
+        // A reset can clear the block size as well.
+        if self.block > 1 && Self::set_multiple(self.block as u8).is_err() {
+            self.block = 1;
+        }
+    }
+    fn retry_without_dma(&mut self, error: Error) {
+        self.retire_dma();
+        let _ = writeln!(
+            Serial::emergency(),
+            "deados: legacy ATA DMA failed {error:?}, using programmed I/O"
+        );
     }
     fn set_multiple(block: u8) -> Result<(), Error> {
         Self::wait_command_ready()?;
@@ -67,7 +185,7 @@ impl Ata {
     }
     fn delay() {
         for _ in 0..4 {
-            let _ = unsafe { in8(0x3f6) };
+            let _ = unsafe { in8(CONTROL) };
         }
     }
     fn wait(data: bool) -> Result<(), Error> {
@@ -81,17 +199,13 @@ impl Ata {
         Self::wait_status(false, true)
     }
     fn wait_status(data: bool, command_ready: bool) -> Result<(), Error> {
-        for _ in 0..2_000_000 {
+        for _ in 0..POLLS {
             let status = unsafe { in8(0x1f7) };
             if matches!(status, 0 | 255) {
                 return Err(Error::Absent);
             }
             if status & 0x80 != 0 {
-                // An emulated controller completes the command on a thread
-                // that each status read holds up. Leave it time to run.
-                for _ in 0..BUSY_SPINS {
-                    core::hint::spin_loop();
-                }
+                pause();
                 continue;
             }
             if status & 0x20 != 0 || status & 1 != 0 && (!command_ready || status & 8 != 0) {
@@ -103,7 +217,7 @@ impl Ata {
         }
         Err(Error::Timeout)
     }
-    fn command(&mut self, sector: u64, count: usize, command: u8) -> Result<(), Error> {
+    fn command(sector: u64, count: usize, command: u8) -> Result<(), Error> {
         Self::wait_command_ready()?;
         unsafe {
             out8(0x1f6, 0xe0 | ((sector >> 24) as u8 & 15));
@@ -119,6 +233,37 @@ impl Ata {
         Self::delay();
         Ok(())
     }
+    /// The caller has checked the range.
+    fn read_pio(&mut self, sector: u64, output: &mut [u8]) -> Result<(), Error> {
+        let command = if self.block > 1 { 0xc4 } else { 0x20 };
+        for (i, group) in output.chunks_mut(COMMAND_SECTORS * SECTOR).enumerate() {
+            let first = sector + (i * COMMAND_SECTORS) as u64;
+            Self::command(first, group.len() / SECTOR, command)?;
+            for block in group.chunks_mut(self.block * SECTOR) {
+                Self::wait(true)?;
+                // SAFETY: the exclusive ATA data port signaled DRQ for this block.
+                unsafe { read_words(0x1f0, block) };
+                Self::delay();
+            }
+            Self::wait(false)?;
+        }
+        Ok(())
+    }
+    fn write_pio(&mut self, sector: u64, input: &[u8]) -> Result<(), Error> {
+        let command = if self.block > 1 { 0xc5 } else { 0x30 };
+        for (i, group) in input.chunks(COMMAND_SECTORS * SECTOR).enumerate() {
+            let first = sector + (i * COMMAND_SECTORS) as u64;
+            Self::command(first, group.len() / SECTOR, command)?;
+            for block in group.chunks(self.block * SECTOR) {
+                Self::wait(true)?;
+                // SAFETY: the exclusive ATA data port signaled DRQ for this block.
+                unsafe { write_words(0x1f0, block) };
+                Self::delay();
+            }
+            Self::wait(false)?;
+        }
+        Ok(())
+    }
 }
 impl Block for Ata {
     fn sectors(&self) -> u64 {
@@ -132,35 +277,41 @@ impl Block for Ata {
     }
     fn read_sectors(&mut self, sector: u64, output: &mut [u8]) -> Result<(), Error> {
         check_sectors(self.sectors, sector, output.len())?;
-        let command = if self.block > 1 { 0xc4 } else { 0x20 };
-        for (i, group) in output.chunks_mut(COMMAND_SECTORS * SECTOR).enumerate() {
-            let first = sector + (i * COMMAND_SECTORS) as u64;
-            self.command(first, group.len() / SECTOR, command)?;
-            for block in group.chunks_mut(self.block * SECTOR) {
-                Self::wait(true)?;
-                // SAFETY: the exclusive ATA data port signaled DRQ for this block.
-                unsafe { read_words(0x1f0, block) };
-                Self::delay();
+        let mut done = 0;
+        while self.dma.is_some() && done < output.len() {
+            let first = sector + (done / SECTOR) as u64;
+            let bytes = (output.len() - done).min(DATA_BYTES);
+            if let Err(error) = self.transfer(first, bytes, false) {
+                self.retry_without_dma(error);
+            } else if let Some(engine) = &mut self.dma {
+                // SAFETY: the finished transfer filled this part of the buffer.
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        engine.data(),
+                        output[done..done + bytes].as_mut_ptr(),
+                        bytes,
+                    )
+                };
+                done += bytes;
             }
-            Self::wait(false)?;
         }
-        Ok(())
+        self.read_pio(sector + (done / SECTOR) as u64, &mut output[done..])
     }
     fn write_sectors(&mut self, sector: u64, input: &[u8]) -> Result<(), Error> {
         check_sectors(self.sectors, sector, input.len())?;
-        let command = if self.block > 1 { 0xc5 } else { 0x30 };
-        for (i, group) in input.chunks(COMMAND_SECTORS * SECTOR).enumerate() {
-            let first = sector + (i * COMMAND_SECTORS) as u64;
-            self.command(first, group.len() / SECTOR, command)?;
-            for block in group.chunks(self.block * SECTOR) {
-                Self::wait(true)?;
-                // SAFETY: the exclusive ATA data port signaled DRQ for this block.
-                unsafe { write_words(0x1f0, block) };
-                Self::delay();
+        let mut done = 0;
+        while let Some(engine) = &mut self.dma
+            && done < input.len()
+        {
+            let group = &input[done..input.len().min(done + DATA_BYTES)];
+            // SAFETY: the group fits the buffer and no transfer is live.
+            unsafe { core::ptr::copy_nonoverlapping(group.as_ptr(), engine.data(), group.len()) };
+            match self.transfer(sector + (done / SECTOR) as u64, group.len(), true) {
+                Ok(()) => done += group.len(),
+                Err(error) => self.retry_without_dma(error),
             }
-            Self::wait(false)?;
         }
-        Ok(())
+        self.write_pio(sector + (done / SECTOR) as u64, &input[done..])
     }
     fn flush(&mut self) -> Result<(), Error> {
         Self::wait_command_ready()?;

@@ -15,6 +15,7 @@ pub(crate) mod virtgpu;
 pub(crate) mod hal;
 pub(crate) mod message_irq;
 pub(crate) mod ahci;
+pub(crate) mod ide_dma;
 pub(crate) mod hda;
 pub(crate) mod sdhci;
 pub(crate) mod intel_display;
