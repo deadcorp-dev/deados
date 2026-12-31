@@ -613,3 +613,33 @@ started beside a damaged image, and Setup did not offer that disk.
 `scripts/verify_ssd.py` now starts the live ISO with a damaged whole-disk
 image. That phase failed before the change. All phases passed afterward, as
 did the 1,126 library tests, with 18 ignored. No physical disk was tested.
+
+## Recorded verification for a C: disk that fails while the system runs
+
+Shutdown panicked if the last flush of C: failed, before it had flushed the
+other volumes or stopped the remaining devices. It also panicked if a program
+held a file for deletion on close and had C: files mapped without a cached copy
+of every page. The deletion failed, and the pages could then no longer be
+compared with the disk.
+
+The guests used QEMU 11.0.3 with KVM, a 320-record image on the primary IDE
+channel and a second disk on AHCI. The probe mapped twenty files of 1 MiB. QEMU
+either dropped the C: disk or started to fail its writes once the desktop ran.
+
+| C: disk | Before the change | After the change |
+| --- | --- | --- |
+| Dropped, then shutdown | Panic | Clean shutdown, image unchanged |
+| Dropped, then a failed save in Notepad | Panic | Clean shutdown, image unchanged |
+| Writes fail, then a failed save in Notepad | Panic | Clean shutdown, image unchanged |
+| Writes fail, probe holds and maps files | Panic | Clean shutdown |
+| Writes fail, probe changed a mapped page | Shutdown refused | Shutdown refused |
+| Healthy, probe holds and maps files | Clean shutdown | Clean shutdown, file deleted |
+
+A clean shutdown stopped all eleven devices, including the AHCI controller.
+After the failed deletion, the same image mounted again without the fault. The
+probe read the same first byte of every mapped page, and the file was deleted.
+
+`scripts/verify_ssd.py` now also drops the installed SATA disk while the
+desktop runs and shuts down. That phase failed before the change. All phases
+passed afterward, as did the 1,126 library tests, with 18 ignored. No physical
+disk was tested.

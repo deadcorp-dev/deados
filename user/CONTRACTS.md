@@ -1971,9 +1971,11 @@ page is clipped at EOF. FlushFileBuffers also writes back dirty cached pages
 before flushing the device. Unmapping and process exit write back remaining
 dirty view pages. Failed explicit writeback leaves the view mapped; forced
 exit retains a deferred backing reference, and shutdown retries pending data
-before committing to power-off. A successful complete-cache write or flush
-retires those deferred references. Truncation (SetEndOfFile and overwrite),
-rename and deletion are still rejected while a data-section lease exists.
+before committing to power-off. If that fails, shutdown is refused. A volume
+that fails after this point does not stop the power-off. A successful
+complete-cache write or flush retires those deferred references. Truncation
+(SetEndOfFile and overwrite), rename and deletion are still rejected while a
+data-section lease exists.
 
 FILE_MAP_COPY (or native PAGE_WRITECOPY view protection) creates independently
 charged aliases of the same original backing. At map time every page reserves

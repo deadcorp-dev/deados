@@ -134,6 +134,9 @@ def boot(folder, args, phase):
                           "whole": "whole-disk DOSFS unavailable"}.get(phase, "installed DOSFS unavailable"))
                 if "mounted installed DOSFS" in log.read_text(errors="replace"):
                     raise RuntimeError("Unsafe boot store selection")
+            elif phase == "removed":
+                wait("mounted installed DOSFS on C:")
+                send("drive_del ssd", 0.5)
             else:
                 wait("mounted installed DOSFS on C:")
                 send("sendkey meta_l-r 85", 1.2)
@@ -155,6 +158,8 @@ def boot(folder, args, phase):
             select(16, 752)
             select(136, 720)
             send("sendkey ret 80", 1)
+            if phase == "removed":
+                wait("C: shutdown flush failed")
             wait("shutdown processes retired")
             print(phase, "shutdown OK", flush=True)
         finally:
@@ -190,6 +195,11 @@ def run(folder, args):
         boot(folder, args, phase)
         if check_disk(disk, args.files, contents) != guards:
             raise RuntimeError("Changed bytes outside DOSFS")
+    # Every request fails once QEMU has dropped the disk behind C:.
+    before = digest(disk)
+    boot(folder, args, "removed")
+    if digest(disk) != before:
+        raise RuntimeError("Modified the removed disk")
     clone = folder / "clone.raw"
     copy_disk(disk, clone)
     before = digest(disk)

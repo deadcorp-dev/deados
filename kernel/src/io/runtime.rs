@@ -352,8 +352,15 @@ impl Devices {
         }
         let mut mounted_partitions = 0;
         if let Some(storage) = storage {
-            if storage.store.borrow().has_boot() {
-                storage.store.get_mut().retire_boot().expect("data-device quiescence");
+            // A failed C: must not keep the other volumes from being flushed
+            // or the remaining devices from being stopped.
+            if storage.store.borrow().has_boot()
+                && let Err(error) = storage.store.get_mut().retire_boot()
+            {
+                let _ = writeln!(
+                    Serial::emergency(),
+                    "deados: C: shutdown flush failed {error:?}"
+                );
             }
             for (index, id) in self.external_ids[..block::DATA_DISKS]
                 .iter()

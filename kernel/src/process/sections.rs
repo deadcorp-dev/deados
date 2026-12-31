@@ -2862,6 +2862,26 @@ impl World {
         Ok(())
     }
 
+    /// Called after the processes have exited during a committed shutdown.
+    /// flush_all_sections published their contents beforehand. If the volume
+    /// failed since then, an exit could not confirm this and deferred the
+    /// section, but no later retry will follow.
+    pub(super) fn discard_deferred_sections(&mut self) {
+        let mut count = 0;
+        for index in 0..self.deferred_sections.len() {
+            if let Some(reference) = self.deferred_sections[index].take() {
+                self.release_section(reference);
+                count += 1;
+            }
+        }
+        if count != 0 {
+            let _ = writeln!(
+                Serial::emergency(),
+                "deados: deferred sections discarded at shutdown count={count}"
+            );
+        }
+    }
+
     pub(crate) fn section_call(&mut self, slot: usize, op: u64, a: u64, b: u64, _c: u64) -> u32 {
         let status = match op {
             0 | 1 => self.section_create_open(slot, a, op == 1),

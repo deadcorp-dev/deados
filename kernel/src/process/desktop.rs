@@ -3222,6 +3222,7 @@ impl World {
                 self.exit(slot, 0);
             }
         }
+        self.discard_deferred_sections();
         assert_eq!(self.endpoints.statistics().objects, 0);
         assert_eq!(self.ports.statistics().objects, 0);
         assert_eq!(self.jobs.statistics().objects, 0);
