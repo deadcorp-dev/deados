@@ -3,7 +3,7 @@
 use super::*;
 
 const ALREADY_REGISTERED: i32 = 0x88985006u32 as i32;
-const FILE_FORMAT: i32 = 0x88985000u32 as i32;
+pub(super) const FILE_FORMAT: i32 = 0x88985000u32 as i32;
 
 macro_rules! call {
     ($obj:expr, $idx:literal, $result:ty $(,$ty:ty => $arg:expr)* $(,)?) => {{
@@ -182,9 +182,8 @@ unsafe extern "system" fn analyze(
 }
 table!(FILE_TABLE, 6, key, loader, analyze);
 
-/// Snapshot one bounded, validated TrueType outline before the stream
-/// releases the fragment. The file remains alive for GetFiles and its key.
-pub(super) unsafe fn read(file: This) -> Result<Vec<u8>, i32> {
+/// The key a file keeps for as long as it lives, and its loader.
+unsafe fn origin(file: This) -> Result<(*const u8, u32, Ref), i32> {
     unsafe {
         let mut key = ptr::null();
         let mut n = 0;
@@ -194,16 +193,62 @@ pub(super) unsafe fn read(file: This) -> Result<Vec<u8>, i32> {
         }
         let mut loader = ptr::null_mut();
         let loader = Ref::returned(call!(file,4,i32,Out=>&mut loader), loader)?;
+        Ok((key, n, loader))
+    }
+}
+/// Whether two file objects name the same key of the same loader.
+pub(super) unsafe fn same_file(a: &Ref, b: &Ref) -> bool {
+    if a.0 == b.0 {
+        return true;
+    }
+    let (Ok((left, n, first)), Ok((right, m, second))) = (unsafe { (origin(a.0), origin(b.0)) })
+    else {
+        return false;
+    };
+    first.0 == second.0
+        && n == m
+        && (n == 0
+            || !left.is_null()
+                && !right.is_null()
+                && unsafe {
+                    core::slice::from_raw_parts(left, n as usize)
+                        == core::slice::from_raw_parts(right, n as usize)
+                })
+}
+unsafe fn open(file: This) -> Result<Ref, i32> {
+    unsafe {
+        let (key, n, loader) = origin(file)?;
         let mut stream = ptr::null_mut();
-        let stream = Ref::returned(
+        Ref::returned(
             call!(loader.0,3,i32,*const u8=>key,u32=>n,Out=>&mut stream),
             stream,
-        )?;
-        let mut size = 0;
-        let status = call!(stream.0,5,i32,*mut u64=>&mut size);
-        if status < 0 {
-            return Err(status);
+        )
+    }
+}
+unsafe fn stream_size(stream: &Ref) -> Result<u64, i32> {
+    let mut size = 0;
+    let status = unsafe { call!(stream.0,5,i32,*mut u64=>&mut size) };
+    if status < 0 { Err(status) } else { Ok(size) }
+}
+pub(super) unsafe fn file_size(file: This) -> Result<u64, i32> {
+    unsafe { stream_size(&open(file)?) }
+}
+/// The FILETIME a file's stream reports for its last change.
+pub(super) unsafe fn file_time(file: This, out: *mut u64) -> i32 {
+    unsafe {
+        match open(file) {
+            Ok(stream) => call!(stream.0,6,i32,*mut u64=>out),
+            Err(hr) => hr,
         }
+    }
+}
+
+/// Snapshot one bounded, validated TrueType outline before the stream
+/// releases the fragment. The file remains alive for GetFiles and its key.
+pub(super) unsafe fn read(file: This) -> Result<Vec<u8>, i32> {
+    unsafe {
+        let stream = open(file)?;
+        let size = stream_size(&stream)?;
         if size == 0 {
             return Err(FILE_FORMAT);
         }

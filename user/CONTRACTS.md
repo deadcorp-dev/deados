@@ -91,7 +91,7 @@ catalog order. Selection uses glyph coverage and nearest weight with
 unit scale. An uncovered scalar returns no font. Locale-specific ranking,
 fallback builders and color glyph runs are unavailable. IDWriteFontCollection1
 and IDWriteFontFamily1 expose the local catalog and font locality. Font sets,
-downloads, face references and IDWriteFont3 are unavailable.
+downloads and IDWriteFont3 are unavailable.
 The system collection exposes the session's TrueType outlines with English
 names. Its generic Sans family shares Selawik's regular and bold files.
 Family lookup, selection by nearest available weight, face metrics,
@@ -114,14 +114,29 @@ family for collection lookup. Path-based references are unavailable.
 There is no custom collection cache or support for TTC,
 CFF or variable font axes.
 
+IDWriteFactory3::CreateFontFaceReference accepts a font file object. The
+reference reports the file's size and time through its loader and compares
+equal when loader, key, index and simulations match. A reference can name a
+simulated face or a later index, but only index zero without simulations
+opens. Each call opens a new face, while Windows returns a cached one.
+Faces expose IDWriteFontFace1 through IDWriteFontFace3. Coverage ranges,
+names, style, kerning pairs, caret slope and monospacing come from the font's
+cmap, name, OS/2, kern, hhea and post tables. Metrics use the typographic
+height when the font sets USE_TYPO_METRICS. Color palettes, glyph variants of
+fonts with a `vert` feature and sideways advances of fonts with a vmtx table
+return E_NOTIMPL. The recommended rendering mode follows the gasp table. It
+never directs large text to outlines, because geometry sinks are unavailable.
+
 Horizontal GDI-compatible metrics round to the device pixel grid without
 TrueType hinting. Glyph run analysis supports uniform positive scaling,
 horizontal shear up to one unit per unit of height, optional advances
-and offsets, bi-level and RGB coverage, and clipped texture copies. Each run supports up to 65,536
+and offsets, bi-level, grayscale and RGB coverage, and clipped texture copies.
+IDWriteFactory2 and IDWriteFactory3 select grayscale coverage with
+DWRITE_TEXT_ANTIALIAS_MODE_GRAYSCALE. Their grid fit modes are validated and
+have no effect on unhinted outlines. Each run supports up to 65,536
 glyphs and a 16 MiB mask. Pixel sizes are rounded to 1 through 1,024.
-The session reports standard grayscale font smoothing. Later factory
-interfaces, automatic style synthesis,
-shaping, text layouts and geometry sinks are unavailable. The factory returns E_NOINTERFACE for unknown interfaces
+The session reports standard grayscale font smoothing. Automatic style
+synthesis, shaping, text layouts and geometry sinks are unavailable. The factory returns E_NOINTERFACE for unknown interfaces
 and unsupported creation methods return E_NOTIMPL.
 
 Number and currency formatting support the en-US and invariant profiles

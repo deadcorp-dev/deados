@@ -3,6 +3,7 @@
 use super::*;
 use deados_truetype::{Glyph, Placement};
 
+const UNSUPPORTED_OPERATION: i32 = 0x88985009u32 as i32;
 const ANALYSIS: Guid = guid(0x7d97dbf7_e085_42d4_81e3_6a883bded118);
 
 #[repr(C)]
@@ -23,6 +24,19 @@ const _: () = {
 };
 
 type BoxPx = [i32; 4];
+/// What a texture byte holds. Bi-level and grayscale coverage use the
+/// one-byte ALIASED_1x1 texture, subpixel coverage the CLEARTYPE_3x1 texture.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Coverage {
+    Bilevel,
+    Gray,
+    Subpixel,
+}
+impl Coverage {
+    fn kind(self) -> u32 {
+        u32::from(self == Self::Subpixel)
+    }
+}
 struct Analysis {
     kind: u32,
     bounds: BoxPx,
@@ -54,7 +68,7 @@ unsafe fn rasterize(
     run: &Run,
     dpi: f32,
     matrix: [f32; 6],
-    mode: u32,
+    coverage: Coverage,
     origin: [f32; 2],
 ) -> Result<Analysis, i32> {
     let [xx, xy, yx, yy, dx, dy] = matrix;
@@ -76,7 +90,7 @@ unsafe fn rasterize(
     }
     let ppem = (size + 0.5) as u32;
     let face = unsafe { fonts::installed(run.face) }?;
-    let kind = u32::from(mode != 1);
+    let kind = coverage.kind();
     let channels = if kind == 0 { 1 } else { 3 };
     let mut samples = Vec::new();
     samples
@@ -112,8 +126,9 @@ unsafe fn rasterize(
             return Err(INVALID);
         }
         let y = fonts::nearest(y);
-        // Sample at RGB subpixel centers, with an integer origin for bi-level text.
-        let fixed = if kind == 0 {
+        // Sample at the pixel center or RGB subpixel centers, with an integer
+        // origin for bi-level text.
+        let fixed = if coverage == Coverage::Bilevel {
             fonts::nearest(x) * 256
         } else {
             fonts::nearest(x * 256.0)
@@ -155,14 +170,14 @@ unsafe fn rasterize(
     let mut scratch = [0i32; 2048];
     for s in samples {
         s.glyph
-            .render(&s.placement, &mut scratch, |gx, gy, coverage| {
+            .render(&s.placement, &mut scratch, |gx, gy, level| {
                 let x = (s.x + gx - bounds[0]) as usize;
                 let y = (s.y + gy - bounds[1]) as usize;
                 let at = y * stride + x * channels + s.channel;
-                let alpha = if kind == 0 {
-                    if coverage >= 128 { 255 } else { 0 }
+                let alpha = if coverage == Coverage::Bilevel {
+                    if level >= 128 { 255 } else { 0 }
                 } else {
-                    coverage
+                    level
                 };
                 let old = u16::from(mask[at]);
                 mask[at] = (old + ((255 - old) * u16::from(alpha) + 127) / 255) as u8;
@@ -194,12 +209,71 @@ pub(super) unsafe extern "system" fn analysis(
     if run.ids.is_null() || run.count == 0 {
         return INVALID;
     }
-    let matrix = if transform.is_null() {
+    let coverage = if mode == 1 {
+        Coverage::Bilevel
+    } else {
+        Coverage::Subpixel
+    };
+    match unsafe { rasterize(run, dpi, matrix(transform), coverage, [x, y]) } {
+        Ok(data) => unsafe { create(out, &TABLE, ANALYSIS, data) },
+        Err(hr) => hr,
+    }
+}
+
+unsafe fn matrix(transform: *const [f32; 6]) -> [f32; 6] {
+    if transform.is_null() {
         [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
     } else {
         unsafe { *transform }
+    }
+}
+
+/// CreateGlyphRunAnalysis of IDWriteFactory2 and, with the additional
+/// downsampled mode, IDWriteFactory3. The transform carries the DPI scale.
+/// Outlines are never hinted, so every grid fit mode renders the same way.
+pub(super) unsafe extern "system" fn analysis_as<const FACTORY3: bool>(
+    _: This,
+    run: *const Run,
+    transform: *const [f32; 6],
+    mode: u32,
+    measure: u32,
+    grid_fit: u32,
+    antialias: u32,
+    x: f32,
+    y: f32,
+    out: Out,
+) -> i32 {
+    if out.is_null() {
+        return POINTER;
+    }
+    unsafe { out.write(ptr::null_mut()) }
+    if run.is_null()
+        || !(matches!(mode, 1..=5) || FACTORY3 && mode == 7)
+        || measure > 2
+        || grid_fit > 2
+        || antialias > 1
+    {
+        return INVALID;
+    }
+    let coverage = match (mode, antialias) {
+        (1, _) => Coverage::Bilevel,
+        (_, 1) => Coverage::Gray,
+        _ => Coverage::Subpixel,
     };
-    match unsafe { rasterize(run, dpi, matrix, mode, [x, y]) } {
+    let run = unsafe { &*run };
+    let result = if run.count == 0 || run.em == 0.0 {
+        // Nothing to draw is a successful, empty analysis.
+        unsafe { fonts::installed(run.face) }.map(|_| Analysis {
+            kind: coverage.kind(),
+            bounds: [0; 4],
+            mask: Vec::new(),
+        })
+    } else if run.ids.is_null() {
+        Err(INVALID)
+    } else {
+        unsafe { rasterize(run, 1.0, matrix(transform), coverage, [x, y]) }
+    };
+    match result {
         Ok(data) => unsafe { create(out, &TABLE, ANALYSIS, data) },
         Err(hr) => hr,
     }
@@ -225,18 +299,25 @@ unsafe extern "system" fn texture(
         return INVALID;
     }
     let a = unsafe { value::<Analysis>(this) };
-    if kind != a.kind {
-        return 0x88985009u32 as i32;
-    }
     let channels = if kind == 0 { 1 } else { 3 };
     let area = unsafe { *rect };
     let Ok((dst, bytes)) = extent(area, channels) else {
         return INVALID;
     };
+    if bytes == 0 {
+        return INVALID;
+    }
     if bytes > len as usize {
         return SHORT;
     }
+    if kind > a.kind {
+        return UNSUPPORTED_OPERATION;
+    }
     unsafe { ptr::write_bytes(out, 0, bytes) }
+    // A subpixel analysis has no bi-level coverage.
+    if kind < a.kind {
+        return 0;
+    }
     let [l, t, r, b] = area;
     let [x, y, right, bottom] = a.bounds;
     let left = x.max(l);

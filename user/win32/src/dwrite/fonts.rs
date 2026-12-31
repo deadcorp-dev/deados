@@ -2,9 +2,12 @@
 //! Families preserve catalog order. Matching ranks the available regular
 //! and bold outlines by weight and does not synthesize missing faces.
 use super::*;
+mod details;
 pub(super) mod fallback;
+mod reference;
 use deados_abi as abi;
 use deados_truetype::Face;
+pub(super) use reference::create_reference;
 pub(super) const COLLECTION1: Guid = guid(0x53585141_d9f8_4095_8321_d73cf6bd116c);
 pub(super) const FAMILY1: Guid = guid(0xda20d8ef_812a_4c43_9802_62ec4abd7adf);
 pub(super) const COLLECTION: Guid = guid(0xa84cee02_3eea_4eee_a827_87c1a02a0fcc);
@@ -12,7 +15,10 @@ pub(super) const FAMILY: Guid = guid(0xda20d8ef_812a_4c43_9802_62ec4abd7add);
 pub(super) const LIST: Guid = guid(0x1a0d8438_1d97_4ec1_aef9_a2fb86ed6acb);
 const STRINGS: Guid = guid(0x08256209_099a_4b34_b86d_c22b110e7771);
 const FONT: Guid = guid(0xacd16696_8c14_4f5d_877e_fe3fc1d32737);
-const FACE: Guid = guid(0x5f49804d_7024_4d43_bfa9_d25984f53849);
+pub(super) const FACE: Guid = guid(0x5f49804d_7024_4d43_bfa9_d25984f53849);
+pub(super) const FACE1: Guid = guid(0xa71efdb4_9fdb_4838_ad90_cfc3be8c3daf);
+pub(super) const FACE2: Guid = guid(0xd8b768ff_64bc_4e66_982b_ec8e87f693f7);
+pub(super) const FACE3: Guid = guid(0xd37d7598_09be_4222_a236_2081341cc1f2);
 const LOCALE: [u16; 5] = crate::wide("en-us");
 fn equal(a: &[u16], b: &[u16]) -> bool {
     a.len() == b.len()
@@ -444,12 +450,7 @@ unsafe extern "system" fn weight(this: This) -> u32 {
     unsafe { value::<Font>(this).entry.weight }
 }
 unsafe extern "system" fn style(this: This) -> u32 {
-    let face = unsafe { value::<Font>(this) }.face();
-    if face.metrics().selection & 1 != 0 {
-        2
-    } else {
-        0
-    }
+    details::slope(unsafe { value::<Font>(this) }.face())
 }
 unsafe extern "system" fn stretch(_: This) -> u32 {
     5
@@ -462,28 +463,7 @@ unsafe extern "system" fn face_names(this: This, out: Out) -> i32 {
     }
 }
 unsafe extern "system" fn info(this: This, id: u32, out: Out, exists: *mut i32) -> i32 {
-    if out.is_null() || exists.is_null() {
-        return POINTER;
-    }
-    unsafe {
-        out.write(ptr::null_mut());
-        exists.write(0)
-    }
-    let face = unsafe { value::<Font>(this) }.face();
-    let item = match id {
-        11 => face.family_name(),
-        12 => face.subfamily_name(),
-        _ => None,
-    };
-    if let Some(s) = item {
-        let hr = unsafe { localized(out, s.units()) };
-        if hr == 0 {
-            unsafe { exists.write(1) }
-        }
-        hr
-    } else {
-        0
-    }
+    unsafe { details::informational(value::<Font>(this).face(), id, out, exists) }
 }
 unsafe extern "system" fn has(this: This, ch: u32, out: *mut i32) -> i32 {
     if out.is_null() {
@@ -524,6 +504,9 @@ pub(super) unsafe extern "system" fn file_face(
     if file.is_null() {
         return INVALID;
     }
+    unsafe { open(file, out) }
+}
+unsafe fn open(file: This, out: Out) -> i32 {
     let file = unsafe { custom::Ref::retain(file) };
     let bytes = match unsafe { custom::read(file.ptr()) } {
         Ok(bytes) => bytes,
@@ -569,6 +552,11 @@ pub(super) unsafe fn installed<'a>(this: This) -> Result<Face<'a>, i32> {
     }
     Ok(unsafe { source(this) })
 }
+// fsSelection USE_TYPO_METRICS replaces the clipping height with the
+// typographic one.
+fn uses_typographic(face: Face<'_>) -> bool {
+    face.metrics().selection & 0x80 != 0
+}
 fn dimensions(face: Face<'_>) -> [u16; 10] {
     let m = face.metrics();
     let os = face.table(b"OS/2").ok().flatten().unwrap_or(&[]);
@@ -582,14 +570,20 @@ fn dimensions(face: Face<'_>) -> [u16; 10] {
         face.design_bounds(face.glyph_index(ch))
             .map_or(0, |b| b[3].max(0) as u16)
     };
-    let gap = i32::from(m.ascender) - i32::from(m.descender) + i32::from(m.line_gap)
-        - i32::from(m.win_ascent)
-        - i32::from(m.win_descent);
+    let [ascent, descent, gap] = if uses_typographic(face) {
+        let [ascent, descent] = details::typographic(face).map(|v| v.max(0) as u16);
+        [ascent, descent, details::typographic_gap(face)]
+    } else {
+        let gap = i32::from(m.ascender) - i32::from(m.descender) + i32::from(m.line_gap)
+            - i32::from(m.win_ascent)
+            - i32::from(m.win_descent);
+        [m.win_ascent, m.win_descent, gap.clamp(0, 32767) as u16]
+    };
     [
         m.units_per_em,
-        m.win_ascent,
-        m.win_descent,
-        gap.clamp(0, 32767) as u16,
+        ascent,
+        descent,
+        gap,
         height(88, 72),
         height(86, 120),
         m.underline_position as u16,
@@ -663,7 +657,8 @@ unsafe extern "system" fn design(
         return INVALID;
     }
     let face = unsafe { source(this) };
-    let m = face.metrics();
+    // The vertical origin lies on the typographic ascent.
+    let [up, down] = details::typographic(face);
     for i in 0..n as usize {
         let id = unsafe { ids.add(i).read() };
         let Ok(bounds) = face.design_bounds(id) else {
@@ -672,8 +667,6 @@ unsafe extern "system" fn design(
         let [xmin, ymin, xmax, ymax] = bounds.map(i32::from);
         let width = i32::from(face.advance(id));
         let left = i32::from(face.left_bearing(id));
-        let up = i32::from(m.win_ascent);
-        let down = i32::from(m.win_descent);
         unsafe {
             out.add(i).write([
                 left,
@@ -736,51 +729,19 @@ unsafe extern "system" fn outline(
 ) -> i32 {
     UNSUPPORTED
 }
-unsafe extern "system" fn recommended(
-    _: This,
-    em: f32,
-    dpi: f32,
-    measure: u32,
-    params: This,
-    out: *mut u32,
-) -> i32 {
-    if out.is_null()
-        || params.is_null()
-        || em <= 0.0
-        || dpi <= 0.0
-        || !(em * dpi).is_finite()
-        || measure > 2
-    {
-        return INVALID;
-    }
-    let mode = {
-        // IDWriteRenderingParams::GetRenderingMode, including caller implementations.
-        let table = unsafe { params.cast::<*const Method>().read() };
-        let get: unsafe extern "system" fn(This) -> u32 =
-            unsafe { core::mem::transmute((*table.add(7)).0) };
-        unsafe { get(params) }
-    };
-    let choice = if mode != 0 {
-        mode
-    } else {
-        // Natural, GDI classic and GDI natural measuring, respectively.
-        [4, 2, 3][measure as usize]
-    };
-    unsafe { out.write(choice) }
-    0
-}
 
 pub(super) fn nearest(n: f32) -> i32 {
     (n + if n < 0.0 { -0.5 } else { 0.5 }) as i32
 }
 
-// GDI rounds advances in device pixels. Return the corresponding design
-// units so the caller can apply its own em scale. Translation has no effect.
-unsafe fn scale(em: f32, dpi: f32, transform: *const [f32; 6], units: u16) -> Result<f32, i32> {
-    if em <= 0.0 || dpi <= 0.0 || !(em * dpi).is_finite() {
+// The em size in device pixels, and whether the text stays upright.
+// Translation has no effect.
+unsafe fn device(em: f32, dpi: f32, transform: *const [f32; 6]) -> Result<(f32, bool), i32> {
+    if em < 0.0 || dpi <= 0.0 || !(em * dpi).is_finite() {
         return Err(INVALID);
     }
     let mut px = em * dpi;
+    let mut upright = true;
     if !transform.is_null() {
         let [xx, xy, yx, yy, dx, dy] = unsafe { *transform };
         if ![xx, xy, yx, yy, dx, dy].into_iter().all(f32::is_finite) {
@@ -790,10 +751,32 @@ unsafe fn scale(em: f32, dpi: f32, transform: *const [f32; 6], units: u16) -> Re
             return Err(UNSUPPORTED);
         }
         px *= xx;
+        upright = yx == 0.0;
+    }
+    Ok((px, upright))
+}
+
+// GDI rounds metrics in device pixels. Return the pixels per design unit so
+// the caller can apply its own em scale.
+unsafe fn scale(em: f32, dpi: f32, transform: *const [f32; 6], units: u16) -> Result<f32, i32> {
+    let (px, _) = unsafe { device(em, dpi, transform) }?;
+    if em == 0.0 {
+        return Err(INVALID);
     }
     if !(0.5..=1024.0).contains(&px) {
         return Err(UNSUPPORTED);
     }
+    Ok(px / f32::from(units))
+}
+// GDI selects upright glyphs at a whole pixel size. The result can be zero.
+unsafe fn glyph_scale(
+    em: f32,
+    dpi: f32,
+    transform: *const [f32; 6],
+    units: u16,
+) -> Result<f32, i32> {
+    let (px, upright) = unsafe { device(em, dpi, transform) }?;
+    let px = if upright { nearest(px) as f32 } else { px };
     Ok(px / f32::from(units))
 }
 
@@ -816,6 +799,12 @@ unsafe extern "system" fn compatible(
         Ok(k) => k,
         Err(hr) => return hr,
     };
+    snap_metrics(&mut m, factor);
+    unsafe { out.write(m) }
+    0
+}
+// DWRITE_FONT_METRICS after its leading design units per em.
+fn snap_metrics(m: &mut [u16], factor: f32) {
     for (i, v) in m.iter_mut().enumerate().skip(1) {
         if matches!(i, 3 | 6 | 8) {
             *v = snap(i32::from(*v as i16), factor).clamp(-32768, 32767) as u16;
@@ -823,8 +812,6 @@ unsafe extern "system" fn compatible(
             *v = snap(i32::from(*v), factor).clamp(0, 65535) as u16;
         }
     }
-    unsafe { out.write(m) }
-    0
 }
 unsafe extern "system" fn compatible_glyphs(
     this: This,
@@ -838,7 +825,9 @@ unsafe extern "system" fn compatible_glyphs(
     sideways: i32,
 ) -> i32 {
     let units = unsafe { source(this) }.metrics().units_per_em;
-    let factor = match unsafe { scale(em, dpi, transform, units) } {
+    let factor = match unsafe {
+        scale(em, dpi, transform, units).and_then(|_| glyph_scale(em, dpi, transform, units))
+    } {
         Ok(k) => k,
         Err(hr) => return hr,
     };
@@ -854,7 +843,7 @@ unsafe extern "system" fn compatible_glyphs(
 }
 table!(
     FACE_TABLE,
-    18,
+    49,
     one,
     files,
     zero,
@@ -867,7 +856,41 @@ table!(
     font_table,
     release_table,
     outline,
-    recommended,
+    details::recommended,
     compatible,
-    compatible_glyphs
+    compatible_glyphs,
+    // IDWriteFontFace1
+    details::metrics,
+    details::compatible,
+    details::caret,
+    details::ranges,
+    details::monospaced,
+    details::design_advances,
+    details::compatible_advances,
+    details::kerning,
+    details::has_kerning,
+    details::recommended1,
+    details::vertical,
+    details::has_vertical,
+    // IDWriteFontFace2
+    details::is_color,
+    details::palette::<4>,
+    details::palette::<2>,
+    details::palette_entries,
+    details::recommended2,
+    // IDWriteFontFace3
+    reference::of_face,
+    details::panose,
+    details::weight,
+    details::stretch,
+    details::style,
+    details::names::<16, 1>,
+    details::names::<17, 2>,
+    details::strings,
+    details::has_character,
+    details::recommended2,
+    details::has_character, // IsCharacterLocal
+    details::glyph_local,
+    details::characters_local,
+    details::glyphs_local,
 );

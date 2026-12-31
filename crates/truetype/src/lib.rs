@@ -13,10 +13,12 @@
 
 mod bitmap;
 mod cmap;
+mod layout;
 mod outline;
 mod raster;
 
 pub use bitmap::{BitmapFace, BitmapGlyph};
+pub use layout::Smoothing;
 pub use outline::Glyph;
 pub use raster::Placement;
 
@@ -101,7 +103,7 @@ pub struct Face<'a> {
     long_loca: bool,
     long_metrics: u16,
     glyphs: u16,
-    name: Option<&'a [u8]>,
+    names: Option<&'a [u8]>,
     metrics: Metrics,
 }
 
@@ -196,7 +198,7 @@ impl<'a> Face<'a> {
             long_loca,
             long_metrics,
             glyphs,
-            name: table(b"name")?,
+            names: table(b"name")?,
             metrics,
         })
     }
@@ -226,6 +228,12 @@ impl<'a> Face<'a> {
         if glyph < self.glyphs { glyph } else { 0 }
     }
 
+    /// The first and last character of each run of consecutive characters that
+    /// have a glyph, in increasing order.
+    pub fn character_ranges(&self) -> impl Iterator<Item = (u32, u32)> + use<'a> {
+        cmap::Ranges::new(self.cmap, self.glyphs)
+    }
+
     /// A glyph's advance width in font units.
     #[must_use]
     pub fn advance(&self, glyph: u16) -> u16 {
@@ -249,17 +257,20 @@ impl<'a> Face<'a> {
     /// UTF-16BE, preferring US English.
     #[must_use]
     pub fn family_name(&self) -> Option<Name<'a>> {
-        self.name_record(1)
+        self.name(1)
     }
 
     /// The face's subfamily name (name ID 2), such as "Regular" or "Bold".
     #[must_use]
     pub fn subfamily_name(&self) -> Option<Name<'a>> {
-        self.name_record(2)
+        self.name(2)
     }
 
-    fn name_record(&self, identifier: u16) -> Option<Name<'a>> {
-        let table = self.name?;
+    /// The string with an OpenType name ID, preferring US English among the
+    /// Windows platform's records.
+    #[must_use]
+    pub fn name(&self, identifier: u16) -> Option<Name<'a>> {
+        let table = self.names?;
         let count = usize::from(u16_at(table, 2).ok()?);
         let strings = usize::from(u16_at(table, 4).ok()?);
         let mut found = None;

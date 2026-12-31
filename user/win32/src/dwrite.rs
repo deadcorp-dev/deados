@@ -97,6 +97,8 @@ unsafe extern "system" fn query(this: This, iid: *const Guid, out: Out) -> i32 {
             && !(supported == FACTORY && matches!(*iid, FACTORY1 | FACTORY2 | FACTORY3))
             && !(supported == files::LOADER && *iid == files::LOCAL_LOADER)
             && !(supported == fonts::COLLECTION && *iid == fonts::COLLECTION1)
+            && !(supported == fonts::FACE
+                && matches!(*iid, fonts::FACE1 | fonts::FACE2 | fonts::FACE3))
             && !(supported == fonts::FAMILY && matches!(*iid, fonts::LIST | fonts::FAMILY1))
         {
             return NO_INTERFACE;
@@ -155,8 +157,6 @@ unavailable!(custom1, f32, f32, f32, f32, u32, u32);
 unavailable!(builder);
 unavailable!(color_run, f32, f32, Ptr, Ptr, u32, Ptr, u32);
 unavailable!(custom2, f32, f32, f32, f32, u32, u32, u32);
-unavailable!(analysis2, Ptr, Ptr, u32, u32, u32, u32, f32, f32);
-unavailable!(face_ref_file, Ptr, u32, u32);
 unavailable!(face_ref_path, Ptr, Ptr, u32, u32);
 unavailable!(from_set, Ptr);
 unavailable!(download_queue);
@@ -191,12 +191,12 @@ table!(
     builder,
     color_run,
     custom2,
-    analysis2,
+    raster::analysis_as::<false>,
     // IDWriteFactory3. The file overload precedes the path overload
     // in the Windows ABI even though dwrite_3.h declares the path first.
-    analysis2,
+    raster::analysis_as::<true>,
     custom2,
-    face_ref_file,
+    fonts::create_reference,
     face_ref_path,
     fonts::font_set,
     builder,

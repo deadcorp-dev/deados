@@ -1143,8 +1143,8 @@ Chrome 159.0.8154.113 ran the local fixture offline in fresh AMD64 guests
 with one KVM vCPU and 4 GiB. The browser options were those above without
 the logging options, plus --disable-component-update and --disable-sync.
 The FAT32 profile was attached through AHCI, because the virtio-blk driver
-rejects the 1,024-entry queue of QEMU 10.0.13. The page counted its own
-visibilitychange events in the title.
+still rejected the 1,024-entry queue of this QEMU 10.0.13 build. The page
+counted its own visibilitychange events in the title.
 
 | Step | Unmodified | With the fixes |
 | --- | --- | --- |
@@ -1157,12 +1157,59 @@ visibilitychange events in the title.
 Space changed the colors again after the restore and after the last step.
 Before the GetWindowRect change the covered page received no event.
 
-This Chrome version drew no page text, with or without the fixes. The text
-result above applies to 159.0.8154.58, which was not repeated here. The
+This Chrome version drew no page text, with or without these fixes. The
+[next section](#page-text-in-chrome-15908154113) covers that problem. The
 runs used one display, software rendering and --no-sandbox. Cloaked windows,
 virtual desktops and Electron applications were not tested. The
 [WinEvent contract](../../user/CONTRACTS.md) lists the events, hook types
 and capacities that remain unsupported or limited.
+
+## Page text in Chrome 159.0.8154.113
+
+This version drew the page without any lettering. Its
+[Skia font code](https://github.com/google/skia/blob/main/src/ports/SkTypeface_win_dw.cpp)
+uses IDWriteFactory3 whenever QueryInterface returns it. It then opens faces
+through [CreateFontFaceReference](https://learn.microsoft.com/windows/win32/api/dwrite_3/nf-dwrite_3-idwritefactory3-createfontfacereference(idwritefontfile_uint32_dwrite_font_simulations_idwritefontfacereference))
+and draws grayscale glyphs through
+[IDWriteFactory2::CreateGlyphRunAnalysis](https://learn.microsoft.com/windows/win32/api/dwrite_2/nf-dwrite_2-idwritefactory2-createglyphrunanalysis).
+DeadOS returned the interface, but both methods returned E_NOTIMPL. There is
+no fallback to the older methods.
+
+The [font face probe](../../user/tests/modules/dwrite_faces.rs) covers the
+reference, IDWriteFontFace1 through IDWriteFontFace3, metrics, coverage
+ranges, kerning, names, rendering modes and the three kinds of glyph
+coverage. It embeds Selawik and the ReactOS Tahoma replacement, plus copies
+with one changed table field, and serves them through its own loader. One
+group opens an installed font. The exit code has one bit per group. Build it
+with the command from the previous section and the new source name.
+
+| System | x64 build | x86 build |
+| --- | --- | --- |
+| Windows 11 10.0.26300.10251 AMD64, non-elevated | 0 | 0 |
+| DeadOS AMD64 before the change | 0x200006 | 0x200006 |
+| DeadOS AMD64 after the change | 0 | 0 |
+
+The bits before the change are the reference, its errors and the installed
+font. The other groups need a reference and did not run. DeadOS outlines
+have no hinting. Its coverage differs slightly from Windows, so the probe
+compares sums within a tolerance and allows one nearly empty row. The 66
+checks of the older DirectWrite probe gave the same values on both systems.
+
+The regular build then ran the visibility sequence above with the FAT32
+profile on VirtIO. The unmodified text check of verify_chrome.py accepted
+the page before and after Space. The heading, normal, bold and italic text,
+digits, status and button label were also drawn after the restore and after
+the covering window closed. The guest limit of 12 processes refused the Run
+dialog three times while Chrome helpers were alive, and a retry succeeded.
+
+The virtio-blk driver used to accept at most 256 queue entries. This
+QEMU 10.0.13 build always presents 1,024, whatever queue-size says. A
+temporary probe wrote 8 MiB in mixed sizes to a FAT32 volume, reopened the
+file and compared it. It passed with 4, 128, 256 and 1,024 entries on QEMU
+11.1.0 with WHPX, which follows queue-size.
+
+Color fonts, OpenType features beyond the kern table, font sets and large
+text drawn as outlines were not tested in the browser.
 
 ## Live HTTP in an isolated guest
 

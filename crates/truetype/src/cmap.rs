@@ -57,52 +57,178 @@ impl<'a> Subtable<'a> {
         }
         .unwrap_or(0)
     }
+
+    /// The first and last character of one stored segment or group. A corrupt
+    /// entry can be empty. `None` ends the table.
+    fn span(&self, index: usize) -> Option<(u32, u32)> {
+        match self {
+            Self::Segments(table) => {
+                let doubled = usize::from(u16_at(table, 6).ok()?);
+                let at = index.checked_mul(2).filter(|&at| at < doubled)?;
+                let start = u16_at(table, 16 + doubled + at).ok()?;
+                Some((start.into(), u16_at(table, 14 + at).ok()?.into()))
+            }
+            Self::Groups(table) => {
+                if index >= u32_at(table, 12).ok()? as usize {
+                    return None;
+                }
+                let group = 16 + index * 12;
+                Some((u32_at(table, group).ok()?, u32_at(table, group + 4).ok()?))
+            }
+        }
+    }
+
+    /// The glyph for a character inside the span at `index`.
+    fn glyph(&self, index: usize, character: u32) -> Option<u16> {
+        match self {
+            Self::Segments(table) => {
+                let doubled = usize::from(u16_at(table, 6).ok()?);
+                segment_glyph(table, doubled, index * 2, u16::try_from(character).ok()?)
+            }
+            Self::Groups(table) => group_glyph(table, 16 + index * 12, character),
+        }
+    }
+}
+
+/// Maximal runs of mapped characters in increasing order. Characters whose
+/// glyph is missing or outside the face split a run, and adjacent segments
+/// join. Each character is examined at most once, whatever the table claims.
+pub(crate) struct Ranges<'a> {
+    table: Subtable<'a>,
+    glyphs: u16,
+    index: usize,
+    next: u32,
+}
+
+impl<'a> Ranges<'a> {
+    pub(crate) const fn new(table: Subtable<'a>, glyphs: u16) -> Self {
+        Self {
+            table,
+            glyphs,
+            index: 0,
+            next: 0,
+        }
+    }
+
+    /// Move to the first mapped character that has not been examined yet.
+    fn seek(&mut self) -> Option<u32> {
+        loop {
+            let (start, end) = self.table.span(self.index)?;
+            let character = self.next.max(start);
+            if character > end.min(0x0010_ffff) {
+                self.index += 1;
+                continue;
+            }
+            self.next = character;
+            if self
+                .table
+                .glyph(self.index, character)
+                .is_some_and(|glyph| glyph != 0 && glyph < self.glyphs)
+            {
+                return Some(character);
+            }
+            self.next += 1;
+        }
+    }
+}
+
+impl Iterator for Ranges<'_> {
+    type Item = (u32, u32);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let first = self.seek()?;
+        let mut last = first;
+        loop {
+            self.next = last + 1;
+            if self.seek() != Some(last + 1) {
+                return Some((first, last));
+            }
+            last += 1;
+        }
+    }
 }
 
 fn segments(table: &[u8], character: u32) -> Option<u16> {
     let character = u16::try_from(character).ok()?;
     let doubled = usize::from(u16_at(table, 6).ok()?);
-    let (ends, starts, deltas, ranges) = (14, 16 + doubled, 16 + doubled * 2, 16 + doubled * 3);
     for at in (0..doubled).step_by(2) {
-        if character > u16_at(table, ends + at).ok()? {
-            continue;
+        if character <= u16_at(table, 14 + at).ok()? {
+            return segment_glyph(table, doubled, at, character);
         }
-        let start = u16_at(table, starts + at).ok()?;
-        if character < start {
-            return None;
-        }
-        let delta = u16_at(table, deltas + at).ok()?;
-        let range = usize::from(u16_at(table, ranges + at).ok()?);
-        if range == 0 {
-            return Some(character.wrapping_add(delta));
-        }
-        let glyph = u16_at(
-            table,
-            ranges + at + range + usize::from(character - start) * 2,
-        )
-        .ok()?;
-        return (glyph != 0).then(|| glyph.wrapping_add(delta));
     }
     None
+}
+
+// `at` is twice the segment index and `doubled` twice the segment count.
+fn segment_glyph(table: &[u8], doubled: usize, at: usize, character: u16) -> Option<u16> {
+    let (starts, deltas, ranges) = (16 + doubled, 16 + doubled * 2, 16 + doubled * 3);
+    let offset = character.checked_sub(u16_at(table, starts + at).ok()?)?;
+    let delta = u16_at(table, deltas + at).ok()?;
+    let range = usize::from(u16_at(table, ranges + at).ok()?);
+    if range == 0 {
+        return Some(character.wrapping_add(delta));
+    }
+    let glyph = u16_at(table, ranges + at + range + usize::from(offset) * 2).ok()?;
+    (glyph != 0).then(|| glyph.wrapping_add(delta))
 }
 
 fn groups(table: &[u8], character: u32) -> Option<u16> {
     let count = u32_at(table, 12).ok()? as usize;
     for index in 0..count {
         let group = 16 + index * 12;
-        let (start, end) = (u32_at(table, group).ok()?, u32_at(table, group + 4).ok()?);
-        if character > end {
-            continue;
+        if character <= u32_at(table, group + 4).ok()? {
+            return group_glyph(table, group, character);
         }
-        if character < start {
-            return None;
-        }
-        return u16::try_from(
-            u32_at(table, group + 8)
-                .ok()?
-                .checked_add(character - start)?,
-        )
-        .ok();
     }
     None
+}
+
+fn group_glyph(table: &[u8], group: usize, character: u32) -> Option<u16> {
+    let offset = character.checked_sub(u32_at(table, group).ok()?)?;
+    u16::try_from(u32_at(table, group + 8).ok()?.checked_add(offset)?).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    extern crate std;
+    use std::vec::Vec;
+
+    fn groups(entries: &[[u32; 3]]) -> Vec<u8> {
+        let mut table = Vec::from([0, 12, 0, 0]);
+        let length = 16 + entries.len() as u32 * 12;
+        for word in [length, 0, entries.len() as u32]
+            .into_iter()
+            .chain(entries.iter().flatten().copied())
+        {
+            table.extend(word.to_be_bytes());
+        }
+        table
+    }
+
+    #[test]
+    fn ranges_join_neighbours_and_split_on_missing_glyphs() {
+        // The third group starts at glyph zero, and the last one leaves the
+        // face's ten glyphs after two characters.
+        let table = groups(&[[65, 67, 1], [68, 69, 4], [80, 82, 0], [0x1f600, 0x1f6ff, 8]]);
+        let ranges: Vec<_> = Ranges::new(Subtable::Groups(&table), 10).collect();
+        assert_eq!(ranges, [(65, 69), (81, 82), (0x1f600, 0x1f601)]);
+    }
+
+    #[test]
+    fn corrupt_groups_end_and_never_repeat_characters() {
+        let table = groups(&[
+            [70, 60, 1],
+            [65, 66, 1],
+            [60, 67, 1],
+            [0x0010_fffe, u32::MAX, 1],
+            [0, u32::MAX, 1],
+        ]);
+        for length in 0..=table.len() {
+            let ranges = Ranges::new(Subtable::Groups(&table[..length]), 1000);
+            assert!(ranges.count() <= 2);
+        }
+        let ranges: Vec<_> = Ranges::new(Subtable::Groups(&table), 1000).collect();
+        assert_eq!(ranges, [(65, 67), (0x0010_fffe, 0x0010_ffff)]);
+    }
 }
