@@ -492,6 +492,7 @@ fn publish(
             bound(&catalog, index, &mut bindings)?;
             deados_kernel::process::include_image_demand(&module.file, module.base, &mut demand).map_err(|_| 8u32)?;
         }
+        world.commit_static_tls(slot, tls.committed())?;
         world.loader_mapping("library", demand, |world, prefer_disk| world.edit_image_space(slot, |edit, pool, volume, storage| {
             let mut patches = PatchPages::new();
             for index in first..catalog.len() {

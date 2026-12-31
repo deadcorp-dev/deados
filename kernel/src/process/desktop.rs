@@ -2508,7 +2508,7 @@ impl World {
         let (startup_base, startup_bytes, teb) = if compat {
             use deados_kernel::process::startup;
             let base = regions
-                .choose(0, static_tls.range(startup::CAPACITY32 as u64).end, Protection::ReadWrite)
+                .choose(0, static_tls.reserved_end(startup::CAPACITY32 as u64), Protection::ReadWrite)
                 .map_err(|_| 8u32)?
                 .base;
             let placement = startup::build32(
@@ -2580,7 +2580,7 @@ impl World {
         regions
             .insert(deados_kernel::memory::Region {
                 base: startup_base,
-                bytes: tls_range.end - startup_base,
+                bytes: static_tls.reserved_end(startup_base + startup_bytes as u64) - startup_base,
                 kind: deados_kernel::memory::RegionKind::ProcessData,
                 allocation_protection: Protection::ReadWrite,
             })

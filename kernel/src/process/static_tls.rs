@@ -1,7 +1,11 @@
 //! Stable static TLS slots for the startup graph and later DLL transactions.
 use super::{MODULES, World};
+use crate::arch::physical::Physical;
 use deados_abi::ModuleTls;
-use deados_kernel::{memory::UserLayout, process::modules::Catalog};
+use deados_kernel::{
+    memory::{MappingDemand, Protection, UserLayout},
+    process::modules::Catalog,
+};
 
 #[derive(Debug, Clone)]
 pub(in crate::process::desktop) struct StaticTls {
@@ -9,14 +13,18 @@ pub(in crate::process::desktop) struct StaticTls {
     lengths: [u32; MODULES],
     pending: [bool; MODULES],
     width: u32,
+    /// Committed per thread, in whole pages.
     bytes: u64,
+    /// Address space per thread. Blocks keep their offset for as long as a
+    /// module lives, so later modules can only extend into this reservation.
+    reserve: u64,
 }
 
 impl StaticTls {
     pub(super) fn new(catalog: &Catalog<'_, MODULES>, layout: UserLayout) -> Result<Self, u32> {
-        let width = match layout {
-            UserLayout::Native64 => 8,
-            UserLayout::Compat32 => 4,
+        let (width, growth) = match layout {
+            UserLayout::Native64 => (8, 1 << 20),
+            UserLayout::Compat32 => (4, 1 << 16),
         };
         let mut plan = Self {
             modules: [ModuleTls::default(); MODULES],
@@ -24,6 +32,7 @@ impl StaticTls {
             pending: [false; MODULES],
             width,
             bytes: 0,
+            reserve: 0,
         };
         let mut end = MODULES as u32 * width;
         // Allocate static TLS in image load order. Executable code can
@@ -39,9 +48,11 @@ impl StaticTls {
             plan.insert(module.base, tls, offset, false)?;
         }
         // Every thread has a vector, even in a process with no startup TLS.
-        // Leave at least one page minus the vector for later LoadLibrary calls.
+        // Commit at least one page minus the vector for later LoadLibrary
+        // calls, so small modules need no further memory.
         plan.bytes =
             (u64::from(end) + 4096 - MODULES as u64 * u64::from(width)).next_multiple_of(4096);
+        plan.reserve = plan.bytes + growth;
         Ok(plan)
     }
 
@@ -69,12 +80,13 @@ impl StaticTls {
 
     /// Called on a tentative plan. Never slide a block or renumber a slot
     /// held by a running DLL when a different module leaves the catalog.
+    /// The plan can grow beyond the pages that live threads have committed.
     pub(super) fn stage(&mut self, base: u64, tls: deados_pe::StaticTls) -> Result<(), u32> {
         let mut at = MODULES as u32 * self.width;
         loop {
             let offset = at.checked_next_multiple_of(tls.alignment).ok_or(8u32)?;
             let end = offset.checked_add(tls.bytes.max(1)).ok_or(8u32)?;
-            if u64::from(end) > self.bytes {
+            if u64::from(end) > self.reserve {
                 return Err(8);
             }
             let conflict = self.modules.iter().zip(self.lengths).find(|(other, len)| {
@@ -82,14 +94,28 @@ impl StaticTls {
             });
             match conflict {
                 Some((other, len)) => at = other.block_offset + len,
-                None => return self.insert(base, tls, offset, true),
+                None => {
+                    self.insert(base, tls, offset, true)?;
+                    self.bytes = self.bytes.max(u64::from(end).next_multiple_of(4096));
+                    return Ok(());
+                }
             }
         }
     }
 
+    /// The committed pages of a thread's area placed after `after`.
     pub(in crate::process::desktop) fn range(&self, after: u64) -> core::ops::Range<u64> {
         let start = after.next_multiple_of(8192); // Maximum PE TLS alignment.
         start..start + self.bytes
+    }
+
+    /// The end of the reservation that starts with `range`.
+    pub(in crate::process::desktop) fn reserved_end(&self, after: u64) -> u64 {
+        self.range(after).start + self.reserve
+    }
+
+    pub(super) fn committed(&self) -> u64 {
+        self.bytes
     }
 
     pub(super) fn module(&self, index: usize) -> Option<ModuleTls> {
@@ -120,6 +146,48 @@ impl World {
                     .expect("live thread")
                     .tls_vector
             })
+    }
+
+    /// Commit `bytes` of every live thread's reservation. Later threads map
+    /// the same amount when they start. Nothing refers to the new pages until
+    /// a module takes a block in them, so they stay for the next load if this
+    /// one fails.
+    pub(super) fn commit_static_tls(&mut self, slot: usize, bytes: u64) -> Result<(), u32> {
+        let committed = self.task(slot).static_tls.bytes;
+        if bytes <= committed {
+            return Ok(());
+        }
+        let mut vectors = [0u64; super::super::THREAD_SLOTS];
+        let mut demand = MappingDemand::for_layout(self.task(slot).layout);
+        for (out, vector) in vectors.iter_mut().zip(self.thread_vectors(slot)) {
+            *out = vector;
+            demand
+                .include(vector + committed, bytes - committed)
+                .map_err(|_| 8u32)?;
+        }
+        let vectors = || vectors.iter().take_while(|&&vector| vector != 0);
+        self.loader_mapping("TLS", demand, |world, _| {
+            world.edit_space(slot, |editor| {
+                let result = vectors().try_for_each(|vector| {
+                    (vector + committed..vector + bytes)
+                        .step_by(4096)
+                        .try_for_each(|page| {
+                            editor.map(page, Protection::ReadWrite, &[], &mut Physical)
+                        })
+                });
+                if result.is_err() {
+                    for vector in vectors() {
+                        editor
+                            .unmap_range(vector + committed, bytes - committed)
+                            .expect("thread TLS rollback");
+                    }
+                }
+                result
+            })
+        })
+        .map_err(|_| 8u32)?;
+        self.task_mut(slot).static_tls.bytes = bytes;
+        Ok(())
     }
 
     /// The graph is mapped, so template reads see relocated values. All

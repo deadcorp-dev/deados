@@ -1495,11 +1495,13 @@ first process-attach callback. Existing threads receive no retroactive
 thread-attach notification. TLS callbacks precede DllMain. Detach and
 failed-attach rollback retain the blocks until the DLL is unmapped.
 
-The per-thread area has a fixed size. A process without startup TLS uses
-one 4 KiB page per thread including the vector. Startup templates increase
-this reservation in page increments. Later loads use aligned free space
-without relocating live blocks. A valid block that cannot fit fails with
-ERROR_NOT_ENOUGH_MEMORY. A malformed TLS directory fails with
+A process without startup TLS uses one 4 KiB page per thread including the
+vector. Startup templates increase this area in page increments. Each thread
+also reserves address space for later modules, 1 MiB in 64-bit processes and
+64 KiB in 32-bit processes. Later loads use aligned free space without
+relocating live blocks, and commit more of the reservation in every live
+thread when they need it. Windows has no such limit. A valid block that cannot
+fit fails with ERROR_NOT_ENOUGH_MEMORY. A malformed TLS directory fails with
 ERROR_BAD_EXE_FORMAT.
 
 Each thread after the first notifies initialized DLLs before its start routine:

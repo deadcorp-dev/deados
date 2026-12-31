@@ -131,9 +131,11 @@ impl World {
         };
         let layout = stack_layout(defaults, request.stack_bytes, request.flags)?;
         let mut regions = runtime.regions.clone();
-        let tls_extent = runtime.static_tls.range(layout.reserve + teb_bytes as u64);
+        let tls_offset = layout.reserve + teb_bytes as u64;
+        let tls_extent = runtime.static_tls.range(tls_offset);
+        let region_bytes = runtime.static_tls.reserved_end(tls_offset);
         let mut region = regions
-            .choose_image(if compat { 0x50000000 } else { 0x800000000 }, tls_extent.end)
+            .choose_image(if compat { 0x50000000 } else { 0x800000000 }, region_bytes)
             .map_err(|_| NO_MEMORY)?;
         region.kind = deados_kernel::memory::RegionKind::Stack;
         region.allocation_protection = Protection::ReadWrite;

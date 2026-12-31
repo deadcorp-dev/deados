@@ -1107,10 +1107,11 @@ profile. No credentials were entered.
 Both kernels were private copies. They mounted the first virtio-blk
 scratch disk as C: with 640 records and an 8 MiB file limit, accepted the
 1,024-entry queue of QEMU 10.0.13 and reserved 16 KiB instead of 4 KiB for
-later static TLS modules. The regular kernel has none of these changes.
-Without the larger reserve this client reports error 8 when it loads
-steamclient64.dll. One copy was unmodified otherwise and the other added
-the Win32 fixes.
+later static TLS modules. The regular kernel had none of these changes at
+the time. Without the larger reserve this client reports error 8 when it
+loads steamclient64.dll. One copy was unmodified otherwise and the other
+added the Win32 fixes. The [next section](#static-tls-for-steamclient64)
+covers the queue and TLS changes in the regular kernel.
 
 This command disables Chromium sandboxing. Use it only in an offline,
 disposable guest.
@@ -1145,6 +1146,54 @@ black. That older build was not repeated with the fixes. The results do
 not cover default launch settings, the CEF sandbox, GPU composition,
 sign-in or online use. With the service prompt left open, a CEF helper
 stopped on breakpoint 0x80000003 on both kernels. Its cause is unknown.
+
+## Static TLS for steamclient64
+
+A module loaded after startup needs its static TLS block in every running
+thread, at an offset that never changes. DeadOS gave each thread one page
+for this, so a larger template failed with ERROR_NOT_ENOUGH_MEMORY. Each
+thread now reserves address space after its first page and commits more of
+it when a module needs the room. The
+[TLS contract](../../user/CONTRACTS.md) lists the sizes.
+
+The [growth probe](../../user/tests/modules/late_tls_growth.rs) starts six
+threads and loads a small module, then two modules with 24,000-byte
+templates. It checks every word in old and new threads, that existing blocks
+stay in place, and that a freed block can be used again. The failing
+LoadLibrary error is the exit status. The older
+[late TLS probe](../../user/tests/modules/late_tls_services.rs) ran next to it.
+Build and run the x64 growth probe from the repository root:
+
+```powershell
+$tree = (New-Item -ItemType Directory "target/late-tls-$([guid]::NewGuid())/tree").FullName
+python -B -c "import sys; sys.path.insert(0,'scripts'); from pathlib import Path; from verify_gl import compile_fixture; compile_fixture(Path(sys.argv[1]),'user/tests/modules/late_tls_growth.rs','growth.exe')" $tree
+$flags = '--edition','2024','--target','x86_64-pc-windows-msvc','-Cpanic=abort','-Copt-level=2'
+$linker = "$(rustc --print sysroot)/lib/rustlib/x86_64-pc-windows-msvc/bin/rust-lld.exe"
+rustc @flags --crate-name deados_bindings --crate-type rlib -Cembed-bitcode=yes user/bindings/src/lib.rs -o "$tree/../libdeados_bindings.rlib"
+foreach ($dll in 'late','wide','wider') {
+    $cfg = @(if ($dll -ne 'late') { '--cfg','wide' })
+    rustc @flags @cfg --extern "deados_bindings=$tree/../libdeados_bindings.rlib" -Clto=fat -Ccodegen-units=1 "-Clinker=$linker" -Clink-arg=/nodefaultlib -Clink-arg=/entry:DllMain --crate-type cdylib --crate-name $dll user/tests/modules/late_tls_dll.rs -o "$tree/$dll.dll"
+}
+& "$tree/growth.exe"
+$LASTEXITCODE
+```
+
+| System | Growth, x64 and x86 | Late TLS, x64 and x86 |
+| --- | --- | --- |
+| Windows 11 10.0.26300.10251 AMD64, non-elevated | 0 | 0 |
+| DeadOS AMD64 before the change | 8 | 0 |
+| DeadOS AMD64 after the change | 0 | 0 |
+
+The client above then started on a copy of the regular kernel with only the
+DOSFS changes, which are the C: volume on the scratch disk, 640 records and
+the 8 MiB file limit. The kernel log shows one TLS growth directly before
+steamclient64.dll loaded. The login form was complete within five minutes
+of closing the service prompt. Remember me was cleared, stayed clear after
+a minimize and restore, and was set again. Parts of the form sit one pixel
+lower than in the previous captures. The cause was not traced.
+
+The regular kernel still cannot hold this client on C:. Its DOSFS volumes
+stop at 320 records and 1 MiB per file.
 
 ## Interface references
 
