@@ -1420,6 +1420,11 @@ pub(crate) fn call(world: &mut World, slot: usize, frame: &Context) -> Result<Op
                     _ => return Err(()),
                 }
             }
+            // Any holder of the privilege may ask, as with NtShutdownSystem.
+            abi::SHELL_SHUTDOWN if c <= 1 => {
+                world.stop_users();
+                u64::from(world.shutdown(slot, b, c == 1).unsaved)
+            }
             abi::SHELL_PROJECT if c == 0 => {
                 world.gui.shell_count(owner).map_err(|_| ())?;
                 let enable = match b {

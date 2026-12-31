@@ -183,6 +183,19 @@ unsafe extern "system" fn dialog(
     }
 }
 
+unsafe fn sleep() -> usize {
+    unsafe {
+        let mut previous = 0;
+        if RtlAdjustPrivilege(SE_SHUTDOWN_PRIVILEGE, 1, 0, &mut previous) < 0 {
+            return 0;
+        }
+        let accepted = shell32::SHDesktopService(shell32::HOST_SLEEP, 1, 0);
+        let mut ignored = 0;
+        RtlAdjustPrivilege(SE_SHUTDOWN_PRIVILEGE, previous, 0, &mut ignored);
+        accepted
+    }
+}
+
 /// Ask for a choice, then perform it only after explicit confirmation.
 pub fn ask() {
     // The modal message loop can dispatch another hardware press or Start
@@ -324,21 +337,11 @@ fn confirm() {
         return;
     };
     unsafe {
-        let mut previous = 0;
-        let status = RtlAdjustPrivilege(SE_SHUTDOWN_PRIVILEGE, 1, 0, &mut previous);
-        let status = if status >= 0 {
-            let result = match action.native {
-                Some(action) => NtShutdownSystem(action),
-                None if shell32::SHDesktopService(shell32::HOST_SLEEP, 1, 0) == 1 => 0,
-                None => -1,
-            };
-            let mut ignored = 0;
-            RtlAdjustPrivilege(SE_SHUTDOWN_PRIVILEGE, previous, 0, &mut ignored);
-            result
-        } else {
-            status
+        let accepted = match action.native {
+            Some(action) => shell32::SHDesktopService(shell32::HOST_SHUTDOWN, action as usize, 0),
+            None => sleep(),
         };
-        if status < 0 {
+        if accepted != 1 {
             MessageBoxW(
                 null_mut(),
                 win32::runtime::wide("Unable to perform the requested power action.").as_ptr(),

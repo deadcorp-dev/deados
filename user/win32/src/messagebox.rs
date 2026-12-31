@@ -6,14 +6,17 @@ use core::{
     cmp::{max, min},
     ptr,
 };
+type Buttons = &'static [(u16, &'static str)];
 struct State {
-    buttons: &'static [(u16, &'static str)],
+    buttons: Buttons,
     default: usize,
     cancel: u16,
     icon: u32,
     icon_x: i32,
     icon_y: i32,
 }
+const MB_TOPMOST: u32 = 0x40000;
+const BUTTON_WIDTH: i32 = 50;
 const OK: &[(u16, &str)] = &[(1, "OK")];
 const OK_CANCEL: &[(u16, &str)] = &[(1, "OK"), (2, "Cancel")];
 const ABORT_RETRY_IGNORE: &[(u16, &str)] = &[(3, "&Abort"), (4, "&Retry"), (5, "&Ignore")];
@@ -221,8 +224,6 @@ unsafe fn show(
     caption: *const u16,
     kind: u32,
 ) -> Result<i32, u32> {
-    const MB_TOPMOST: u32 = 0x40000;
-    const WS_EX_TOPMOST: u32 = 8;
     if kind & !(0x37f | MB_TOPMOST) != 0 {
         return Err(50);
     }
@@ -236,6 +237,20 @@ unsafe fn show(
         6 => CANCEL_TRY_CONTINUE,
         _ => return Err(87),
     };
+    unsafe { present(owner, text, caption, kind, buttons, BUTTON_WIDTH) }
+}
+/// A message box with the caller's button labels, all `button_width` dialog
+/// units wide. `kind` selects the icon, the default button and MB_TOPMOST.
+pub(crate) unsafe fn present(
+    owner: Handle,
+    text: *const u16,
+    caption: *const u16,
+    kind: u32,
+    buttons: Buttons,
+    button_width: i32,
+) -> Result<i32, u32> {
+    const WS_EX_TOPMOST: u32 = 8;
+    let pitch = button_width + 6;
     let icon_kind = kind & 0x70;
     if !matches!(icon_kind, 0 | 0x10 | 0x20 | 0x30 | 0x40) {
         return Err(87);
@@ -295,7 +310,7 @@ unsafe fn show(
             180,
             ((text_width + icon_width) * 4 + base_x - 1) / base_x + 24,
         )
-        .max(buttons.len() as i32 * 56 + 18);
+        .max(buttons.len() as i32 * pitch + 18);
         let text_height = rows.len() as i32 * base_y;
         let content = max(text_height, if icon_kind != 0 { 32 } else { 0 });
         let button_y = 12 + (content * 8 + base_y - 1) / base_y + 12;
@@ -330,14 +345,19 @@ unsafe fn show(
                 row,
             )?;
         }
-        let start = (width - (buttons.len() as i32 * 50 + (buttons.len() as i32 - 1) * 6)) / 2;
+        let start = (width - (buttons.len() as i32 * pitch - 6)) / 2;
         for (index, (id, label)) in buttons.iter().enumerate() {
             let text: Vec<u16> = label.encode_utf16().collect();
             template.item(
                 0x80,
                 *id,
                 0x10000 | u32::from(index == default),
-                [(start + index as i32 * 56) as i16, button_y as i16, 50, 15],
+                [
+                    (start + index as i32 * pitch) as i16,
+                    button_y as i16,
+                    button_width as i16,
+                    15,
+                ],
                 &text,
             )?;
         }
@@ -352,8 +372,8 @@ unsafe fn show(
         default,
         cancel: if buttons.iter().any(|(id, _)| *id == 2) {
             2
-        } else if kind & 15 == 0 {
-            1
+        } else if let [(only, _)] = buttons {
+            *only
         } else {
             0
         },

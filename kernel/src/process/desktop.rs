@@ -352,6 +352,12 @@ impl World {
     }
 }
 
+/// Why a shutdown did not start. `unsaved` means that changes to mapped files
+/// could not be written.
+pub(crate) struct ShutdownRefusal {
+    pub(crate) status: u32,
+    pub(crate) unsaved: bool,
+}
 pub(crate) struct World {
     pub(crate) radio: &'static mut Radio,
     pub(crate) stereo: Option<&'static mut Playback>,
@@ -3179,32 +3185,39 @@ impl World {
             arch::stop(if status == 0 { 0x10 } else { 0x11 });
         }
     }
-    pub(crate) fn shutdown(&mut self, slot: usize, raw: u64) -> u64 {
+    /// Returns only on refusal. `discard` continues without the changes to
+    /// mapped files that cannot be written.
+    pub(crate) fn shutdown(&mut self, slot: usize, raw: u64, discard: bool) -> ShutdownRefusal {
+        let refuse = |status| ShutdownRefusal { status, unsaved: false };
         let Ok(action) = Action::from_raw(raw) else {
-            return 0xc000000d;
+            return refuse(0xc000000d);
         };
         if action == Action::PowerOff && self.sleep.is_none() {
-            return 0xc00000bb;
+            return refuse(0xc00000bb);
         }
         let token = self.effective_token(slot)
             .clone();
         // Admit shutdown before touching files, but do not commit to power-off
-        // until every live or deferred mapped-file write has succeeded.
-        if self.job_ui(slot)&0x80!=0{return 0xc0000022}
+        // until every live or deferred mapped-file write has succeeded, or the
+        // caller has chosen to lose those that cannot.
+        if self.job_ui(slot)&0x80!=0{return refuse(0xc0000022)}
         if !token.privilege_enabled(deados_kernel::security::Privilege::Shutdown)
             || self.power.action().is_some()
         {
-            return 0xc0000061;
+            return refuse(0xc0000061);
         }
         if let Err(status) = self.flush_all_sections() {
             let _ = writeln!(
                 Serial::emergency(),
-                "deados: shutdown blocked by mapped file I/O status={status:#x}"
+                "deados: shutdown {} mapped file I/O status={status:#x}",
+                if discard { "continues despite" } else { "blocked by" }
             );
-            return status as u64;
+            if !discard {
+                return ShutdownRefusal { status, unsaved: true };
+            }
         }
         if self.power.begin(&token, action).is_err() {
-            return 0xc0000061;
+            return refuse(0xc0000061);
         }
         self.power_controls.stop();
         let _ = writeln!(

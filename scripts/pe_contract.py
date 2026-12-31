@@ -186,7 +186,7 @@ def verify(root):
     required = {
         'winver': {'ShellAboutW', 'ExitProcess'},
         'control': {'OpenEventW', 'SetEvent', 'CloseHandle', 'ExitProcess'},
-        'explorer': {'CreateWindowExW', 'DrawTextW', 'LoadMenuW', 'GetSubMenu', 'TrackPopupMenu', 'DestroyMenu', 'DialogBoxIndirectParamW', 'NtShutdownSystem'},
+        'explorer': {'CreateWindowExW', 'DrawTextW', 'LoadMenuW', 'GetSubMenu', 'TrackPopupMenu', 'DestroyMenu', 'DialogBoxIndirectParamW', 'SHDesktopService'},
         'run': {'SHRunDialogW', 'GetCommandLineW', 'ExitProcess'},
         'taskmgr': {'InitCommonControlsEx', 'DialogBoxParamW', 'CreateToolhelp32Snapshot', 'Process32FirstW', 'Process32NextW', 'GetSystemTimes', 'GetProcessTimes', 'K32GetProcessMemoryInfo', 'K32GetPerformanceInfo', 'GetMenu', 'SetMenu', 'LoadMenuW'},
         'devmgmt': {'InitCommonControlsEx','CM_Get_Device_ID_List_SizeW','CM_Get_Device_ID_ListW','CM_Locate_DevNodeW','CM_Get_DevNode_Status','CM_Get_DevNode_Registry_PropertyW','ImageList_LoadImageW','CreateWindowExW','LoadMenuW'},

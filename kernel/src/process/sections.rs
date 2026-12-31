@@ -2840,12 +2840,14 @@ impl World {
     }
 
     /// Called before committing to shutdown while all user roots are retired.
-    /// A failed write leaves the system running with all dirty backing intact.
+    /// A failed write keeps its dirty backing intact and does not stop the
+    /// others, which may belong to a working volume. Returns the first error.
     pub(super) fn flush_all_sections(&mut self) -> Result<(), u32> {
+        let mut result = Ok(());
         for slot in 0..self.section_views.len() {
             for index in 0..self.section_views[slot].len() {
                 if self.section_views[slot][index].is_some() {
-                    self.flush_view(slot, index, 0, 0)?;
+                    result = result.and(self.flush_view(slot, index, 0, 0));
                 }
             }
         }
@@ -2854,18 +2856,19 @@ impl World {
                 let bytes = self.backing_bytes(&reference) as u64;
                 if let Err(status) = self.flush_section_range(&reference, 0, bytes) {
                     self.deferred_sections[index] = Some(reference);
-                    return Err(status);
+                    result = result.and(Err(status));
+                } else {
+                    self.release_section(reference);
                 }
-                self.release_section(reference);
             }
         }
-        Ok(())
+        result
     }
 
     /// Called after the processes have exited during a committed shutdown.
-    /// flush_all_sections published their contents beforehand. If the volume
-    /// failed since then, an exit could not confirm this and deferred the
-    /// section, but no later retry will follow.
+    /// flush_all_sections published their contents beforehand, unless the
+    /// caller chose to lose them. A section is still deferred here if its
+    /// volume failed, but no later retry will follow.
     pub(super) fn discard_deferred_sections(&mut self) {
         let mut count = 0;
         for index in 0..self.deferred_sections.len() {

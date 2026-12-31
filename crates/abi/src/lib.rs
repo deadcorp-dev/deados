@@ -2476,6 +2476,10 @@ pub const SHELL_BLUETOOTH: u64 = 17;
 pub const SHELL_PROJECT: u64 = 18;
 /// Only the registered host may change the session appearance.
 pub const SHELL_APPEARANCE: u64 = 19;
+/// Power off or restart (NtShutdownSystem actions) with SeShutdownPrivilege.
+/// A third argument of one abandons mapped-file changes that cannot be written.
+/// Returns only on refusal: zero, or one if such changes caused it.
+pub const SHELL_SHUTDOWN: u64 = 21;
 
 #[repr(u32)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

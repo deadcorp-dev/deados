@@ -1111,8 +1111,8 @@ fn service_call(world: &mut World, mut frame: Context) {
             }
         }
         0x1c6 => {
-            let result = world.shutdown(slot, frame.arg(0));
-            world.set_result(result);
+            let refusal = world.shutdown(slot, frame.arg(0), false);
+            world.set_result(refusal.status.into());
         }
         0x0f | 0x12 | 0x12b | 0x16 | 0x17 => {
             let result = crate::syscall::registry::call(world, slot, &frame);

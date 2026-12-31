@@ -111,6 +111,9 @@ pub unsafe extern "system" fn SHDesktopService(
             parameter as u64,
             data as u64,
         ),
+        deados_bindings::shell32::HOST_SHUTDOWN => {
+            crate::shell_shutdown::request(parameter as u32, data as Handle).into()
+        }
         deados_bindings::shell32::HOST_AUDIO => native(
             abi::SHELL_HOST,
             abi::SHELL_AUDIO,

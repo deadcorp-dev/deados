@@ -813,20 +813,17 @@ unsafe fn command(window: Handle, state: &mut State, id: u16) -> bool {
                     MB_YESNO | MB_ICONWARNING,
                 ) == IDYES
                 {
-                    let mut previous = 0;
-                    let status = RtlAdjustPrivilege(SE_SHUTDOWN_PRIVILEGE, 1, 0, &mut previous);
-                    let status = if status >= 0 {
-                        let result = NtShutdownSystem(if id == 1052 {
-                            SHUTDOWN_POWER_OFF
-                        } else {
-                            SHUTDOWN_REBOOT
-                        });
-                        RtlAdjustPrivilege(SE_SHUTDOWN_PRIVILEGE, previous, 0, &mut previous);
-                        result
+                    let action = if id == 1052 {
+                        SHUTDOWN_POWER_OFF
                     } else {
-                        status
+                        SHUTDOWN_REBOOT
                     };
-                    if status < 0 {
+                    if win32::shell32::SHDesktopService(
+                        win32::shell32::HOST_SHUTDOWN,
+                        action as usize,
+                        window as isize,
+                    ) != 1
+                    {
                         MessageBoxW(
                             window,
                             wide("Unable to perform the requested shutdown.").as_ptr(),

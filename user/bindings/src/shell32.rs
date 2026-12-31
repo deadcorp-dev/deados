@@ -174,6 +174,10 @@ pub const HOST_PROJECT: u32 = 18;
 pub const HOST_APPEARANCE: u32 = 19;
 /// Copy the task's 16x16 AND/XOR pixels to the registered host.
 pub const HOST_TASK_PIXELS: u32 = 20;
+/// Power off or restart (SHUTDOWN_* parameter, owner HWND data). If changes to
+/// open files cannot be saved, ask whether to continue without them. Returns
+/// one if the user kept the session running, or zero on failure.
+pub const HOST_SHUTDOWN: u32 = 21;
 
 /// DROPFILES, followed by a double-NUL-terminated file list.
 #[repr(C)]

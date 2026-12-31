@@ -643,3 +643,30 @@ probe read the same first byte of every mapped page, and the file was deleted.
 desktop runs and shuts down. That phase failed before the change. All phases
 passed afterward, as did the 1,126 library tests, with 18 ignored. No physical
 disk was tested.
+
+### Continuing without the unsaved changes
+
+A program with changes in a mapped C: file still blocked every shutdown after
+the disk failed. Explorer and Task Manager now ask whether to continue without
+those changes.
+
+The probe changed one byte in a mapped file on C: and one on a USB FAT32
+volume. QEMU then failed every write to C:.
+
+| Request | Answer | Result |
+| --- | --- | --- |
+| Shut down from the Start menu | Enter on the default, Cancel | Session kept, Run dialog opened |
+| Shut down from the Start menu | Escape | Session kept |
+| Shut down from the Start menu | Shut down anyway, by keyboard and by mouse | Clean power-off |
+| Restart from the Start menu | Restart anyway | Clean restart request |
+| Turn Off in Task Manager | Cancel, then Shut down anyway | Session kept, then clean power-off |
+| Shut down with a working C: | Not asked | Clean power-off, both changes saved |
+
+The USB change was on its disk after the first refusal. The file on C: kept its
+previous contents in full. Without SeShutdownPrivilege the private request had
+no effect. NtShutdownSystem rejected action values 0x102 and 0x80000002 with
+STATUS_INVALID_PARAMETER.
+
+The other cases in the table above ended as before. All phases of
+`scripts/verify_ssd.py`, `scripts/verify_sleep.py` and the 1,126 library tests
+passed, with 18 ignored. No physical disk was tested.

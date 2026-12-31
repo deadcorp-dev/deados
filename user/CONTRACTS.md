@@ -1971,11 +1971,13 @@ page is clipped at EOF. FlushFileBuffers also writes back dirty cached pages
 before flushing the device. Unmapping and process exit write back remaining
 dirty view pages. Failed explicit writeback leaves the view mapped; forced
 exit retains a deferred backing reference, and shutdown retries pending data
-before committing to power-off. If that fails, shutdown is refused. A volume
-that fails after this point does not stop the power-off. A successful
-complete-cache write or flush retires those deferred references. Truncation
-(SetEndOfFile and overwrite), rename and deletion are still rejected while a
-data-section lease exists.
+before committing to power-off. It tries every file. If a write fails,
+NtShutdownSystem returns that error and the system keeps running. Explorer and
+Task Manager then offer to continue without the changes that could not be
+saved. A volume that fails after this point does not stop the power-off. A
+successful complete-cache write or flush retires those deferred references.
+Truncation (SetEndOfFile and overwrite), rename and deletion are still rejected
+while a data-section lease exists.
 
 FILE_MAP_COPY (or native PAGE_WRITECOPY view protection) creates independently
 charged aliases of the same original backing. At map time every page reserves
@@ -3411,7 +3413,11 @@ supports up to eight window-and-ID entries with 16-pixel icons, legacy
 mouse callbacks, modification and removal. GUIDs, tooltips, balloons
 and newer notification versions are unsupported. The private
 SHDesktopService interface connects the registered taskbar to copied
-icon data, click delivery and folder selection requests.
+icon data, click delivery and folder selection requests. Its HOST_SHUTDOWN
+operation powers off or restarts for any caller that holds
+SeShutdownPrivilege. If changes to mapped files cannot be saved, it asks
+before losing them, with Cancel as the default. NtShutdownSystem has no
+private action value for this.
 
 DeadOS Shell32 owns the displayed OS version, branding and shared dialog
 presentation.

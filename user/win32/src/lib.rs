@@ -164,6 +164,7 @@ pub use folders::*;
 mod shell_about;
 pub use shell_about::ShellAboutW;
 mod shell_run;
+mod shell_shutdown;
 mod shell_ui;
 mod shlwapi;
 pub use shell_run::{RunDialogOptions, RunFileDlg, SHRunDialogW};
