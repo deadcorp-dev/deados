@@ -1956,6 +1956,11 @@ disabled for the controller, and DMA pins remain retained. Shutdown
 flushes writable ports, stops command then FIS engines, clears their DMA
 bases, and disables controller bus mastering.
 
+The VirtIO block driver uses the transitional PCI interface. It accepts
+request queues with a power of two between 4 and 1,024 entries, which covers
+QEMU's `queue-size` range, and keeps up to 16 requests in flight. Other queue
+sizes leave the disk unavailable.
+
 The existing FAT16/FAT32/NTFS/exFAT and paging implementations use a common
 block owner (VirtIO or AHCI). The [installer](#desktop-installer) can
 place the DOSFS C: store on AHCI, VirtIO or legacy ATA. Unpartitioned

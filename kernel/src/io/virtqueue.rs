@@ -16,6 +16,26 @@ pub const fn depth(queue_size: usize) -> usize {
     }
 }
 
+/// The largest queue a device can offer here. A legacy driver must use the
+/// device's size unchanged, and QEMU limits every virtqueue to 1,024 entries.
+pub const MAX_QUEUE: usize = 1024;
+/// Contiguous memory for the rings of a queue with `MAX_QUEUE` entries.
+pub const QUEUE_BYTES: usize = used_offset(MAX_QUEUE) + used_bytes(MAX_QUEUE).next_multiple_of(4096);
+
+/// The used ring's offset in the legacy layout. VIRTIO 1.2 section 2.7.2 puts
+/// it on the page after the descriptor table and the available ring.
+pub const fn used_offset(queue_size: usize) -> usize {
+    (16 * queue_size + 6 + 2 * queue_size).next_multiple_of(4096)
+}
+const fn used_bytes(queue_size: usize) -> usize {
+    6 + 8 * queue_size
+}
+/// Whether the driver has the memory for a queue, and the queue has room for
+/// one request. Split queue sizes are powers of two.
+pub const fn supported(queue_size: usize) -> bool {
+    queue_size.is_power_of_two() && queue_size >= DESCRIPTORS && queue_size <= MAX_QUEUE
+}
+
 pub struct Batch {
     start: u16,
     count: usize,
@@ -99,6 +119,26 @@ impl Batch {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_supported_queue_fits_the_ring_memory() {
+        // Offsets and sizes from the VIRTIO 1.2 section 2.7.2 layout.
+        for (size, used, end) in [
+            (4, 4096, 4134),
+            (128, 4096, 5126),
+            (256, 8192, 10246),
+            (512, 12288, 16390),
+            (1024, 20480, 28678),
+        ] {
+            assert!(supported(size));
+            assert_eq!(used_offset(size), used);
+            assert_eq!(used + used_bytes(size), end);
+            assert!(end <= QUEUE_BYTES);
+        }
+        for size in [0, 1, 2, 3, 48, 255, 1023, 1025, 2048, 32768] {
+            assert!(!supported(size));
+        }
+    }
 
     #[test]
     fn split_batch_handles_out_of_order_completions_and_index_wrap() {

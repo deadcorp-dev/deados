@@ -16,10 +16,9 @@ use core::{
 use deados_kernel::memory::PhysicalMemory;
 use deados_kernel::io::{
     storage::{Block, Error, SECTOR, check_sectors},
-    virtqueue::{Batch, DESCRIPTORS, MAX_REQUESTS, depth},
+    virtqueue::{Batch, DESCRIPTORS, MAX_REQUESTS, QUEUE_BYTES, depth, supported, used_offset},
 };
 
-const QUEUE_BYTES: usize = 3 * 4096;
 const DMA_BYTES: usize = 4096;
 const FLUSH: u32 = 1 << 9;
 const READ_ONLY: u32 = 1 << 5;
@@ -112,12 +111,7 @@ impl Disk {
             out16(port + 14, 0);
         }
         let count = usize::from(unsafe { in16(port + 12) });
-        let used = (16 * count + 6 + 2 * count + 4095) & !4095usize;
-        if !(3..=256).contains(&count)
-            || !count.is_power_of_two()
-            || used + 6 + 8 * count > QUEUE_BYTES
-            || unsafe { in32(port + 8) } != 0
-        {
+        if !supported(count) || unsafe { in32(port + 8) } != 0 {
             unsafe { out8(port + 18, 0) };
             adapter.pci.set_command(adapter.pci.command() & !4);
             return Err(Error::Unsupported);
@@ -140,7 +134,7 @@ impl Disk {
             adapter,
             dma,
             count,
-            used,
+            used: used_offset(count),
             next: 0,
             depth: depth(count),
             staged: 0,
