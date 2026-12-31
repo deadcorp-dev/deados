@@ -93,6 +93,15 @@ impl Session<'_> {
         }
     }
 
+    pub(super) fn posted_available(&self, owner: u32, thread: u32, filter: MessageFilter) -> bool {
+        self.queue[..self.queued].iter().flatten().any(|q| {
+            q.owner == owner
+                && q.thread == thread
+                && q.category == POSTED
+                && self.matches_filter(*q, filter)
+        })
+    }
+
     pub fn read_message(
         &mut self,
         owner: u32,

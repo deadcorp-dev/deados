@@ -115,6 +115,9 @@ impl World {
 
     #[cfg(feature = "virgl-profile")]
     pub(crate) fn paint_message(&mut self, owner: u32, msg: &abi::Message) {
+        if msg.padding != 0 {
+            return;
+        }
         let window = msg.window as u32;
         match msg.message {
             0x113 => self.paint_mark(owner, window, Mark::Timer),
@@ -834,6 +837,7 @@ impl World {
                 | abi::STOCK_OBJECT
                 | abi::IMAGE_BASE
                 | abi::GUI_RESOURCES
+                | abi::WIN_EVENT
         ) || (op == abi::BEGIN_PAINT && self.direct.staged.is_none())
         {
             return;

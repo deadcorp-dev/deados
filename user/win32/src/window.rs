@@ -186,6 +186,9 @@ pub(super) unsafe fn initial_size(
     Some((width, height))
 }
 
+const MOVE_SIZE_START: u32 = 0xa;
+const MOVE_SIZE_END: u32 = 0xb;
+
 pub(crate) unsafe fn nonclient_sizing(
     window: Handle,
     msg: u32,
@@ -218,6 +221,7 @@ pub(crate) unsafe fn nonclient_sizing(
                 },
             });
             SendMessageW(window, 0x231, 0, 0);
+            winevent::NotifyWinEvent(MOVE_SIZE_START, window, 0, 0);
             return Some(0);
         }
         let drag = RESIZING.filter(|drag| drag.window == window)?;
@@ -226,6 +230,7 @@ pub(crate) unsafe fn nonclient_sizing(
             0xa2 => {
                 RESIZING = None;
                 update_resize(drag, screen_point(lp));
+                winevent::NotifyWinEvent(MOVE_SIZE_END, window, 0, 0);
                 SendMessageW(window, 0x232, 0, 0);
             }
             0x1f => {
@@ -240,6 +245,7 @@ pub(crate) unsafe fn nonclient_sizing(
                         1,
                     );
                 }
+                winevent::NotifyWinEvent(MOVE_SIZE_END, window, 0, 0);
                 SendMessageW(window, 0x232, 0, 0);
             }
             _ => return None,
@@ -495,11 +501,22 @@ fn extra<T>(record: Window, index: i32) -> Option<*mut T> {
     (offset.checked_add(core::mem::size_of::<T>())? <= record.extra_bytes)
         .then(|| (record.extra + offset) as *mut T)
 }
+/// Styles are public for windows of every thread and process. Other window
+/// data belongs to the creating thread's provider state.
+fn foreign_long(window: Handle, index: i32) -> isize {
+    if matches!(index, -20 | -16) {
+        let styles = native(abi::WINDOW_INFO, window as u64, 0, abi::WINDOW_STYLES);
+        if styles != u64::MAX {
+            return if index == -16 { styles as u32 } else { (styles >> 32) as u32 } as isize;
+        }
+    }
+    unsafe { SetLastError(1400) };
+    0
+}
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn GetWindowLongPtrW(window: Handle, index: i32) -> isize {
     let Some(record) = (unsafe { window_record(window) }) else {
-        unsafe { SetLastError(1400) };
-        return 0;
+        return foreign_long(window, index);
     };
     match index {
         -21 => record.user_data,
@@ -565,6 +582,7 @@ pub unsafe extern "system" fn SetWindowLongPtrW(window: Handle, index: i32, valu
             }
             unsafe {
                 change_window(window, |w| w.style = styles[1]);
+                native(abi::WINDOW_INFO, window as u64, u64::from(styles[1]), abi::WINDOW_RESTYLE);
                 SendMessageW(window, 0x7d, index as usize, styles.as_mut_ptr() as isize);
             }
             return record.style as isize;
@@ -621,11 +639,15 @@ pub(crate) unsafe fn detach_thread() {
     }
     if unsafe { GetCurrentThreadId() } == queue::thread() {
         crate::oleacc::detach();
-        crate::winevent::detach();
     }
 }
 
 pub(crate) unsafe fn destroy(window: Handle, created: bool) -> i32 {
+    unsafe { destroy_in(window, created, false) }
+}
+/// `nested` marks a window destroyed because its parent is. The kernel does
+/// not report nested child windows to event observers.
+unsafe fn destroy_in(window: Handle, created: bool, nested: bool) -> i32 {
     let Some(_) = (unsafe { window_record(window) }) else {
         unsafe { SetLastError(1400) };
         return 0;
@@ -651,7 +673,7 @@ pub(crate) unsafe fn destroy(window: Handle, created: bool) -> i32 {
         let Some(child) = child else {
             break;
         };
-        let destroyed = unsafe { DestroyWindow(child) };
+        let destroyed = unsafe { destroy_in(child, true, true) };
         if unsafe { window_record(window) }.is_none() {
             return 1;
         }
@@ -672,10 +694,11 @@ pub(crate) unsafe fn destroy(window: Handle, created: bool) -> i32 {
             crate::menu::bar::release_window(window);
             if RESIZING.is_some_and(|drag| drag.window == window) {
                 RESIZING = None;
+                winevent::NotifyWinEvent(MOVE_SIZE_END, window, 0, 0);
             }
         }
     }
-    let result = native(abi::DESTROY, window as u64, 0, 0);
+    let result = native(abi::DESTROY, window as u64, u64::from(nested), 0);
     if result != u64::MAX && result >> 32 != 0 {
         bitmap::release_style((result >> 32) as Handle);
     }

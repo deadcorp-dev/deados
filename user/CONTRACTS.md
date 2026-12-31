@@ -3518,6 +3518,8 @@ For ordinary top-level windows owned by the caller's GUI thread, ShowWindow
 sends WM_WINDOWPOSCHANGED synchronously after a visibility transition
 with SW_HIDE, SW_SHOWNORMAL, SW_SHOWNOACTIVATE, SW_SHOW or SW_SHOWNA.
 The callback receives the current bounds and the show or hide flag.
+SW_SHOWNOACTIVATE restores a minimized or maximized window. SW_SHOWNA keeps
+that state. Neither changes the foreground window.
 Maximizing and restoring a local captioned top-level window also sends
 WM_WINDOWPOSCHANGED with its new bounds. DefWindowProc generates
 WM_SIZE with the current size state and WM_MOVE synchronously.
@@ -3675,6 +3677,8 @@ returns 10 and SPI_GETWHEELSCROLLLINES returns 3. See the
 [USB input profile](../docs/HARDWARE.md) for the motion rules.
 GetSystemMetrics and GetSystemMetricsForDpi report live mouse and vertical
 wheel availability through SM_MOUSEPRESENT and SM_MOUSEWHEELPRESENT.
+The virtual screen metrics describe the single display. It starts at the
+origin, SM_CMONITORS returns 1 and SM_SAMEDISPLAYFORMAT is nonzero.
 
 For a supported PS/2 or USB wheel, WM_MOUSEWHEEL goes to the focused window with
 screen coordinates, button and modifier flags, and a signed delta of 120
@@ -3799,10 +3803,24 @@ Reads return independent task-allocated strings. Enumeration reports
 stored entries, which can differ from Windows window property stores.
 No taskbar grouping or Jump List integration consumes these values.
 
-WinEvent registration supports explicit notifications with out-of-context
-callbacks on the calling GUI thread only. The queue holds 16 registrations
-and 256 notifications, delivered on message removal requests. No global
-observers, injected callbacks or automatic accessibility tree are provided.
+SetWinEventHook supports out-of-context observers of one thread, one process
+or the whole session. Any thread that retrieves messages can observe,
+including one without windows. The window manager reports creation,
+destruction, showing, hiding, enabled state, location, foreground, minimize
+and move or size changes. NotifyWinEvent adds explicit notifications. The
+source of an event is the thread owning the window, so the process, thread
+and skip-own filters do not depend on the caller. Process and thread
+filters never select the desktop window's events. Destroying a tree does
+not report its child windows.
+Message retrieval returns a matching posted message first, then runs all
+pending callbacks before synthesizing paint and timer messages. Pending
+callbacks have the QS_SENDMESSAGE status in queue queries and waits.
+The session holds 128 registrations and 512 undelivered notifications, at
+most 128 per thread. At either limit a new notification replaces its oldest
+identical one and is otherwise lost. A process in a UI-restricted job or on
+a private desktop can only observe itself.
+In-context hooks fail with ERROR_NOT_SUPPORTED. Reorder, name, capture and
+cloak events and an automatic accessibility tree are not provided.
 AccessibleObjectFromWindow and LresultFromObject support synchronous
 WM_GETOBJECT exchanges on the local GUI thread. Standard proxies,
 child traversal, reverse HWND lookup and cross-process marshaling
@@ -3993,7 +4011,11 @@ Worker threads may read local time and request window enumeration
 snapshots independently of the desktop input queue.
 USER32 now exposes selected EnumWindows, GetWindowThreadProcessId, GetWindow
 (GW_OWNER), GetForegroundWindow, SetForegroundWindow, IsIconic and foreign
-caption text/visibility. Activation is limited to the foreground/last-input
+caption text/visibility. GetWindowRect, GetClientRect and ClientToScreen
+accept any window on the desktop. GetWindowLong and GetWindowLongPtr read
+GWL_STYLE and GWL_EXSTYLE, and GetClassName reads names of up to 64 UTF-16
+units, for windows of other threads and processes. Longer foreign names fail with
+ERROR_NOT_SUPPORTED. Activation is limited to the foreground/last-input
 owner in the current single session, plus a one-shot startup handoff from
 an eligible launcher (revoked by subsequent hardware input). Interactive ShowWindow minimize, maximize
 and restore use the same permission for foreign top-level windows. A minimized

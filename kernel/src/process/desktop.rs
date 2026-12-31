@@ -200,9 +200,13 @@ pub(crate) struct Task {
     user_apcs: [Option<abi::ApcDelivery>; USER_APC_SLOTS],
     tls_expansion: [u64; EXPANSION_SLOTS],
 }
+/// Only a real WM_QUIT ends GetMessage. Private packets reuse its number.
+pub(crate) fn quits(message: &abi::Message) -> bool {
+    message.padding == 0 && message.message == 0x12
+}
 impl Task {
     pub(crate) fn record_message(&mut self, message: &abi::Message) {
-        if message.padding != abi::ASYNC_SHOW {
+        if message.padding == 0 {
             let position = u32::from(message.point.x as u16) | ((message.point.y as u32) << 16);
             self.last_message = u64::from(message.time) | (u64::from(position) << 32);
         }
@@ -950,6 +954,10 @@ impl World {
         } else {
             0
         }
+    }
+    pub(crate) fn process_of_thread(&self, tid: u32) -> Option<usize> {
+        let thread = self.live_threads.iter().flatten().find(|thread| thread.tid.raw() == tid)?;
+        Some(thread.slot)
     }
     pub(crate) fn thread_of_pid(&self, pid: u32) -> Option<u32> {
         let slot = self.pids.iter().position(|p| *p == pid)?;
@@ -3625,7 +3633,7 @@ impl World {
                 Some(Pending::Message(address, filter)) => {
                     let address = *address;
                     let route = self.queue_route(slot, tid);
-                    let Some(message) = self.gui.read_thread_message(self.pids[slot], route, *filter, true) else {
+                    let Some(message) = self.gui.next_message(self.pids[slot], route, tid.raw(), *filter, true) else {
                         continue;
                     };
                     if self.write(slot, address, &message).is_err() {
@@ -3634,7 +3642,7 @@ impl World {
                         #[cfg(feature = "virgl-profile")]
                         self.paint_message(self.pids[slot], &message);
                         self.scheduler.context_mut(tid).unwrap().record_message(&message);
-                        u64::from(message.message != 0x12)
+                        u64::from(!quits(&message))
                     }
                 }
                 Some(Pending::Wait(_)) => {

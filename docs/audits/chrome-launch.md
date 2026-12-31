@@ -1094,8 +1094,75 @@ and a throwaway profile. Sandboxed browsing remains unverified.
 python3 -B scripts/verify_chrome.py \
   --kvm --scsi-cd --cpus 1 --memory-mib 4096 --fat-profile \
   --page-check --interact-delay 20 --seconds 360 --until-exit \
-  --arguments ' --no-first-run --use-gl=angle --use-angle=swiftshader --in-process-gpu --disable-gpu-compositing --ipc-connection-timeout=900 --user-data-dir=c:\p --no-sandbox --js-flags=--jitless --disable-extensions --renderer-process-limit=1 --disable-background-networking --disable-gpu-shader-disk-cache --enable-logging --log-file=d:\p\test.log --disable-renderer-backgrounding --disable-backgrounding-occluded-windows'
+  --arguments ' --no-first-run --use-gl=angle --use-angle=swiftshader --in-process-gpu --disable-gpu-compositing --ipc-connection-timeout=900 --user-data-dir=c:\p --no-sandbox --js-flags=--jitless --disable-extensions --renderer-process-limit=1 --disable-background-networking --disable-gpu-shader-disk-cache --enable-logging --log-file=d:\p\test.log'
 ~~~
+
+The original runs also needed --disable-renderer-backgrounding and
+--disable-backgrounding-occluded-windows. The next section explains why
+they are no longer required.
+
+## Window occlusion without workarounds
+
+Without those two options the page stayed blank. Chromium's
+[native window occlusion tracker](https://github.com/chromium/chromium/blob/main/ui/aura/native_window_occlusion_tracker_win.cc)
+stops drawing for a window that it finds hidden, minimized or covered.
+Chrome, CEF and Electron share this code. It uses documented Win32 calls
+from a worker thread, and DeadOS answered four of them incorrectly:
+
+- GetSystemMetrics returned zero for SM_CXVIRTUALSCREEN and
+  SM_CYVIRTUALSCREEN. The tracker subtracts windows from this area, so
+  every window started out covered.
+- SetWinEventHook accepted only the calling GUI thread, and the window
+  manager raised no events. Minimize, restore, foreground and location
+  changes never reached the tracker.
+- GetWindowLong and GetClassName failed for windows of other threads.
+- GetWindowRect returned an empty rectangle for windows of other processes,
+  so another application could never cover the browser.
+
+The [window event probe](../../user/tests/modules/window_events.rs) checks
+these calls with a small tracker of its own on a worker thread. It also
+covers event order, sources and filters, queue status, hook ownership and
+teardown, errors and another process. The exit code has one bit per failed
+check. Its hooks observe the whole session, so run one instance at a time.
+From a developer PowerShell session in the repository root:
+
+```powershell
+$tree = (New-Item -ItemType Directory "target/window-events-$([guid]::NewGuid())").FullName
+python -B -c "import sys; sys.path.insert(0,'scripts'); from pathlib import Path; from verify_gl import compile_fixture; compile_fixture(Path(sys.argv[1]),'user/tests/modules/window_events.rs','events.exe',arch=sys.argv[2])" $tree x64
+& "$tree/events.exe"
+$LASTEXITCODE
+```
+
+Pass x86 instead of x64 for the I386 build. Both builds exited zero in
+three consecutive runs on non-elevated Windows 11 10.0.26300.10251 AMD64.
+The same files exited zero on the DeadOS AMD64 desktop. An earlier version
+of the AMD64 probe exited 0x400CF7FF on the unmodified system. The final
+version exited 0x30020 before the GetWindowRect change.
+
+Chrome 159.0.8154.113 ran the local fixture offline in fresh AMD64 guests
+with one KVM vCPU and 4 GiB. The browser options were those above without
+the logging options, plus --disable-component-update and --disable-sync.
+The FAT32 profile was attached through AHCI, because the virtio-blk driver
+rejects the 1,024-entry queue of QEMU 10.0.13. The page counted its own
+visibilitychange events in the title.
+
+| Step | Unmodified | With the fixes |
+| --- | --- | --- |
+| Open the page | Blank | Drawn, Space changes the colors |
+| Minimize | Not reached | One hidden event |
+| Restore from the taskbar | Not reached | One visible event, page redrawn |
+| Cover with another program's window | Not reached | Second hidden event |
+| Close that window | Not reached | Second visible event, page redrawn |
+
+Space changed the colors again after the restore and after the last step.
+Before the GetWindowRect change the covered page received no event.
+
+This Chrome version drew no page text, with or without the fixes. The text
+result above applies to 159.0.8154.58, which was not repeated here. The
+runs used one display, software rendering and --no-sandbox. Cloaked windows,
+virtual desktops and Electron applications were not tested. The
+[WinEvent contract](../../user/CONTRACTS.md) lists the events, hook types
+and capacities that remain unsupported or limited.
 
 ## Live HTTP in an isolated guest
 

@@ -688,8 +688,9 @@ unsafe fn event_test(hwnd: H) -> u32 {
         );
         check!("winevent.attach", hook != 0);
         let mut msg = [0u64; 6];
+        // Out-of-context callbacks wait for a message retrieval; the
+        // notifying call itself never runs them.
         NotifyWinEvent(0x800c, hwnd, -4, 0);
-        PeekMessageW(msg.as_mut_ptr(), 0, 0, 0, 0);
         check!("winevent.pending", NOTIFIED.load(Ordering::Acquire) == 0);
         for _ in 0..64 {
             Sleep(5);

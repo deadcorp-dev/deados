@@ -131,17 +131,24 @@ pub(super) unsafe fn register_class(class: *const deados_bindings::WndClassW, an
         }, ansi)
     }
 }
-unsafe fn class_name(window: Handle) -> Option<Class> {
-    let Some(w) = (unsafe { window_record(window) }) else {
-        unsafe { SetLastError(1400) };
+unsafe fn class_name(window: Handle) -> Option<[u16; 256]> {
+    if let Some(w) = unsafe { window_record(window) } {
+        return Some(unsafe { (*(&raw const CLASSES).cast::<Class>().add(w.class_index)).name });
+    }
+    // Class tables are private to a process, so ask the window's session.
+    let mut name = [0u16; 256];
+    let units = native(
+        abi::WINDOW_INFO,
+        window as u64,
+        name.as_mut_ptr() as u64,
+        abi::WINDOW_CLASS,
+    );
+    if units > abi::CLASS_NAME_UNITS as u64 {
+        // An existing window can have a name that the session did not retain.
+        unsafe { SetLastError(if IsWindow(window) != 0 { 50 } else { 1400 }) };
         return None;
-    };
-    Some(unsafe {
-        (&raw const CLASSES)
-            .cast::<Class>()
-            .add(w.class_index)
-            .read()
-    })
+    }
+    Some(name)
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn GetClassNameW(window: Handle, text: *mut u16, count: i32) -> i32 {
@@ -152,13 +159,12 @@ pub unsafe extern "system" fn GetClassNameW(window: Handle, text: *mut u16, coun
         return 0;
     };
     let n = c
-        .name
         .iter()
         .position(|u| *u == 0)
-        .unwrap_or(c.name.len())
+        .unwrap_or(c.len())
         .min(count as usize - 1);
     unsafe {
-        core::ptr::copy_nonoverlapping(c.name.as_ptr(), text, n);
+        core::ptr::copy_nonoverlapping(c.as_ptr(), text, n);
         text.add(n).write(0)
     }
     n as i32
@@ -183,8 +189,8 @@ pub unsafe extern "system" fn GetClassNameA(window: Handle, text: *mut u8, count
     let Some(c) = (unsafe { class_name(window) }) else {
         return 0;
     };
-    let n = c.name.iter().position(|u| *u == 0).unwrap_or(c.name.len());
-    unsafe { ansi_output(&c.name[..n], text, count as usize) }
+    let n = c.iter().position(|u| *u == 0).unwrap_or(c.len());
+    unsafe { ansi_output(&c[..n], text, count as usize) }
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn LoadStringA(

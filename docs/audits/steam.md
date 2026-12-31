@@ -8,8 +8,9 @@ This is a local launch test of Valve's unmodified Windows bootstrapper
 No Valve binaries or assets are distributed. No sign-in, user profile,
 game library, saved configuration or host Steam process was used.
 
-For the later client display test and its isolation requirements, see
-[Visible Steam login form](#visible-steam-login-form).
+For the later client display tests and their isolation requirements, see
+[Visible Steam login form](#visible-steam-login-form) and
+[Login form without the occlusion option](#login-form-without-the-occlusion-option).
 
 The initial guest rejected KERNEL32.ConvertThreadToFiber with error 127.
 After extending the shared providers, inspection against the generated
@@ -1071,9 +1072,10 @@ The desktop showed the full form about 4 minutes 26 seconds after
 the client started. Clicking Remember me cleared the check and
 displayed its tooltip. The earlier black-window run used the same
 runtime and storage profile without -cef-disable-occlusion. This
-comparison identifies a working launch option. It does not isolate
-the underlying window visibility issue. In a separate run without
-either the GPU or occlusion option, the helper restarted repeatedly.
+comparison identifies a working launch option. The cause is described
+in [Login form without the occlusion option](#login-form-without-the-occlusion-option).
+In a separate run without either the GPU or occlusion option, the helper
+restarted repeatedly.
 
 A third fresh guest repeated the four-option launch with the regular
 user runtime. A local harness matched each startup dialog before
@@ -1085,6 +1087,64 @@ the earlier black window, both dialogs and Waiting for network.
 The client reported a connection failure in the isolated guest.
 These results do not establish authentication, online connectivity
 or a successful launch with default settings.
+
+## Login form without the occlusion option
+
+Steam draws its windows with CEF, which contains Chromium's native window
+occlusion tracker. The tracker could not observe windows correctly on
+DeadOS. It classified the login window as covered and stopped its
+drawing. The [Chrome audit](chrome-launch.md#window-occlusion-without-workarounds)
+lists the four shared Win32 gaps, the regression probe and its Windows
+reference. Steam needed no change of its own.
+
+The test used the 64-bit client build 1797911173 with CEF 126.0.6478.183.
+The SHA-256 of steam.exe was
+`D6AF931B0289E8C7E818A08C8A0DBBE45C96FC945E9B89A6C13D36D1BCE0266D`.
+Every run used a fresh AMD64 guest with one KVM vCPU, 4 GiB RAM, 1024 by
+768 standard VGA, RTL8139 with restricted user networking and an empty
+profile. No credentials were entered.
+
+Both kernels were private copies. They mounted the first virtio-blk
+scratch disk as C: with 640 records and an 8 MiB file limit, accepted the
+1,024-entry queue of QEMU 10.0.13 and reserved 16 KiB instead of 4 KiB for
+later static TLS modules. The regular kernel has none of these changes.
+Without the larger reserve this client reports error 8 when it loads
+steamclient64.dll. One copy was unmodified otherwise and the other added
+the Win32 fixes.
+
+This command disables Chromium sandboxing. Use it only in an offline,
+disposable guest.
+
+```text
+C:\Steam\steam.exe -no-cef-sandbox -cef-disable-hang-timeouts -cef-disable-gpu
+```
+
+The startup sequence confirms the compatibility mode notice with Enter
+and cancels the service installation prompt.
+
+| Kernel | -cef-disable-occlusion | Login window |
+| --- | --- | --- |
+| Unmodified | No | Stayed at Waiting for network for the 17 minute run |
+| Unmodified | Yes | Complete form |
+| With the Win32 fixes | No | Complete form |
+
+On the fixed kernel the form appeared within seven minutes of closing the
+service prompt. The two complete forms were identical in a pixel
+comparison that left out the rows containing the checkbox. In the frozen
+window the same clicks and a taskbar minimize and restore changed nothing.
+The CEF logs of both kernels reported
+the same popup creation and visibility calls, so the page itself had
+loaded in both.
+
+On the fixed kernel, clicking Remember me cleared the check. Minimizing
+from the taskbar hid the window. Restoring it redrew the form with the
+box still clear, and another click set it again.
+
+This client froze on its first frames, while build 1794536281 above stayed
+black. That older build was not repeated with the fixes. The results do
+not cover default launch settings, the CEF sandbox, GPU composition,
+sign-in or online use. With the service prompt left open, a CEF helper
+stopped on breakpoint 0x80000003 on both kernels. Its cause is unknown.
 
 ## Interface references
 

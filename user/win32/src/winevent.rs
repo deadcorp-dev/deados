@@ -1,38 +1,12 @@
-//! Out-of-context accessibility events for the local USER queue.
-//! Restrict subscriptions to the calling queue's thread. No DLL loading.
-use crate::{GetCurrentProcessId, GetCurrentThreadId, GetTickCount64, Handle, SetLastError, queue};
-use alloc::collections::VecDeque;
+//! Out-of-context accessibility events. The kernel session owns the hooks
+//! and undelivered events; message retrieval runs their callbacks.
+use crate::{Handle, SetLastError, native};
+use deados_abi as abi;
 
 type Callback = unsafe extern "system" fn(Handle, u32, Handle, i32, i32, u32, u32);
-#[derive(Clone, Copy)]
-struct Hook {
-    id: Handle,
-    first: u32,
-    last: u32,
-    callback: Callback,
-}
-struct Event {
-    hook: Handle,
-    code: u32,
-    hwnd: Handle,
-    object: i32,
-    child: i32,
-    time: u32,
-}
-struct State {
-    next: Handle,
-    hooks: [Option<Hook>; 16],
-    events: VecDeque<Event>,
-}
-static mut STATE: State = State {
-    next: 0x66000000,
-    hooks: [None; 16],
-    events: VecDeque::new(),
-};
-
-fn local() -> bool {
-    unsafe { GetCurrentThreadId() == queue::thread() }
-}
+const SKIP_OWN: u32 = 3;
+const IN_CONTEXT: u32 = 4;
+const KNOWN_FLAGS: u32 = 0xf;
 
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn SetWinEventHook(
@@ -44,116 +18,79 @@ pub unsafe extern "system" fn SetWinEventHook(
     thread: u32,
     flags: u32,
 ) -> Handle {
-    let Some(callback) = callback.filter(|_| first <= last) else {
-        unsafe { SetLastError(87) };
-        return 0;
+    let error = |code| {
+        unsafe { SetLastError(code) };
+        0
     };
-    if !local()
-        || thread != unsafe { GetCurrentThreadId() }
-        || (process != 0 && process != unsafe { GetCurrentProcessId() })
-        || module != 0
-        || flags != 0
-    {
-        unsafe { SetLastError(50) };
-        return 0;
-    }
-    let state = unsafe { &mut *(&raw mut STATE) };
-    let Some(slot) = state.hooks.iter_mut().find(|h| h.is_none()) else {
-        unsafe { SetLastError(8) };
-        return 0;
+    let Some(callback) = callback else {
+        return error(1427);
     };
-    if state.next >= 0x67000000 {
-        unsafe { SetLastError(8) };
-        return 0;
+    if flags & !KNOWN_FLAGS != 0 {
+        return error(1004);
     }
-    let id = state.next;
-    state.next += 1;
-    *slot = Some(Hook {
-        id,
+    if first > last {
+        return error(1426);
+    }
+    if flags & IN_CONTEXT != 0 && module == 0 {
+        return error(1428);
+    }
+    // Loading a hook DLL into other processes is not implemented.
+    if flags & !SKIP_OWN != 0 {
+        return error(50);
+    }
+    let request = abi::WinEventHook {
         first,
         last,
-        callback,
-    });
-    id
+        process,
+        thread,
+        callback: callback as usize as u64,
+        flags,
+        reserved: 0,
+    };
+    match native(abi::WIN_EVENT, abi::WIN_EVENT_HOOK, (&raw const request) as u64, 0) {
+        u64::MAX => error(50),
+        code if code < u64::from(abi::WIN_EVENT_HANDLES) => error(code as u32),
+        hook => hook as Handle,
+    }
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
-pub unsafe extern "system" fn UnhookWinEvent(id: Handle) -> i32 {
-    if !local() {
-        return 0;
+pub unsafe extern "system" fn UnhookWinEvent(hook: Handle) -> i32 {
+    if native(abi::WIN_EVENT, abi::WIN_EVENT_UNHOOK, hook as u64, 0) == 1 {
+        return 1;
     }
-    let state = unsafe { &mut *(&raw mut STATE) };
-    let Some(slot) = state
-        .hooks
-        .iter_mut()
-        .find(|h| h.is_some_and(|h| h.id == id))
-    else {
-        unsafe { SetLastError(6) };
-        return 0;
-    };
-    *slot = None;
-    state.events.retain(|e| e.hook != id);
-    1
-}
-impl Hook {
-    fn accepts(self, code: u32) -> bool {
-        (self.first..=self.last).contains(&code)
-    }
+    unsafe { SetLastError(6) };
+    0
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn IsWinEventHookInstalled(code: u32) -> i32 {
-    i32::from(
-        local()
-            && unsafe {
-                (&*(&raw const STATE))
-                    .hooks
-                    .iter()
-                    .flatten()
-                    .any(|h| h.accepts(code))
-            },
-    )
+    i32::from(native(abi::WIN_EVENT, abi::WIN_EVENT_INSTALLED, code.into(), 0) == 1)
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
-pub unsafe extern "system" fn NotifyWinEvent(code: u32, hwnd: Handle, object: i32, child: i32) {
-    if !local() {
+pub unsafe extern "system" fn NotifyWinEvent(code: u32, window: Handle, object: i32, child: i32) {
+    // Windows discards a notification without an existing window.
+    if window == 0 || window != crate::update::DESKTOP && unsafe { crate::IsWindow(window) } == 0 {
         return;
     }
-    let state = unsafe { &mut *(&raw mut STATE) };
-    for hook in state.hooks.iter().flatten().filter(|h| h.accepts(code)) {
-        if state.events.len() >= 256 || state.events.try_reserve(1).is_err() {
-            unsafe { SetLastError(8) };
-            return;
-        }
-        state.events.push_back(Event {
-            hook: hook.id,
-            code,
-            hwnd,
-            object,
-            child,
-            time: unsafe { GetTickCount64() } as u32,
-        });
-    }
+    native(
+        abi::WIN_EVENT,
+        abi::WIN_EVENT_NOTIFY,
+        u64::from(window as u32) | u64::from(code) << 32,
+        u64::from(object as u32) | u64::from(child as u32) << 32,
+    );
 }
-pub(crate) fn pump() {
-    if !local() {
-        return;
+/// Run a retrieved callback on the observing thread. It can retrieve
+/// messages, change hooks or raise further events.
+pub(crate) unsafe fn deliver(packet: &abi::Message) {
+    let callback: Callback = unsafe { core::mem::transmute(packet.wparam as usize) };
+    unsafe {
+        callback(
+            packet.point.x as u32 as Handle,
+            packet.message,
+            packet.window as Handle,
+            packet.lparam as i32,
+            (packet.lparam >> 32) as i32,
+            packet.point.y as u32,
+            packet.time,
+        );
     }
-    let tid = unsafe { GetCurrentThreadId() };
-    for _ in 0..256 {
-        let (e, callback) = {
-            let state = unsafe { &mut *(&raw mut STATE) };
-            let Some(e) = state.events.pop_front() else {
-                return;
-            };
-            let Some(hook) = state.hooks.iter().flatten().find(|h| h.id == e.hook) else {
-                continue;
-            };
-            (e, hook.callback)
-        };
-        unsafe { callback(e.hook, e.code, e.hwnd, e.object, e.child, tid, e.time) };
-    }
-}
-pub(crate) fn detach() {
-    let state = unsafe { &mut *(&raw mut STATE) };
-    state.events.clear();
-    state.hooks.fill(None);
 }

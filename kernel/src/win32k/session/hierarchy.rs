@@ -399,6 +399,38 @@ impl Session<'_> {
         Ok((normal, w.minimized, w.maximized))
     }
 
+    /// Current styles of any window. The provider's retained styles have no
+    /// live state, which belongs to this session.
+    pub fn window_styles(&self, id: u32) -> Result<(u32, u32), Error> {
+        let w = self.windows.iter().flatten().find(|w| w.id == id).ok_or(Error::Handle)?;
+        let state = [
+            (0x1000_0000, w.visible),
+            (0x0800_0000, !w.enabled),
+            (0x2000_0000, w.minimized),
+            (0x0100_0000, w.maximized && !w.minimized),
+        ];
+        let style = state.iter().fold(w.style, |style, &(bit, set)| {
+            if set { style | bit } else { style & !bit }
+        });
+        Ok((style, if w.child { w.exstyle } else { w.exstyle & !8 | u32::from(w.topmost) << 3 }))
+    }
+    pub fn restyle(&mut self, owner: u32, id: u32, style: u32) -> Result<(), Error> {
+        let index = self.index(owner, id)?;
+        self.windows[index].as_mut().unwrap().style = style;
+        Ok(())
+    }
+    pub fn name_class(&mut self, owner: u32, id: u32, name: &[u16]) -> Result<(), Error> {
+        let index = self.index(owner, id)?;
+        self.classes[index].1.get_mut(..name.len()).ok_or(Error::Capacity)?.copy_from_slice(name);
+        Ok(())
+    }
+    /// The class name of any window, if it was retained completely.
+    pub fn window_class(&self, id: u32) -> Result<&[u16], Error> {
+        let index = self.windows.iter().position(|w| w.is_some_and(|w| w.id == id)).ok_or(Error::Handle)?;
+        let (units, name) = &self.classes[index];
+        name.get(..usize::from(*units)).filter(|name| !name.is_empty()).ok_or(Error::Capacity)
+    }
+
     pub fn window_geometry(&self, id: u32) -> Result<deados_abi::WindowGeometry, Error> {
         let w = self
             .windows
@@ -1342,6 +1374,7 @@ impl Session<'_> {
                 }
                 if let Some((id, dx, dy)) = self.drag {
                     if let Some(window) = self.windows.iter_mut().flatten().find(|w| w.id == id) {
+                        let before = (window.x, window.y);
                         window.x = (self.pointer.0 - dx)
                             .clamp(32 - window.width as i32, self.width as i32 - 32);
                         window.y = (self.pointer.1 - dy).clamp(
@@ -1349,10 +1382,15 @@ impl Session<'_> {
                             self.height as i32
                                 - (deados_abi::FRAME_BORDER + deados_abi::CAPTION_HEIGHT),
                         );
+                        let window = *window;
+                        if (window.x, window.y) != before {
+                            self.drag_event(&window);
+                            self.window_event(events::LOCATION_CHANGED, &window);
+                        }
                         changed = true;
                     }
                     if p.buttons & 1 == 0 {
-                        self.drag = None;
+                        self.end_drag();
                     }
                     self.buttons = p.buttons;
                     return Ok(changed);
@@ -1411,6 +1449,7 @@ impl Session<'_> {
                             let index = self.index(root.owner, root.id)?;
                             self.z += 1;
                             self.windows[index].as_mut().unwrap().z = self.z;
+                            self.foreground_event();
                         }
                         changed = true;
                     }
@@ -1573,6 +1612,7 @@ impl Session<'_> {
                 {
                     self.last_input_owner = window.owner;
                     changed |= self.grant_foreground(self.root_window(window))?;
+                    self.foreground_event();
                 }
                 let alt = self.keys[18] || key.virtual_key == 18 && alt_before;
                 let system = alt || key.virtual_key == 121;
@@ -1624,7 +1664,7 @@ impl Session<'_> {
                 self.keys.fill(false);
                 self.pressed_keys.fill(0);
                 self.caps_lock = false;
-                self.drag = None;
+                self.end_drag();
                 self.cancel_resize()?;
             }
         }

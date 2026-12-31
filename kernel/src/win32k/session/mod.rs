@@ -8,6 +8,8 @@ use crate::{
 };
 use deados_abi::{Appearance, Create, Message, Rect};
 mod drawing;
+mod events;
+pub use events::{Notification, Source};
 #[cfg(test)]
 mod measurements;
 mod hierarchy;
@@ -80,6 +82,8 @@ struct Window {
     title_len: usize,
     surface_color: u32,
     system_background: Option<u8>,
+    style: u32,
+    exstyle: u32,
 }
 #[derive(Clone, Copy)]
 struct Timer {
@@ -148,6 +152,9 @@ pub struct Session<'a> {
     publication: hierarchy::Publication,
     font: Font<'a>,
     windows: [Option<Window>; WINDOWS],
+    /// Class name lengths and text, indexed like `windows`.
+    classes: [(u16, [u16; deados_abi::CLASS_NAME_UNITS]); WINDOWS],
+    events: events::Events,
     caption_icons: [Option<deados_abi::CaptionIcon>; 16],
     timers: [Option<Timer>; 128],
     /// Next ID for a timer without a window, counting down like Wine.
@@ -3496,6 +3503,8 @@ impl<'a> Session<'a> {
             publication: hierarchy::Publication::default(),
             font,
             windows: [None; WINDOWS],
+            classes: [(0, [0; deados_abi::CLASS_NAME_UNITS]); WINDOWS],
+            events: events::Events::new(),
             caption_icons: [None; 16],
             timers: [None; 128],
             next_timer: 0x7fff,
@@ -3858,7 +3867,7 @@ impl<'a> Session<'a> {
         create: Create,
         title: &[u16],
     ) -> Result<u32, Error> {
-        if create.class_style & !0x28 != 0 || create.reserved != 0 {
+        if create.class_style & !0x28 != 0 || create.class_units > 255 {
             return Err(Error::Geometry);
         }
         // HWND_MESSAGE is a special parent in either caller width. Keep
@@ -3983,11 +3992,15 @@ impl<'a> Session<'a> {
             system_background,
             surface_color: system_background
                 .map_or_else(|| color(create.background), |index| brush_rgb(index, self.appearance)),
+            style: create.style,
+            exstyle: create.exstyle,
         };
+        self.classes[index] = (create.class_units as u16, [0; deados_abi::CLASS_NAME_UNITS]);
         // An empty child or popup has geometry and an HWND but needs no pixels
         // until its first nonempty placement.
         if bytes == 0 {
             self.windows[index] = Some(window);
+            self.window_event(events::CREATED, &window);
             return Ok(id);
         }
         self.arena[offset..offset + bytes].fill(0);
@@ -4028,6 +4041,7 @@ impl<'a> Session<'a> {
         }
         frame::additional_edges(&mut surface, caption, border, client_edge, self.appearance);
         self.windows[index] = Some(window);
+        self.window_event(events::CREATED, &window);
         Ok(id)
     }
     /// Public interactive top-level minimize/maximize/restore, including an
@@ -4074,6 +4088,7 @@ impl<'a> Session<'a> {
             return Err(Error::Owner);
         }
         let previous = window.visible;
+        let was_minimized = window.minimized;
         let size_changed = match show {
             2 | 6 | 7 if !window.child => {
                 window.minimized = true;
@@ -4106,7 +4121,7 @@ impl<'a> Session<'a> {
                 window.minimized = false;
                 Some(2)
             }
-            1 | 9 if !window.child => {
+            1 | 4 | 9 if !window.child => {
                 if let Some(restore) = window.restore {
                     self.move_window(
                         owner,
@@ -4137,6 +4152,14 @@ impl<'a> Session<'a> {
             window.z = self.z;
         }
         self.windows[index] = Some(window);
+        if window.visible != previous {
+            self.window_event(if previous { events::HIDDEN } else { events::SHOWN }, &window);
+        }
+        if window.minimized != was_minimized {
+            self.window_event(events::LOCATION_CHANGED, &window);
+            let code = if was_minimized { events::MINIMIZE_END } else { events::MINIMIZE_START };
+            self.window_event(code, &window);
+        }
         if let Some(kind) = size_changed {
             let rect = self.client_rect(owner, id)?;
             let dimensions = if kind == 1 {
@@ -4160,7 +4183,7 @@ impl<'a> Session<'a> {
                     }
                 }
             }
-            if show != 4 && !window.no_activate && window.enabled && !window.child {
+            if !matches!(show, 4 | 8) && !window.no_activate && window.enabled && !window.child {
                 let startup = self.take_startup_grant(owner);
                 if startup || self.active != window.id {
                     self.activate(window)?;
@@ -4217,6 +4240,7 @@ impl<'a> Session<'a> {
                     self.send(window, 6, 0, 0, 0)?;
                     self.active = 0;
                     self.foreground_owner = 0;
+                    self.foreground_event();
                 }
             }
         }
@@ -4354,6 +4378,7 @@ impl<'a> Session<'a> {
         let root_index = self.index(root.owner, root.id)?;
         self.z += 1;
         self.windows[root_index].as_mut().unwrap().z = self.z;
+        self.foreground_event();
         if self.focus == window.id {
             return Ok(());
         }
@@ -4380,13 +4405,22 @@ impl<'a> Session<'a> {
         Ok(())
     }
     pub fn destroy(&mut self, owner: u32, id: u32) -> Result<(), Error> {
+        self.destroy_tree(owner, id, true)
+    }
+    /// Destroying a tree reports its root and any owned windows, but not
+    /// their children.
+    pub fn destroy_tree(&mut self, owner: u32, id: u32, root: bool) -> Result<(), Error> {
         if self
             .popup
             .is_some_and(|(popup, anchor)| popup == id || anchor == id)
         {
             self.popup = None;
         }
-        self.index(owner, id)?;
+        let window = self.windows[self.index(owner, id)?].unwrap();
+        let reported = root || !window.child;
+        if reported && window.visible {
+            self.window_event(events::HIDDEN, &window);
+        }
         self.pointers.destroy(id);
         self.remove_shell_window(id);
         if self.hot_caption.is_some_and(|(target, _)| target == id) {
@@ -4407,7 +4441,10 @@ impl<'a> Session<'a> {
             .find(|w| w.parent == id && w.owner == owner)
             .map(|w| w.id)
         {
-            self.destroy(owner, child)?;
+            self.destroy_tree(owner, child, false)?;
+        }
+        if self.drag.is_some_and(|(drag, _, _)| drag == id) {
+            self.end_drag();
         }
         let index = self.index(owner, id)?;
         for context in &mut self.contexts {
@@ -4420,6 +4457,9 @@ impl<'a> Session<'a> {
             self.caption_icons[icon as usize] = None;
         }
         self.windows[index] = None;
+        if reported {
+            self.window_event(events::DESTROYED, &window);
+        }
         self.clipboard.remove_window(id);
         for hotkey in &mut self.hotkeys {
             if hotkey.is_some_and(|h| h.window == id && h.owner == owner) {
@@ -4435,9 +4475,6 @@ impl<'a> Session<'a> {
         let was_active = self.active == id;
         if was_active {
             self.active = 0;
-        }
-        if self.drag.is_some_and(|(drag, _, _)| drag == id) {
-            self.drag = None;
         }
         if self.resize_press.is_some_and(|(pressed, _)| pressed == id) {
             self.resize_press = None;
@@ -4466,6 +4503,7 @@ impl<'a> Session<'a> {
                 self.activate(next)?;
             } else if was_active {
                 self.foreground_owner = 0;
+                self.foreground_event();
             }
         }
         Ok(())
@@ -4479,7 +4517,7 @@ impl<'a> Session<'a> {
         while let Some(id) = self.windows.iter().flatten()
             .find(|w| w.owner == owner && w.queue_thread == thread).map(|w| w.id)
         {
-            if self.destroy(owner, id).is_err() {
+            if self.destroy_tree(owner, id, false).is_err() {
                 break;
             }
         }
@@ -4499,6 +4537,7 @@ impl<'a> Session<'a> {
                 *timer = None;
             }
         }
+        self.retire_process_events(owner);
         self.font.release_files(owner);
         self.clipboard.remove_owner(owner);
         self.retire_raw_input(owner, None);
@@ -4523,7 +4562,7 @@ impl<'a> Session<'a> {
             .find(|w| w.owner == owner)
             .map(|w| w.id)
         {
-            let _ = self.destroy(owner, id);
+            let _ = self.destroy_tree(owner, id, false);
         }
         if self.foreground_owner == owner {
             self.foreground_owner = 0;
@@ -4704,6 +4743,7 @@ impl<'a> Session<'a> {
         }
         window.enabled = enabled;
         self.windows[index] = Some(window);
+        self.window_event(events::STATE_CHANGED, &window);
         if !enabled
             && (self.close_press.is_some_and(|(pressed, _)| pressed == id)
                 || self.size_press.is_some_and(|(pressed, _, _)| pressed == id))
@@ -4711,7 +4751,7 @@ impl<'a> Session<'a> {
             self.cancel_close()?;
         }
         if self.drag.is_some_and(|(drag, _, _)| drag == id) {
-            self.drag = None;
+            self.end_drag();
         }
         if !enabled && self.resize_press.is_some_and(|(pressed, _)| pressed == id) {
             self.cancel_resize()?;

@@ -229,7 +229,9 @@ pub(super) unsafe fn show_changed(window: Handle, show: i32, resize: bool, visib
 
     let flags = if resize {
         unsafe { change_window(window, |w| w.initial_geometry = false) };
-        SWP_FRAMECHANGED | if visibility { SWP_SHOWWINDOW } else { 0 }
+        SWP_FRAMECHANGED
+            | if visibility { SWP_SHOWWINDOW } else { 0 }
+            | if show == 4 { SWP_NOACTIVATE } else { 0 }
     } else {
         let visibility_flags = match show {
             0 => SWP_HIDEWINDOW | SWP_NOACTIVATE | SWP_NOZORDER,
@@ -333,7 +335,8 @@ pub unsafe extern "system" fn SetWindowPos(
                         _ => return error(50),
                     }
                 } else {
-                    if native(abi::SHOW, window as u64, 4, 0) == u64::MAX {
+                    // SW_SHOWNA keeps a minimized or maximized state.
+                    if native(abi::SHOW, window as u64, 8, 0) == u64::MAX {
                         return error(1400);
                     }
                     change_window(window, |w| {

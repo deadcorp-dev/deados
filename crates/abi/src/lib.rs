@@ -1613,6 +1613,7 @@ const _: () = {
 };
 pub const CREATE: u64 = 1;
 pub const SHOW: u64 = 2;
+/// `b` is one for a window destroyed as part of its parent's destruction.
 pub const DESTROY: u64 = 3;
 pub const RECEIVE: u64 = 4;
 pub const POST: u64 = 5;
@@ -1673,6 +1674,14 @@ pub const ENUM_WINDOWS: u64 = 53;
 pub const WINDOW_INFO: u64 = 54;
 /// WINDOW_INFO subquery. Write the normal Rect and return the state bits.
 pub const WINDOW_NORMAL_BOUNDS: u64 = 1;
+/// WINDOW_INFO subquery. Write the class name and return its units.
+/// A name longer than CLASS_NAME_UNITS fails instead of being shortened.
+pub const WINDOW_CLASS: u64 = 2;
+/// WINDOW_INFO subquery. Return the style, with the extended style above it.
+pub const WINDOW_STYLES: u64 = 3;
+/// WINDOW_INFO operation. Replace the owner's retained style with argument b.
+pub const WINDOW_RESTYLE: u64 = 4;
+pub const CLASS_NAME_UNITS: usize = 64;
 pub const WINDOW_STATE_MINIMIZED: u64 = 1;
 pub const WINDOW_STATE_MAXIMIZED: u64 = 2;
 pub const FOREGROUND_WINDOW: u64 = 55;
@@ -1748,6 +1757,18 @@ pub const DC_ATTRIBUTES: u64 = 109;
 /// Read a process-owned window DC into tightly packed top-down BGRX rows.
 /// a is the DC handle and b points to a Blit with writable pixel storage.
 pub const READ_BLIT: u64 = 110;
+/// Register, remove, raise and query session-wide WinEvents.
+pub const WIN_EVENT: u64 = 111;
+/// b points to a WinEventHook. Return a hook handle or a Win32 error code,
+/// which is always below WIN_EVENT_HANDLES.
+pub const WIN_EVENT_HOOK: u64 = 1;
+/// b is a hook handle created by the calling thread. Return its removal.
+pub const WIN_EVENT_UNHOOK: u64 = 2;
+/// b is HWND | event << 32 and c is object | child << 32.
+pub const WIN_EVENT_NOTIFY: u64 = 3;
+/// b is an event. Return whether any hook on the caller's desktop covers it.
+pub const WIN_EVENT_INSTALLED: u64 = 4;
+pub const WIN_EVENT_HANDLES: u32 = 0x6600_0000;
 #[repr(C)]
 #[derive(Clone, Copy, Default, Debug, Eq, PartialEq)]
 pub struct DcAttributes {
@@ -2550,6 +2571,25 @@ pub const CLIP_SEQUENCE: u64 = 6;
 pub const CLIP_HAS_TEXT: u64 = 7;
 pub const CLIP_OWNER: u64 = 8;
 pub const ASYNC_SHOW: u32 = 1;
+/// Message::padding value of a WinEvent callback packet: message is the
+/// event, wparam the callback, lparam object | child << 32, point the hook
+/// handle and source thread. Only the kernel can create one.
+pub const WIN_EVENT_PACKET: u32 = 2;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct WinEventHook {
+    pub first: u32,
+    pub last: u32,
+    /// Zero observes every process or thread on the desktop.
+    pub process: u32,
+    pub thread: u32,
+    pub callback: u64,
+    /// WINEVENT_SKIPOWNTHREAD and WINEVENT_SKIPOWNPROCESS.
+    pub flags: u32,
+    pub reserved: u32,
+}
+const _: () = assert!(core::mem::size_of::<WinEventHook>() == 32);
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
@@ -2834,8 +2874,11 @@ pub struct Create {
     pub background: u32,
     pub parent: u64,
     pub class_style: u32,
-    pub reserved: u32,
+    /// The complete class name length, which can exceed CLASS_NAME_UNITS.
+    pub class_units: u32,
+    pub class_name: u64,
 }
+const _: () = assert!(core::mem::size_of::<Create>() == 64);
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Text {

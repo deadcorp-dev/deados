@@ -65,9 +65,6 @@ pub(super) unsafe fn retrieve(
         unsafe { SetLastError(1400) };
         return -1;
     }
-    if peek.is_none_or(|flags| flags & 1 != 0) {
-        crate::winevent::pump();
-    }
     let filter = abi::MessageFilter {
         window: window as u32,
         first,
@@ -98,6 +95,10 @@ pub(super) unsafe fn retrieve(
             unsafe {
                 ShowWindow(packet.window as Handle, packet.wparam as i32);
             }
+            continue;
+        }
+        if packet.padding == abi::WIN_EVENT_PACKET {
+            unsafe { winevent::deliver(&packet) };
             continue;
         }
         unsafe {

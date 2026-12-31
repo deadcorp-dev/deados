@@ -436,6 +436,8 @@ impl World {
         let primary = self.task(slot).gui_thread == Some(tid);
         let route = if primary { 0 } else { tid.raw() };
         self.restore_scanout();
+        // A retired observer must not see its own windows disappear.
+        self.gui.retire_events(tid.raw());
         self.gui.retire_queue(self.pids[slot], route);
         self.retire_properties();
         if primary {

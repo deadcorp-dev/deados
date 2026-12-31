@@ -592,7 +592,9 @@ impl World {
         }
         let mut count = request.count;
         if let Some(q) = request.queue {
-            if self.gui.thread_input_available(q.owner, q.thread, q.mask, q.include_seen) {
+            if self.gui.thread_input_available(q.owner, q.thread, q.mask, q.include_seen)
+                || self.gui.event_available(tid.raw(), q.mask, q.include_seen)
+            {
                 // With MWMO_INPUTAVAILABLE, Windows 26100 reports existing
                 // input before consuming a simultaneously ready event.
                 if q.include_seen && !request.all {

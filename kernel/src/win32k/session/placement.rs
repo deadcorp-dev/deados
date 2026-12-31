@@ -218,6 +218,12 @@ impl Session<'_> {
     ) -> Result<(), Error> {
         let (index, offset, bytes) = self.admit_move(owner, id, placement)?;
         let old = self.windows[index].unwrap();
+        // Every admitted placement below commits these bounds.
+        if (placement.x, placement.y, placement.width, placement.height)
+            != (old.x, old.y, old.width as i32, old.height as i32)
+        {
+            self.window_event(events::LOCATION_CHANGED, &old);
+        }
         // Resizing or discard can replace pixels even if a later move
         // restores the original bounds before the next presentation.
         if placement.width != old.width as i32

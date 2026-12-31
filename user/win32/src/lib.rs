@@ -741,6 +741,10 @@ pub unsafe extern "system" fn GetSystemMetrics(index: i32) -> i32 {
         5 | 6 => 1,
         7 | 8 | 32 | 33 => abi::FRAME_BORDER,
         45 | 46 => 2,
+        // One display defines the virtual screen, which starts at the origin.
+        78 => value as u32 as i32,
+        79 => (value >> 32) as i32,
+        80 | 81 => 1,
         _ => 0,
     }
 }
@@ -950,7 +954,8 @@ pub unsafe extern "system" fn CreateWindowExW(
         },
         parent: relation as u64,
         class_style: class.style & 0x28,
-        reserved: 0,
+        class_units: unsafe { length(class.name.as_ptr()) } as u32,
+        class_name: class.name.as_ptr() as u64,
     };
     let extra = if class.window_extra == 0 {
         0
@@ -1223,7 +1228,7 @@ pub unsafe extern "system" fn DestroyWindow(window: Handle) -> i32 {
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn ShowWindow(window: Handle, show: i32) -> i32 {
     let show = process::startup_show(show);
-    let resize = matches!(show, 1 | 3 | 9)
+    let resize = matches!(show, 1 | 3 | 4 | 9)
         && unsafe { window_record(window) }.is_some_and(|w| {
             w.style & 0x40c00000 == 0x00c00000 && w.parent != usize::MAX - 2
         })
@@ -1393,7 +1398,7 @@ pub unsafe extern "system" fn GetWindowRect(window: Handle, output: *mut Rect) -
     }
     let result = native(abi::WINDOW_RECT, window as u64, output as u64, 0);
     if result == u64::MAX {
-        unsafe { SetLastError(6) };
+        unsafe { SetLastError(1400) };
         0
     } else {
         result as i32
@@ -1653,7 +1658,11 @@ pub unsafe extern "system" fn GetClientRect(window: Handle, rect: *mut Rect) -> 
         }
         return 0;
     }
-    i32::from(native(abi::CLIENT_RECT, window as u64, rect as u64, 0) != u64::MAX)
+    if native(abi::CLIENT_RECT, window as u64, rect as u64, 0) == u64::MAX {
+        unsafe { SetLastError(1400) };
+        return 0;
+    }
+    1
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn FillRect(dc: Handle, rect: *const Rect, brush: Handle) -> i32 {
