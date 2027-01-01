@@ -219,12 +219,15 @@ def exercise(vm, stream, directory):
     found = re.search(r"compositor present pid=(\d+)", log)
     if not found or "compositor detached" in log or "panic" in log:
         raise RuntimeError("compositor did not survive the workload")
-    allocations = re.findall(
-        rf"VM allocated pid={found[1]} base=\S+ bytes=(\d+) reserve=\w+ commit=true", log
-    )
-    if not allocations:
-        raise RuntimeError("missing private allocation records")
-    print(f"private buffer commits {sum(map(int, allocations))} bytes")
+    if "VM allocated pid=" in log:
+        allocations = re.findall(
+            rf"VM allocated pid={found[1]} base=\S+ bytes=(\d+) reserve=\w+ commit=true", log
+        )
+        if not allocations:
+            raise RuntimeError("missing private allocation records")
+        print(f"private buffer commits {sum(map(int, allocations))} bytes")
+    else:
+        print("private buffer commits not recorded, image built without --trace-vm")
     print(f"40 input-to-capture samples, median {statistics.median(samples):.2f} ms, "
           f"nearest-rank p95 {sorted(samples)[37]:.2f} ms")
 

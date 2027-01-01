@@ -427,7 +427,7 @@ def main():
             shutil.copyfile(ROOT / "scripts/fixtures/chrome.html", tree / "check.html")
         iso = directory / "boot.iso"
         subprocess.run([sys.executable, "-B", ROOT / "scripts/image.py", ROOT,
-                        "--output", iso, "--fixture-tree", tree, "--brief-vm"], check=True)
+                        "--output", iso, "--fixture-tree", tree], check=True)
         # Browser profile creation can exhaust the default directory while
         # the renderer is still starting. Use the larger supported geometry.
         disk = create(directory / "fresh.raw", files=30 if args.page_check or args.web_check or args.https_check else FILES)

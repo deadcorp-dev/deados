@@ -4,12 +4,17 @@
 use super::{in8, out8};
 use core::{
     arch::asm,
-    sync::atomic::{AtomicU32, Ordering},
+    sync::atomic::{AtomicU8, AtomicU32, Ordering},
 };
 
 #[unsafe(no_mangle)]
 static legacy_irq_pending: AtomicU32 = AtomicU32::new(0);
 static CLAIMED: AtomicU32 = AtomicU32::new(5);
+/// Nonzero while the PIC passes the timer. `user_restore` opens the line for
+/// the scheduling tick, and then it stays open: the kernel runs with IF clear
+/// outside `idle`. Port accesses are slow, above all in a virtual machine.
+#[unsafe(no_mangle)]
+static timer_line_open: AtomicU8 = AtomicU8::new(0);
 
 pub(super) unsafe fn initialize() {
     unsafe {
@@ -30,6 +35,7 @@ pub(super) unsafe fn initialize() {
         }
         out8(0x21, 0xff);
         out8(0xa1, 0xff);
+        timer_line_open.store(0, Ordering::Relaxed);
         timer_period(10);
     }
 }
@@ -75,9 +81,16 @@ pub(super) fn idle() {
     // The timer is the only source this operation changes. Other established
     // IRQ routes remain armed across user return and idle.
     unsafe {
-        mask(0, false);
+        if timer_line_open.load(Ordering::Relaxed) == 0 {
+            mask(0, false);
+            timer_line_open.store(1, Ordering::Relaxed);
+        }
         asm!("sti", "hlt", "cli", options(nomem, nostack));
-        mask(0, true);
+        // User mode has no handler for the tick until it is installed.
+        if !super::user::timer_enabled() {
+            mask(0, true);
+            timer_line_open.store(0, Ordering::Relaxed);
+        }
     }
 }
 

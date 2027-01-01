@@ -1,6 +1,6 @@
 //! Primary-master ATA disk on the selected legacy IDE guest controller, by
 //! bus-master DMA or programmed I/O.
-use super::{hal::DmaPool, ide_dma, serial::Serial};
+use super::{clock::ticks, hal::DmaPool, ide_dma, serial::Serial};
 use crate::arch::{in8, in16, out8, read_words, write_words};
 use core::fmt::Write;
 use deados_kernel::{
@@ -28,6 +28,8 @@ pub(super) fn pause() {
         core::hint::spin_loop();
     }
 }
+/// Counter ticks that last at least 400 ns on any processor up to 6 GHz.
+const SETTLE: u64 = 2400;
 // Device control: the drive's interrupt is off, except during DMA.
 const CONTROL: u16 = 0x3f6;
 const QUIET: u8 = 2;
@@ -140,8 +142,10 @@ impl Ata {
         // The controller reports completion through the drive's interrupt.
         // SAFETY: the driver owns the control port. The line is masked.
         unsafe { out8(CONTROL, 0) };
-        let command = if write { 0xca } else { 0xc8 };
-        let result = Self::command(sector, bytes / SECTOR, command).and_then(|()| engine.run());
+        // The next status read follows the drive's interrupt, so this
+        // command needs no settling time.
+        Self::issue(sector, bytes / SECTOR, if write { 0xca } else { 0xc8 });
+        let result = engine.run();
         unsafe { out8(CONTROL, QUIET) };
         result?;
         Self::wait(false)
@@ -183,9 +187,14 @@ impl Ata {
         Self::delay();
         Self::wait(false)
     }
+    /// The drive may take 400 ns to report a command or a selection. The
+    /// read makes earlier writes reach it. More reads would also pass the
+    /// time, but each can take microseconds in a virtual machine.
     fn delay() {
-        for _ in 0..4 {
-            let _ = unsafe { in8(CONTROL) };
+        let _ = unsafe { in8(CONTROL) };
+        let start = ticks();
+        while ticks().wrapping_sub(start) < SETTLE {
+            core::hint::spin_loop();
         }
     }
     fn wait(data: bool) -> Result<(), Error> {
@@ -219,19 +228,22 @@ impl Ata {
     }
     fn command(sector: u64, count: usize, command: u8) -> Result<(), Error> {
         Self::wait_command_ready()?;
+        Self::issue(sector, count, command);
+        Self::delay();
+        Ok(())
+    }
+    /// The drive is ready. `probe` selected drive 0 and nothing selects the
+    /// other one. ATA/ATAPI-6 9.3 then allows all parameters and the command
+    /// without a wait, and asks for 400 ns before the next status read.
+    fn issue(sector: u64, count: usize, command: u8) {
         unsafe {
             out8(0x1f6, 0xe0 | ((sector >> 24) as u8 & 15));
-        }
-        Self::delay();
-        unsafe {
             out8(0x1f2, count as u8);
             out8(0x1f3, sector as u8);
             out8(0x1f4, (sector >> 8) as u8);
             out8(0x1f5, (sector >> 16) as u8);
             out8(0x1f7, command);
         }
-        Self::delay();
-        Ok(())
     }
     /// The caller has checked the range.
     fn read_pio(&mut self, sector: u64, output: &mut [u8]) -> Result<(), Error> {

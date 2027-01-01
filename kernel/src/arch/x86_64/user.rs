@@ -225,6 +225,10 @@ pub(crate) unsafe fn install_timer(callback: TimerDispatch, work: TimerDispatch)
         (&raw mut user_timer_enabled).write(1);
     }
 }
+pub(super) fn timer_enabled() -> bool {
+    // Written once, by the processor that asks.
+    unsafe { (&raw const user_timer_enabled).read() != 0 }
+}
 
 #[unsafe(no_mangle)]
 unsafe extern "C" fn user_timer_dispatch(context: *const Context) -> *const Context {

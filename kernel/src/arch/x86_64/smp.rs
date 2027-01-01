@@ -190,12 +190,10 @@ pub(crate) fn worker_ticks() -> [u64; MAX_CPUS] {
 pub(crate) fn user_ticks() -> [u64; MAX_CPUS] {
     core::array::from_fn(|i| CPUS[i].user_ticks.load(Acquire))
 }
+/// `ap_main` compares the APIC ID with the slot before it loads the slot's
+/// descriptor table. The table then identifies the processor.
 pub(crate) fn current_slot() -> usize {
-    let id = current_apic_id();
-    let mask = online_mask();
-    (0..MAX_CPUS)
-        .find(|&i| mask & (1 << i) != 0 && CPUS[i].apic_id.load(Relaxed) == id)
-        .expect("admitted processor")
+    faults::gdt_slot().expect("admitted processor")
 }
 /// Logical processor numbering is the rank among admitted APIC slots.
 pub(crate) fn processor_ids() -> [u8; 16] {
@@ -1035,7 +1033,7 @@ fn fill_with_min(buffer: &mut [u8], value: u8, min: usize) {
     let start = buffer.as_mut_ptr() as usize;
     if mask == 1
         || buffer.len() < min * 2
-        || current_apic_id() != CPUS[0].apic_id.load(Relaxed)
+        || current_slot() != 0
         || physical::current_root() != physical::boot_root()
         || start < (&raw const __kernel_start) as usize
         || start

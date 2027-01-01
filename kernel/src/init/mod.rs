@@ -20,10 +20,12 @@ pub(crate) fn trace_gui() -> bool {
     TRACE_GUI.load(core::sync::atomic::Ordering::Relaxed)
 }
 
-static BRIEF_VM: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static TRACE_VM: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
+// Programs allocate often. A COM1 line for each call can take longer than
+// all of their other work.
 pub(crate) fn trace_vm() -> bool {
-    !BRIEF_VM.load(core::sync::atomic::Ordering::Relaxed)
+    TRACE_VM.load(core::sync::atomic::Ordering::Relaxed)
 }
 
 static TRACE_LOADER: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
@@ -198,8 +200,10 @@ pub(crate) unsafe fn start(magic: u32, address: u32) -> ! {
         boot.command().split_ascii_whitespace().any(|v| v == "trace-gui"),
         core::sync::atomic::Ordering::Relaxed,
     );
-    BRIEF_VM.store(
-        boot.command().split_ascii_whitespace().any(|v| v == "brief-vm"),
+    TRACE_VM.store(
+        boot.command()
+            .split_ascii_whitespace()
+            .any(|v| v == "trace-vm"),
         core::sync::atomic::Ordering::Relaxed,
     );
     TRACE_LOADER.store(boot.command().split_ascii_whitespace().any(|v| v == "trace-loader"),

@@ -38,9 +38,10 @@ physical refresh nor end-to-end hardware latency.
 
 To repeat the timed workload with a longer idle interval, run
 `wsl.exe -d Debian -- python3 scripts/verify_compositor.py target/deados.iso`
-after building, or pass the path to a saved ISO. This uses the default
-desktop theme and resolution. A separate run of this script on each image
-gave the following results.
+after building, or pass the path to a saved ISO. Build the ISO with
+`scripts/image.py --trace-vm` to include the frame storage. This uses the
+default desktop theme and resolution. A separate run of this script on each
+image gave the following results.
 
 | Script measurement | Phase 3 | Phase 4 |
 | --- | ---: | ---: |

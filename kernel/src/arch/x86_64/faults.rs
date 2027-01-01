@@ -203,6 +203,18 @@ pub(super) fn gdt(slot: usize) -> u64 {
     }
 }
 
+/// The CPU slot that owns the loaded GDT. Kernel entries do not change the
+/// GDTR, so this holds in any of them, before or after SWAPGS. System calls
+/// ask for it, and SGDT does not leave a virtual machine as CPUID does.
+pub(super) fn gdt_slot() -> Option<usize> {
+    let mut loaded = Descriptor { limit: 0, base: 0 };
+    unsafe {
+        asm!("sgdt [{}]",in(reg)&raw mut loaded,options(nostack,preserves_flags));
+    }
+    let base = loaded.base;
+    (0..super::smp::MAX_CPUS).find(|&slot| gdt(slot) == base)
+}
+
 /// Slot was granted once by the startup mailbox; IF remains clear.
 pub(super) unsafe fn install_ap(slot: usize, stack: u64) {
     assert!((1..super::smp::MAX_CPUS).contains(&slot));

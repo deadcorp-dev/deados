@@ -40,6 +40,10 @@ framebuffer validation. Check the loader screen for early failures and
 COM1 (115200 baud) for kernel messages. See the [DeadBoot guide](audits/deadboot.md)
 for the image layout, troubleshooting and verification steps.
 
+The kernel command line option `trace-vm` adds a COM1 line for each memory
+allocation and release that succeeds. `scripts/image.py --trace-vm` puts it in
+the first menu entry. Programs that allocate often run much slower with it.
+
 PS/2 keyboard and mouse are admitted independently. The desktop can start
 without either. The i8042 driver negotiates the
 [three-button IntelliMouse mode](https://learn.microsoft.com/windows-hardware/drivers/hid/keyboard-and-mouse-hid-client-drivers#activating-buttons-4-5-and-wheel-on-ps2-mice)

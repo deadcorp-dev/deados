@@ -1,4 +1,5 @@
 //! Single boot-processor COM1 owner, with bounded transmitter polling.
+//! Registers: [PC16550D data sheet](https://pdos.csail.mit.edu/6.828/2018/readings/hardware/PC16550D.pdf).
 use crate::arch::{in8, out8};
 use core::fmt;
 pub(crate) struct Serial;
@@ -13,6 +14,10 @@ impl Serial {
             out8(0x3fb, 3);
             out8(0x3fa, 0xc7);
             out8(0x3fc, 0x0b);
+            // Both bits are set when the FIFOs are on. Older parts have none.
+            let fifo = in8(0x3fa) & 0xc0 == 0xc0;
+            DEPTH.store(if fifo { 16 } else { 1 }, Ordering::Relaxed);
+            ROOM.store(0, Ordering::Relaxed);
         }
         Self
     }
@@ -21,12 +26,21 @@ impl Serial {
     }
     fn byte(&mut self, value: u8) -> fmt::Result {
         for _ in 0..100_000 {
+            let room = ROOM.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1));
             // SAFETY: this is the sole processor's serial owner, or fatal panic.
-            if unsafe { in8(0x3fd) } & 0x20 != 0 {
+            if room.is_ok() {
                 unsafe {
                     out8(0x3f8, value);
                 }
                 return Ok(());
+            }
+            // The bit means that the whole FIFO is empty. A processor that
+            // reports a fatal error may interleave with the owner; only one
+            // of them counts the space.
+            if unsafe { in8(0x3fd) } & 0x20 != 0 {
+                let depth = DEPTH.load(Ordering::Relaxed);
+                let _ = ROOM.compare_exchange(0, depth, Ordering::Relaxed, Ordering::Relaxed);
+                continue;
             }
             core::hint::spin_loop();
         }
@@ -53,7 +67,11 @@ impl fmt::Write for Serial {
     }
 }
 
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+/// Bytes the transmitter takes once it is empty, and how many of them are
+/// left. The FIFO only drains, so the count stays valid between messages.
+static DEPTH: AtomicU8 = AtomicU8::new(1);
+static ROOM: AtomicU8 = AtomicU8::new(0);
 const CAPACITY: usize = 65536;
 struct Log {
     data: [u8; CAPACITY],

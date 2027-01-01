@@ -124,7 +124,7 @@ def main():
                 verify_devlink.build()
                 shutil.copyfile(verify_devlink.EXE, tree / "dc.exe")
                 iso = work / "paired.iso"
-                subprocess.run([*wsl, "scripts/image.py", ".", "--dev-lab", "--brief-vm",
+                subprocess.run([*wsl, "scripts/image.py", ".", "--dev-lab",
                                 "--fixture-tree", relative(tree),
                                 "--output", relative(iso)], cwd=ROOT, check=True)
                 subprocess.run([*verifier, relative(iso),
@@ -136,7 +136,7 @@ def main():
                 return
             if args.standard or args.virgl:
                 iso = work / "standard.iso"
-                subprocess.run([*wsl, "scripts/image.py", ".", "--brief-vm",
+                subprocess.run([*wsl, "scripts/image.py", ".",
                                 "--fixture-tree", relative(tree), "--output", relative(iso)],
                                cwd=ROOT, check=True)
                 subprocess.run([*verifier, relative(iso), "--standard-compare"], cwd=ROOT, check=True)
@@ -144,7 +144,7 @@ def main():
             feature = "reference-coverage"
             dll, _ = runtime.compile_runtime("x64", out / feature / "runtime", features=(feature,))
             iso = work / "api.iso"
-            subprocess.run([*wsl, "scripts/image.py", ".", "--dev-lab", "--brief-vm",
+            subprocess.run([*wsl, "scripts/image.py", ".", "--dev-lab",
                             "--fixture-tree", relative(tree), "--d3d11-lab-runtime", relative(dll),
                             "--output", relative(iso)], cwd=ROOT, check=True)
             subprocess.run([*verifier, relative(iso),
@@ -165,7 +165,7 @@ def main():
         shutil.copyfile(verify_devlink.EXE, tree / "dc.exe")
         dll, _ = runtime.compile_runtime("x64", out / "gen6-coverage/runtime", features=("gen6-coverage",))
         iso = work / "suite.iso"
-        subprocess.run([*wsl, "scripts/image.py", ".", "--dev-lab", "--brief-vm",
+        subprocess.run([*wsl, "scripts/image.py", ".", "--dev-lab",
                         "--fixture-tree", relative(tree), "--d3d11-lab-runtime", relative(dll),
                         "--output", relative(iso)], cwd=ROOT, check=True)
         capture = out / (work.name + "-suite.png")

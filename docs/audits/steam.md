@@ -1277,19 +1277,19 @@ The virtual CPU was idle for half a second. The wait is therefore kernel
 overhead and not work of the client.
 
 - The log reached 3.1 MB. Lines for each memory allocation and release made
-  up 81% of it. Every boot menu entry writes them unless the command line has
+  up 81% of it. Every boot menu entry wrote them unless the command line had
   `brief-vm`.
 - C: read 634 MB and wrote 47 MB in 49,600 commands. Changing a file compares
-  the whole file with its previous version on the disk. The IDE driver does
-  so in 4 KiB steps.
+  the whole file with its previous version on the disk, in steps of up to
+  32 KiB. Each command took about 30 port accesses.
 - Each system call executes CPUID twice and reads and writes the interrupt
   controller's mask. A loop of SetEvent calls took 20.9 microseconds per call.
 
 Timed starts on copies of a used disk had no sampler. The experimental kernel
 was a private copy. It checked the serial port once per eight bytes, skipped
 CPUID with one processor and the mask when the timer was already enabled, and
-compared files in 32 KiB steps. The last column starts at the click that
-closes the service prompt.
+left out the PCI check before each disk command. The last column starts at the
+click that closes the service prompt.
 
 | Pair | Kernel | Launch to form | Prompt to form |
 | --- | --- | --- | --- |
@@ -1308,6 +1308,71 @@ The experiments were timed together, not one by one. Other hosts, several
 processors and physical machines were not measured. Exits cost less without
 nesting. A physical COM1 at the configured 115,200 baud would need over four
 minutes for a log of this size.
+
+### After the fixes
+
+The kernel now avoids most of these exits:
+
+- Lines for successful allocations and releases are off. The boot option
+  `trace-vm`, or `scripts/image.py --trace-vm`, turns them on. It replaces
+  `brief-vm` and `--brief-vm`, which earlier entries in these audits use.
+- The serial driver reads the line status once per 16 bytes when the port has
+  working FIFOs, and once per byte otherwise.
+- The kernel identifies a processor by its descriptor table and no longer by
+  CPUID. This also holds with several processors.
+- The timer line stays open after the first return to user mode.
+- A disk command takes about 27 port accesses including status polls.
+
+The PCI check before each DMA command stays. It costs two port accesses, and a
+command on a controller that lost bus mastering could silently return wrong
+data.
+
+A small test program measured the following on one virtual CPU. The older
+kernel ran with `brief-vm`.
+
+| Measurement | Before | After |
+| --- | --- | --- |
+| SetEvent call | 21 to 25 us | 1.2 to 1.5 us |
+| VirtualAlloc and VirtualFree pair | 76 us | 16 us |
+| Port accesses for 20 small changes to a 4 MiB file | 142,000 to 179,000 | 72,000 to 82,000 |
+
+With `trace-vm` an allocation and release pair still takes 3.2 to 3.5 ms. The
+older kernel took 5.3 to 7.1 ms with these lines.
+
+One Steam start per kernel was counted from launch to the complete form. Both
+used the default boot command line and a copy of the same used disk.
+
+| Launch to form | Before | After |
+| --- | --- | --- |
+| Guest exits | 15.0 million | 1.4 million |
+| Disk commands | 35,400 | 27,000 |
+| Processor time of QEMU | 318 s | 68 s |
+| Elapsed time | 359 s | 78 s |
+| Log size at the form | 3.1 MB | 0.5 MB |
+
+Compilers of another project shared the host during both starts, so the two
+times are approximate. The counts hardly depend on that. With little other
+load a start of the new kernel took 63 seconds, 41 of them after the service
+prompt. Every attempt to time the older kernel the same way was disturbed. A
+first start on a new disk took 83 seconds. At about 27 port accesses per
+command, the disk accounts for roughly half of the remaining exits.
+
+These checks ran on the changed kernel:
+
+- The provider checks gave the same 1,382 results as the older kernel. Process,
+  completion port and window checks also matched, on one, two or four virtual
+  CPUs.
+- Threads bound to one processor always read its number, on up to eight
+  virtual CPUs.
+- `scripts/verify_sleep.py` passed with S0 on two virtual CPUs and with S3 on
+  one and four.
+- Injected disk errors led to programmed I/O or to a failed write, as before.
+  The Setup check passed on the IDE channel.
+- `scripts/verify_compositor.py` passed with and without `trace-vm`, and the
+  local page check of `scripts/verify_chrome.py` passed.
+
+Physical machines, serial ports without FIFOs and IDE controllers other than
+QEMU's were not tested.
 
 ## Interface references
 
