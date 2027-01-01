@@ -13,6 +13,10 @@ pub(crate) struct Ata {
     dma_mode: bool,
     /// Present while transfers use DMA. A failed one retires it.
     dma: Option<ide_dma::Engine>,
+    /// The last status showed the drive idle and no command followed.
+    idle: bool,
+    /// The drive may hold writes that are not on the medium yet.
+    unflushed: bool,
     /// Sectors in each data block of the multiple-sector commands. One
     /// selects the ordinary commands, which request every sector.
     block: usize,
@@ -30,7 +34,7 @@ pub(super) fn pause() {
 }
 /// Counter ticks that last at least 400 ns on any processor up to 6 GHz.
 const SETTLE: u64 = 2400;
-// Device control: the drive's interrupt is off, except during DMA.
+// Device control: the drive's interrupt is off, except while DMA is in use.
 const CONTROL: u16 = 0x3f6;
 const QUIET: u8 = 2;
 const RESET: u8 = 4;
@@ -79,6 +83,8 @@ impl Ata {
             sectors,
             dma_mode: mode_selected(&words),
             dma: None,
+            idle: false,
+            unflushed: true,
             block: if multiple { block.into() } else { 1 },
         })
     }
@@ -112,6 +118,9 @@ impl Ata {
             };
         }
         self.dma = Some(engine);
+        // The controller reports completion through the drive's interrupt.
+        // SAFETY: the driver owns the control port. The line is masked.
+        unsafe { out8(CONTROL, 0) };
         let checked = self.transfer(0, sample as usize * SECTOR, false).is_ok()
             && (0..sample).all(|lba| {
                 let engine = self.dma.as_mut().unwrap();
@@ -135,20 +144,25 @@ impl Ata {
     }
     /// One DMA command between the disk and the start of the engine's buffer.
     fn transfer(&mut self, sector: u64, bytes: usize, write: bool) -> Result<(), Error> {
+        self.wait_idle()?;
         let engine = self.dma.as_mut().ok_or(Error::Unsupported)?;
-        // Reading the status also clears an earlier command's interrupt.
-        Self::wait_command_ready()?;
         engine.prepare(bytes, !write)?;
-        // The controller reports completion through the drive's interrupt.
-        // SAFETY: the driver owns the control port. The line is masked.
-        unsafe { out8(CONTROL, 0) };
         // The next status read follows the drive's interrupt, so this
         // command needs no settling time.
         Self::issue(sector, bytes / SECTOR, if write { 0xca } else { 0xc8 });
-        let result = engine.run();
-        unsafe { out8(CONTROL, QUIET) };
-        result?;
-        Self::wait(false)
+        engine.run()?;
+        // Reading the status also clears the drive's interrupt.
+        Self::wait(false)?;
+        self.idle = true;
+        Ok(())
+    }
+    /// Wait until the drive accepts a command, unless the last one already
+    /// left it idle. The caller then issues a command.
+    fn wait_idle(&mut self) -> Result<(), Error> {
+        if core::mem::take(&mut self.idle) {
+            return Ok(());
+        }
+        Self::wait_command_ready()
     }
     /// Return to programmed I/O. The drive may still hold the failed command,
     /// so reset it. If that fails too, the next command reports it.
@@ -311,6 +325,7 @@ impl Block for Ata {
     }
     fn write_sectors(&mut self, sector: u64, input: &[u8]) -> Result<(), Error> {
         check_sectors(self.sectors, sector, input.len())?;
+        self.unflushed = true;
         let mut done = 0;
         while let Some(engine) = &mut self.dma
             && done < input.len()
@@ -326,12 +341,18 @@ impl Block for Ata {
         self.write_pio(sector + (done / SECTOR) as u64, &input[done..])
     }
     fn flush(&mut self) -> Result<(), Error> {
-        Self::wait_command_ready()?;
+        if !self.unflushed {
+            return Ok(());
+        }
+        self.wait_idle()?;
         unsafe {
             out8(0x1f7, 0xe7);
         }
         Self::delay();
-        Self::wait(false)
+        Self::wait(false)?;
+        self.idle = true;
+        self.unflushed = false;
+        Ok(())
     }
 }
 

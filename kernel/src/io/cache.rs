@@ -421,6 +421,27 @@ struct EditSource<'a, 'p, P: PatchBytes + ?Sized> {
     disk_bytes: usize,
 }
 impl<P: PatchBytes + ?Sized> ReplacementSource for EditSource<'_, '_, P> {
+    fn unchanged(&mut self, offset: usize) -> Option<u32> {
+        if !self.record.checked || !self.edit.keeps_page(offset) {
+            return None;
+        }
+        let index = offset / PAGE;
+        let mut page = [0; PAGE];
+        let page = &mut page[..self.record.count(index)];
+        if (self.overlay)(index, page) {
+            // A mapped page may be dirty. Only its exact baseline can show
+            // that it is not.
+            let mut baseline = [0; PAGE];
+            let baseline = &mut baseline[..page.len()];
+            physical::read_cache(self.record.frame(self.pool, index)?, 0, baseline);
+            if page != baseline {
+                return None;
+            }
+        }
+        self.stamps[index] = self.record.stamps()[index];
+        Some(self.stamps[index])
+    }
+
     fn fill_window(
         &mut self,
         offset: usize,

@@ -516,8 +516,7 @@ mod tests {
         use core::cell::RefCell;
         use std::boxed::Box;
 
-        let mut roots: Box<[[u8; fs::MAX_ROOT_BYTES]; 2]> =
-            vec![[0; fs::MAX_ROOT_BYTES]; 2].try_into().unwrap();
+        let mut roots: Box<fs::Banks<{ fs::MAX_ROOT_BYTES }, { fs::MAX_FILES }>> = fs::boxed_banks();
         for (i, store) in INSTALL_STORES.into_iter().enumerate() {
             let data = data_partition(store);
             let layout = fs::geometry(data.sectors).unwrap();

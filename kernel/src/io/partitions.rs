@@ -151,10 +151,6 @@ impl Block for BootDisk {
     fn write_sectors(&mut self, sector: u64, data: &[u8]) -> Result<(), Error> {
         boot_block!(self, d => d.write_sectors(sector, data))
     }
-    // Every write still completes before the next one, in larger requests.
-    fn replacement_pages(&self) -> usize {
-        8
-    }
     fn flush(&mut self) -> Result<(), Error> {
         boot_block!(self, d => d.flush())
     }

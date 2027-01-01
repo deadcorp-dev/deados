@@ -40,12 +40,19 @@ The selected name policy admits ASCII and compares case insensitively; it does
 not claim the full NT Unicode collation policy.
 
 Data follows the second root. Each record has two fixed extents of the layout's
-file size. A write
-fills the inactive extent and flushes the device before writing the inactive
-root with its new length, checksum and sequence. A second device flush precedes
-publication of that root and the corresponding RAM state. EOF changes use the
-same protocol. Native write input and output buffers are admitted before disk
-mutation; the stopped single-CPU dispatch lane cannot race a mapping change.
+file size. A write fills the inactive extent, then writes the changed sectors of
+the inactive root with its new length, checksum and sequence. One device flush
+precedes publication of that root and the corresponding RAM state. EOF changes
+use the same protocol.
+
+If power fails before the flush completes, any part of the data and the root may
+be on the disk. Recovery then refuses the new root by its own checksum or by that
+of the data. The older root remains valid, because a transaction writes to
+nothing that it uses. Only a partial write whose CRC-32 matches by chance would
+pass.
+
+Native write input and output buffers are admitted before disk mutation; the
+stopped single-CPU dispatch lane cannot race a mapping change.
 
 A failed data write, root write or transaction flush poisons that mount for
 further mutations. Shutdown logs a C: volume that failed or cannot be flushed,
@@ -60,13 +67,16 @@ therefore grows with the amount of stored data. Capacity is exact: directories
 also consume entries, files cannot exceed the layout's file size, and full media
 returns an error.
 
-Every write produces the complete file in its other extent. The driver reads that
-extent first and writes only the 4 KiB pages that differ. It often holds the
-previous version of the file, so appending to a large file mostly costs reads.
+Every write produces the complete file in its other extent. The driver keeps track
+of the 4 KiB pages that are the same in both extents of a file. If a change keeps
+such a page, the driver neither reads nor writes it. After mounting no page is
+known to be the same, so the first change to a file writes all of it. Later
+changes write the pages that they or the previous change touched.
 
-Host tests inject incomplete root writes and data corruption. The guest check
-creates one fresh disk, boots a real PE writer, shuts down that QEMU process,
-and boots another guest against the same disk. The second guest checks the
+Host tests inject incomplete root writes, data corruption and power losses that
+keep any selection of the unflushed sectors. The guest check creates one fresh
+disk, boots a real PE writer, shuts down that QEMU process, and boots another
+guest against the same disk. The second guest checks the
 first PE's bytes and metadata before the native probe runs again. The host
 authors only the initial empty root; it does not inject guest file contents.
 

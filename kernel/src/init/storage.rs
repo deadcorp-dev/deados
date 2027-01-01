@@ -8,7 +8,7 @@ use deados_kernel::io::{
     fs::{self, Store},
     storage::Error,
 };
-static mut ROOTS: [[u8; fs::MAX_ROOT_BYTES]; 2] = [[0; fs::MAX_ROOT_BYTES]; 2];
+static mut BANKS: fs::Banks<{ fs::MAX_ROOT_BYTES }, { fs::MAX_FILES }> = fs::Banks::new();
 static mut NAMES: [[u16; 1024]; fs::MAX_FILES] = [[0; 1024]; fs::MAX_FILES];
 static mut STAGING: [u8; fs::STAGING_BYTES] = [0; fs::STAGING_BYTES];
 /// Called once before any user process, on the BSP with exclusive static
@@ -84,7 +84,7 @@ unsafe fn mount_boot(
     let Some(device) = device else {
         return Ok(None);
     };
-    let mut store = Store::mount(device, unsafe { &mut *(&raw mut ROOTS) })?;
+    let mut store = Store::mount(device, unsafe { &mut *(&raw mut BANKS) })?;
     let mut pending = imported.iter_mut();
     let names = unsafe { &mut *(&raw mut NAMES) };
     for name in &mut names[..store.slots()] {

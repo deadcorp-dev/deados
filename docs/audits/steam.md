@@ -1374,6 +1374,89 @@ These checks ran on the changed kernel:
 Physical machines, serial ports without FIFOs and IDE controllers other than
 QEMU's were not tested.
 
+### Fewer disk commands
+
+A log of every command to the IDE disk showed what the remaining 27,000 to
+31,000 were for. Most came from changes that altered little or nothing. The
+client maps index files of 262,512 bytes and writes their pages back with the
+same contents. For each such change the kernel read all of the file's other
+copy on the disk to compare it. The kernel now works as follows:
+
+- It remembers which pages are the same in both copies of a file, and neither
+  reads nor writes them again. The [storage contract](../../boot/storage.md)
+  has the details.
+- One flush covers a file's data and the file table. There were two before.
+- The checksum of the 1.3 MB file table is derived from the sectors that
+  changed.
+- A DMA command sets up its registers with five fewer port accesses.
+
+Logged starts on copies of the same used disk, from launch to the complete form.
+The older kernel's start used `cache=unsafe`, which makes flushes cheap but does
+not change which commands the guest sends.
+
+| Disk commands | Before | After |
+| --- | --- | --- |
+| Reads | 15,853 (305 MB) | 1,552 (7 MB) |
+| Writes | 10,633 | 11,253 |
+| Flushes | 4,188 | 2,185 |
+| Total | 30,674 | 14,990 |
+
+More data is written than before, 48 to 53 MB instead of 34 to 36 MB, because
+the first change to a file after each boot writes all of its other copy.
+
+Four starts without the command log alternated between the kernels. The disk
+image was on the host's drive with `cache=writeback`, the cache mode of the
+README's commands, so each flush reached the drive.
+
+| Pair | Kernel | Launch to form | Disk commands | Port accesses |
+| --- | --- | --- | --- | --- |
+| 1 | After | 72 s | 13,100 | 1.55 million |
+| 1 | Before | 78 s | 27,800 | 1.96 million |
+| 2 | After | 61 s | 13,000 | 1.41 million |
+| 2 | Before | 67 s | 27,500 | 1.91 million |
+
+A first start on a new disk took 66 seconds and 19,800 commands.
+
+A test program measured single operations with the same cache mode and one
+virtual CPU. Each kernel ran twice, alternating. All file contents were correct.
+
+| Operation | Before | After |
+| --- | --- | --- |
+| Uncached read, per 32 KiB | 0.63 to 0.64 ms | 0.50 to 0.57 ms |
+| Append 100 bytes | 7.5 to 7.8 ms | 3.9 ms |
+| Write the same 4 KiB again | 7.9 to 8.5 ms | 4.2 to 4.3 ms |
+| Create a file with 1,000 bytes | 18 to 20 ms | 13 to 14 ms |
+| Delete a file | 4.8 to 4.9 ms | 3.7 to 4.1 ms |
+| Change one page of a mapped 4 MiB file | 123 to 164 ms | 6.6 to 7.0 ms |
+| Change one byte of a 4 MiB file | 112 to 161 ms | 3.9 to 4.0 ms |
+
+The disk is no longer the main part of a start. Samples from a start of the new
+kernel covered 65 of 74 seconds. Commands to the disk took about 17 of them, 8
+of which were flushes. Writing the kernel log to COM1 took 13 seconds.
+
+With a single flush, recovery after a power loss depends on the checksums and
+no longer on the order of the writes. QEMU recorded every write and flush of
+the test program. A host script rebuilt the disk for 2,133 power losses during
+its 449 changes, each with a different part of the unflushed sectors missing.
+The newest valid file table always described the complete state before or after
+the interrupted change. A control that left out every other flush failed.
+
+These checks also ran on the changed kernel:
+
+- A single injected write error led to programmed I/O and correct data. A
+  second error in the same test failed the write, and the previous version of
+  the file stayed on the disk. A failed test read selected programmed I/O.
+- The test program's file contents were correct on one, two and four virtual
+  CPUs.
+- The Setup check passed on the IDE channel, including two boots with edits and
+  the refusal of a corrupt store.
+- Provider, process, completion port and window checks gave the same results as
+  before. `scripts/verify_compositor.py` and the local page check of
+  `scripts/verify_chrome.py` passed.
+
+All of this ran on one host with nested virtualization. Physical disks and
+controllers other than QEMU's PIIX3 IDE were not measured.
+
 ## Interface references
 
 - [GetDC](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getdc),

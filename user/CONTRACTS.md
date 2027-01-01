@@ -2559,14 +2559,16 @@ allocation and release edit consecutive logical-chain entries sharing
 a FAT sector together, check all mirrors and preserve unrelated entries
 and FAT32 reserved bits. FAT12 keeps its packed-entry path. The ATA
 fallback completes each sector synchronously.
-DOSFS retains the alternate-bank root protocol; FAT, exFAT and NTFS
-retain their allocate/flush/publish/retire order and dirty-volume policy.
+DOSFS retains the alternate-bank root protocol, in which one flush
+covers the data and the root; FAT, exFAT and NTFS retain their
+allocate/flush/publish/retire order and dirty-volume policy.
 A source refusal before allocation metadata publication retires the
 candidate writes and leaves the previous file usable. A failed device
 write/flush or uncertain metadata publication still poisons the mount.
 This is transaction-local write staging, not a lazy dirty-file cache:
-all data must complete and flush before publishing new allocation
-metadata, and successful ordinary writes remain durable.
+on FAT, exFAT and NTFS all data must complete and flush before publishing
+new allocation metadata, and on every volume successful ordinary writes
+remain durable.
 New checksums and changed cache pages publish only after durable success;
 unmodified cold pages and unused zero-extension pages are not populated
 merely to perform a write.

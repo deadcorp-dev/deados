@@ -83,6 +83,13 @@ pub fn check_sectors(capacity: u64, sector: u64, bytes: usize) -> Result<(), Err
 /// metadata or access the newly allocated extent through that reader.
 pub const STREAM_PAGE: usize = 4096;
 pub trait ReplacementSource {
+    /// The CRC-32 of the page at `offset`, if the replacement keeps its
+    /// published length and bytes. A volume that already has such a page in
+    /// the new extent need not read or write it. None is always safe.
+    fn unchanged(&mut self, _offset: usize) -> Option<u32> {
+        None
+    }
+
     /// Compose adjacent pages in the existing staging window. Sources that
     /// can validate an unchanged run may read it in one request.
     fn fill_window(
@@ -169,6 +176,17 @@ impl<'a, P: PatchBytes + ?Sized> RangeEdit<'a, P> {
                         || end <= self.offset
                         || at >= self.offset + self.patch.len())
             })
+    }
+    /// Whether the page at `at` keeps its length and lies outside the patch.
+    /// This includes a partial last page.
+    pub fn keeps_page(&self, at: usize) -> bool {
+        let count = |length: usize| length.saturating_sub(at).min(STREAM_PAGE);
+        at % STREAM_PAGE == 0
+            && count(self.new) != 0
+            && count(self.old) == count(self.new)
+            && (self.patch.len() == 0
+                || at + count(self.new) <= self.offset
+                || at >= self.offset + self.patch.len())
     }
     /// Return whether this page was edited (or resized). Read the old
     /// *complete* logical page when a retained fragment needs validation.
@@ -628,6 +646,28 @@ mod tests {
             self.complete_staged_writes()
         }
     }
+    #[test]
+    fn only_whole_untouched_pages_of_equal_length_are_kept() {
+        const P: usize = STREAM_PAGE;
+        let kept = |old, new, offset, bytes: usize| {
+            let patch = &[1; P][..bytes];
+            let edit = RangeEdit::new(old, new, offset, patch).unwrap();
+            [0, P, 2 * P, 3 * P].map(|at| edit.keeps_page(at))
+        };
+        // No patch: a partial last page keeps its length too.
+        assert_eq!(kept(2 * P + 5, 2 * P + 5, 0, 0), [true, true, true, false]);
+        // A patch touches each page that it overlaps, and only those.
+        assert_eq!(kept(3 * P, 3 * P, P, P), [true, false, true, false]);
+        assert_eq!(kept(3 * P, 3 * P, P - 1, 2), [false, false, true, false]);
+        assert_eq!(kept(3 * P, 3 * P, 2 * P, 1), [true, true, false, false]);
+        // Growth and truncation change the page that holds the old or new end.
+        assert_eq!(kept(P + 5, 3 * P, 3 * P, 0), [true, false, false, false]);
+        assert_eq!(kept(3 * P, P + 5, 0, 0), [true, false, false, false]);
+        assert_eq!(kept(P, 2 * P, 2 * P, 0), [true, false, false, false]);
+        let edit = RangeEdit::<[u8]>::new(P, P, 0, &[]).unwrap();
+        assert!(!edit.keeps_page(1));
+    }
+
     #[test]
     fn replacement_stages_contiguous_runs_and_zero_pads_the_allocated_tail() {
         let mut disk = StagedDisk::new();

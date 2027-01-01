@@ -1,11 +1,13 @@
 //! Owned data-volume format: alternating checked roots and file extents.
-//! Data reaches stable storage before a new root is published. Failed writes
-//! poison this mount until recovery, including indeterminate flush failures.
+//! One flush makes data and the new root stable before the change is
+//! published. If power fails earlier, any part of both may be on the disk.
+//! The checksums then refuse the new root, and no change overwrites what the
+//! older one uses. Failed writes poison this mount until recovery, including
+//! indeterminate flush failures.
 use super::{
     Basic, Kind,
     storage::{
-        Block, Error, READ_GROUP_PAGES, ReplacementSource, SECTOR, STREAM_PAGE, StreamError,
-        read_old_extent, stream_replacement,
+        Block, Error, READ_GROUP_PAGES, ReplacementSource, SECTOR, STREAM_PAGE, read_old_extent,
     },
 };
 /// The shared I/O staging buffer, and the largest transfer that uses it.
@@ -57,9 +59,38 @@ pub struct Record {
     bank: usize,
     checksum: u32,
 }
+/// One bit for each page of an extent.
+type Pages = [u64; (LARGEST.file_bytes / STREAM_PAGE).div_ceil(64)];
+/// The memory of a mounted volume, too large for a stack.
+pub struct Banks<const ROOT_BYTES: usize, const FILES: usize> {
+    roots: [[u8; ROOT_BYTES]; 2],
+    equal: [Pages; FILES],
+}
+impl<const ROOT_BYTES: usize, const FILES: usize> Banks<ROOT_BYTES, FILES> {
+    pub const fn new() -> Self {
+        Self {
+            roots: [[0; ROOT_BYTES]; 2],
+            equal: [[0; _]; FILES],
+        }
+    }
+}
+/// The value passes through a stack on its way to the heap.
+#[cfg(test)]
+pub(super) fn boxed_banks<const ROOT_BYTES: usize, const FILES: usize>()
+-> test_std::boxed::Box<Banks<ROOT_BYTES, FILES>> {
+    let build = || test_std::boxed::Box::new(Banks::new());
+    let thread = test_std::thread::Builder::new().stack_size(16 << 20);
+    thread.spawn(build).unwrap().join().unwrap()
+}
+#[cfg(test)]
+extern crate std as test_std;
 pub struct Store<'a, D> {
     device: D,
     roots: [&'a mut [u8]; 2],
+    // Pages known to have the same bytes in both extents of a record. This
+    // describes the disk, whichever extent the roots select. A new mount
+    // knows none.
+    equal: &'a mut [Pages],
     // Differences between the two roots on disk, independent of any
     // uncommitted changes to the staging buffer.
     different: [u64; (MAX_ROOT_BYTES / SECTOR).div_ceil(64)],
@@ -116,6 +147,40 @@ fn update(mut crc: u32, bytes: &[u8]) -> u32 {
 }
 pub fn checksum(bytes: &[u8]) -> u32 {
     !update(u32::MAX, bytes)
+}
+/// Product of two polynomials modulo that of CRC-32. As in the checksum,
+/// the highest bit is the coefficient of x^0.
+const fn multiply(a: u32, mut b: u32) -> u32 {
+    let mut product = 0;
+    let mut term = 1 << 31;
+    while term != 0 {
+        if a & term != 0 {
+            product ^= b;
+        }
+        b = (b >> 1) ^ (0xedb88320 & 0u32.wrapping_sub(b & 1));
+        term >>= 1;
+    }
+    product
+}
+/// x^(8 * bytes): what appending this many zero bytes multiplies by.
+const fn zeros(mut bytes: usize) -> u32 {
+    let mut product = 1 << 31;
+    let mut square = 1 << 23;
+    while bytes != 0 {
+        if bytes & 1 != 0 {
+            product = multiply(product, square);
+        }
+        square = multiply(square, square);
+        bytes >>= 1;
+    }
+    product
+}
+/// The checksum of two parts in sequence, from those of the parts. `bytes`
+/// is the length of the second.
+fn join(first: u32, second: u32, bytes: usize) -> u32 {
+    const PAGE: u32 = zeros(STREAM_PAGE);
+    let shift = if bytes == STREAM_PAGE { PAGE } else { zeros(bytes) };
+    multiply(first, shift) ^ second
 }
 fn header(layout: Layout, output: &mut [u8]) {
     output[..8].copy_from_slice(MAGIC);
@@ -284,68 +349,18 @@ fn put_record(root: &mut [u8], slot: usize, rec: &Record) {
 }
 // Mounting reads all retained data. Match the cache's largest group.
 const WINDOW: usize = READ_GROUP_PAGES * STREAM_PAGE;
-/// The device while it replaces the extent that the active root does not
-/// use. That extent often holds the previous version of the same file.
-/// Write only the pages that differ, so repeated appends to a large file
-/// do not write its beginning each time.
-struct Shadow<'a, D>(&'a mut D);
-impl<D: Block> Block for Shadow<'_, D> {
-    fn sectors(&self) -> u64 {
-        self.0.sectors()
-    }
-    fn read(&mut self, sector: u64, output: &mut [u8; SECTOR]) -> Result<(), Error> {
-        self.0.read(sector, output)
-    }
-    fn write(&mut self, sector: u64, input: &[u8; SECTOR]) -> Result<(), Error> {
-        self.0.write(sector, input)
-    }
-    fn read_sectors(&mut self, sector: u64, output: &mut [u8]) -> Result<(), Error> {
-        self.0.read_sectors(sector, output)
-    }
-    fn write_sectors(&mut self, sector: u64, input: &[u8]) -> Result<(), Error> {
-        let mut window = [0; WINDOW];
-        for (i, input) in input.chunks(WINDOW).enumerate() {
-            let sector = sector + (i * WINDOW / SECTOR) as u64;
-            let stored = &mut window[..input.len()];
-            if self.0.read_sectors(sector, stored).is_err() {
-                self.0.write_sectors(sector, input)?;
-                continue;
-            }
-            let mut at = 0;
-            while at < input.len() {
-                let start = at;
-                while at < input.len() {
-                    let page = at..input.len().min(at + STREAM_PAGE);
-                    if input[page.clone()] == stored[page.clone()] {
-                        break;
-                    }
-                    at = page.end;
-                }
-                if start != at {
-                    self.0
-                        .write_sectors(sector + (start / SECTOR) as u64, &input[start..at])?;
-                } else {
-                    at = input.len().min(at + STREAM_PAGE);
-                }
-            }
-        }
-        Ok(())
-    }
-    fn replacement_pages(&self) -> usize {
-        self.0.replacement_pages()
-    }
-    fn flush(&mut self) -> Result<(), Error> {
-        self.0.flush()
-    }
-}
 impl<'a, D: Block> Store<'a, D> {
-    pub fn mount<const N: usize>(mut device: D, roots: &'a mut [[u8; N]; 2]) -> Result<Self, Error> {
+    pub fn mount<const N: usize, const FILES: usize>(
+        mut device: D,
+        banks: &'a mut Banks<N, FILES>,
+    ) -> Result<Self, Error> {
         let layout = geometry(device.sectors()).ok_or(Error::Unsupported)?;
         let bytes = layout.root_bytes();
-        if N < bytes {
+        if N < bytes || FILES < layout.files {
             return Err(Error::Range);
         }
-        let [a, b] = roots;
+        banks.equal.as_flattened_mut().fill(0);
+        let [a, b] = &mut banks.roots;
         let mut roots = [&mut a[..bytes], &mut b[..bytes]];
         for (bank, root) in roots.iter_mut().enumerate() {
             device.read_sectors((bank * bytes / SECTOR) as u64, root)?;
@@ -359,6 +374,7 @@ impl<'a, D: Block> Store<'a, D> {
         let mut mounted = Self {
             device,
             roots,
+            equal: &mut banks.equal,
             different,
             layout,
             active: 0,
@@ -559,18 +575,31 @@ impl<'a, D: Block> Store<'a, D> {
             .ok_or(Error::Full)?;
         self.roots[next][16..24].copy_from_slice(&sequence.to_le_bytes());
         let bytes = self.roots[next].len();
-        let crc = checksum(&self.roots[next][..bytes - 4]);
-        self.roots[next][bytes - 4..].copy_from_slice(&crc.to_le_bytes());
+        let (a, b) = self.roots.split_at_mut(1);
+        let (old, new) = if next == 0 { (&*b[0], &mut *a[0]) } else { (&*a[0], &mut *b[0]) };
+        let mut crc = u32_at(old, bytes - 4);
         self.poisoned = true;
-        for (i, chunk) in self.roots[next].chunks_exact(SECTOR).enumerate() {
+        for (i, chunk) in new.chunks_exact_mut(SECTOR).enumerate() {
+            let old = &old[i * SECTOR..][..SECTOR];
+            // The table is large and few sectors change. Each one moves the
+            // checksum by its own difference and the bytes that follow it.
+            let after = bytes - 4 - i * SECTOR;
+            let covered = after.min(SECTOR);
+            if chunk[..covered] != old[..covered] {
+                let moved = checksum(&chunk[..covered]) ^ checksum(&old[..covered]);
+                crc ^= multiply(moved, zeros(after - covered));
+            }
+            if after < SECTOR {
+                chunk[covered..].copy_from_slice(&crc.to_le_bytes());
+            }
             // The inactive bank may be a generation behind, or invalid at
             // mount. Skip only sectors known equal across all three images.
-            let changed = chunk != &self.roots[self.active][i * SECTOR..(i + 1) * SECTOR];
+            let changed = chunk != old;
             let mask = 1u64 << (i % 64);
             let word = &mut self.different[i / 64];
             if changed || *word & mask != 0 {
                 self.device
-                    .write((next * bytes / SECTOR + i) as u64, chunk.try_into().unwrap())?;
+                    .write((next * bytes / SECTOR + i) as u64, (&*chunk).try_into().unwrap())?;
             }
             *word = (*word & !mask) | if changed { mask } else { 0 };
         }
@@ -659,24 +688,55 @@ impl<'a, D: Block> Store<'a, D> {
         rec.length = length;
         rec.basic = basic;
         let base = self.layout.data_sector(slot, rec.bank);
-        let mut crc = u32::MAX;
-        match stream_replacement(
-            &mut Shadow(&mut self.device),
-            length,
-            length.div_ceil(SECTOR),
-            |device, offset, out| read_old_extent(device, old, old_length, offset, out),
-            |index| Ok(base + index as u64),
-            source,
-            |bytes| crc = update(crc, bytes),
-        ) {
-            Ok(()) => {}
-            Err(StreamError::Source(error)) => return Err(error),
-            Err(StreamError::Device(error)) => {
-                self.poisoned = true;
-                return Err(error);
+        let equal = &mut self.equal[slot];
+        rec.checksum = checksum(&[]);
+        let mut window = [0; WINDOW];
+        for first in (0..length).step_by(WINDOW) {
+            let pages = (length - first).min(WINDOW).div_ceil(STREAM_PAGE);
+            let mut kept = [None; READ_GROUP_PAGES];
+            for (i, kept) in kept[..pages].iter_mut().enumerate() {
+                *kept = source.unchanged(first + i * STREAM_PAGE);
+            }
+            let held = |equal: &Pages, i: usize| {
+                let page = first / STREAM_PAGE + i;
+                kept[i].filter(|_| equal[page / 64] & 1 << (page % 64) != 0)
+            };
+            let mut at = 0;
+            while at < pages {
+                let offset = first + at * STREAM_PAGE;
+                if let Some(stamp) = held(equal, at) {
+                    let bytes = (length - offset).min(STREAM_PAGE);
+                    rec.checksum = join(rec.checksum, stamp, bytes);
+                    at += 1;
+                    continue;
+                }
+                let start = at;
+                while at < pages && held(equal, at).is_none() {
+                    at += 1;
+                }
+                let bytes = (length - offset).min((at - start) * STREAM_PAGE);
+                let output = &mut window[..bytes.next_multiple_of(SECTOR)];
+                output[bytes..].fill(0);
+                source.fill_window(offset, &mut output[..bytes], &mut |at, out| {
+                    read_old_extent(&mut self.device, old, old_length, at, out)
+                })?;
+                for page in output[..bytes].chunks(STREAM_PAGE) {
+                    rec.checksum = join(rec.checksum, checksum(page), page.len());
+                }
+                // Kept pages now match the old extent, changed ones do not.
+                // This holds even if the change is abandoned later.
+                for (i, kept) in kept[..at].iter().enumerate().skip(start) {
+                    let page = first / STREAM_PAGE + i;
+                    equal[page / 64] &= !(1 << (page % 64));
+                    equal[page / 64] |= u64::from(kept.is_some()) << (page % 64);
+                }
+                let sector = base + (offset / SECTOR) as u64;
+                if let Err(error) = self.device.write_sectors(sector, output) {
+                    self.poisoned = true;
+                    return Err(error);
+                }
             }
         }
-        rec.checksum = !crc;
         put_record(&mut self.roots[next], slot, &rec);
         self.commit(next)
     }
@@ -879,6 +939,7 @@ mod tests {
         sectors: u64,
         stable: BTreeMap<u64, [u8; SECTOR]>,
         pending: BTreeMap<u64, [u8; SECTOR]>,
+        reads: usize,
         writes: usize,
         fail: Option<usize>,
         flushes: usize,
@@ -907,6 +968,12 @@ mod tests {
             }
             disk
         }
+        /// Keep the unflushed writes that `reached` selects, in any order.
+        fn partial_loss(mut self, mut reached: impl FnMut() -> bool) -> Self {
+            let pending = core::mem::take(&mut self.pending);
+            self.stable.extend(pending.into_iter().filter(|_| reached()));
+            self.power_loss(false)
+        }
         fn power_loss(mut self, persist_pending: bool) -> Self {
             if persist_pending {
                 self.stable.append(&mut self.pending);
@@ -923,6 +990,7 @@ mod tests {
             self.sectors
         }
         fn read(&mut self, sector: u64, out: &mut [u8; SECTOR]) -> Result<(), Error> {
+            self.reads += 1;
             *out = self
                 .pending
                 .get(&sector)
@@ -932,9 +1000,6 @@ mod tests {
             Ok(())
         }
         fn write(&mut self, sector: u64, input: &[u8; SECTOR]) -> Result<(), Error> {
-            if sector < 256 && self.pending.range(256..).next().is_some() {
-                return Err(Error::Device);
-            }
             if self.fail == Some(self.writes) {
                 return Err(Error::Device);
             }
@@ -959,8 +1024,48 @@ mod tests {
             attributes: 32,
         }
     }
-    fn large_roots() -> Box<[[u8; MAX_ROOT_BYTES]; 2]> {
-        std::vec![[0; MAX_ROOT_BYTES]; 2].try_into().unwrap()
+    fn small_banks() -> Box<Banks<ROOT_BYTES, { INSTALL.files }>> {
+        boxed_banks()
+    }
+    fn large_banks() -> Box<Banks<MAX_ROOT_BYTES, MAX_FILES>> {
+        boxed_banks()
+    }
+    /// Turns `old` into `new`, and knows which pages stay the same.
+    struct Edited<'a> {
+        old: &'a [u8],
+        new: &'a [u8],
+        fail_at: Option<usize>,
+    }
+    impl ReplacementSource for Edited<'_> {
+        fn unchanged(&mut self, offset: usize) -> Option<u32> {
+            let page = |bytes: &[u8]| {
+                let end = bytes.len().min(offset + STREAM_PAGE);
+                bytes.get(offset..end).map(checksum).map(|sum| (sum, end))
+            };
+            let kept = page(self.new).filter(|&new| page(self.old) == Some(new));
+            kept.map(|(sum, _)| sum)
+        }
+        fn fill(
+            &mut self,
+            offset: usize,
+            output: &mut [u8],
+            old: &mut dyn FnMut(usize, &mut [u8]) -> Result<(), Error>,
+        ) -> Result<(), Error> {
+            if self.fail_at.is_some_and(|at| at <= offset) {
+                return Err(Error::Missing);
+            }
+            let end = offset + output.len();
+            if self.unchanged(offset).is_some() {
+                old(offset, output)?;
+                assert!(output == &self.new[offset..end]);
+            }
+            output.copy_from_slice(&self.new[offset..end]);
+            Ok(())
+        }
+    }
+    fn edit(fs: &mut Store<'_, Disk>, id: u64, old: &[u8], new: &[u8]) -> Result<(), Error> {
+        let mut source = Edited { old, new, fail_at: None };
+        fs.replace_from(id, new.len(), basic(), &mut source)
     }
     #[test]
     fn device_length_alone_selects_a_layout() {
@@ -971,7 +1076,7 @@ mod tests {
         }
         assert_eq!(LARGEST.root_bytes(), 1_376_256);
         // A root copied from another layout does not match its device.
-        let mut roots = large_roots();
+        let mut roots = large_banks();
         for layout in LAYOUTS {
             for other in LAYOUTS {
                 let mut disk = Disk::with_layout(other);
@@ -988,7 +1093,7 @@ mod tests {
 
     #[test]
     fn quick_format_mounts_an_empty_volume_of_every_layout() {
-        let mut roots = large_roots();
+        let mut roots = large_banks();
         for layout in LAYOUTS {
             let format = EmptyRoots::new(layout);
             let mut disk = Disk { sectors: layout.sectors(), ..Disk::default() };
@@ -1009,7 +1114,7 @@ mod tests {
 
     #[test]
     fn enlarged_volume_recovers_the_last_slot() {
-        let mut roots = Box::new([[0; ROOT_BYTES]; 2]);
+        let mut roots = small_banks();
         let mut store = Store::mount(Disk::with_layout(INSTALL), &mut roots).unwrap();
         let mut path = PATH;
         for i in 0..INSTALL.files {
@@ -1028,8 +1133,8 @@ mod tests {
 
     #[test]
     fn large_volumes_round_trip_the_last_extent_and_recover_the_older_root() {
-        let mut small = Box::new([[0; ROOT_BYTES]; 2]);
-        let mut roots = large_roots();
+        let mut small = small_banks();
+        let mut roots = large_banks();
         for layout in [LARGE, LARGEST] {
             assert!(matches!(
                 Store::mount(Disk::with_layout(layout), &mut small),
@@ -1071,19 +1176,22 @@ mod tests {
 
     #[test]
     fn appends_and_edits_write_only_pages_that_the_shadow_extent_lacks() {
-        let mut roots = Box::new([[0; ROOT_BYTES]; 2]);
+        let mut roots = small_banks();
         let mut fs = Store::mount(Disk::empty(), &mut roots).unwrap();
         let id = fs.create(&PATH, Kind::File, basic()).unwrap();
         let mut contents = std::vec::Vec::new();
         let mut written = std::vec::Vec::new();
         for step in 0..40u8 {
+            let old = contents.clone();
             contents.extend_from_slice(&[step + 1; 5000]);
             if step == 30 {
                 contents[WINDOW + 3] ^= 0xff;
             }
-            let before = fs.device.writes;
-            fs.replace_data(id, &contents, basic()).unwrap();
-            written.push(fs.device.writes - before);
+            let before = (fs.device.writes, fs.device.reads);
+            edit(&mut fs, id, &old, &contents).unwrap();
+            written.push(fs.device.writes - before.0);
+            // At most the pages that only the last change touched.
+            assert!(fs.device.reads - before.1 <= 3 * STREAM_PAGE / SECTOR);
             let mut read = std::vec![0; contents.len()];
             assert_eq!(fs.load(id, &mut read), Ok(contents.len()));
             assert!(read == contents);
@@ -1100,8 +1208,158 @@ mod tests {
     }
 
     #[test]
+    fn a_change_that_keeps_every_page_transfers_no_data() {
+        let mut roots = small_banks();
+        let mut fs = Store::mount(Disk::empty(), &mut roots).unwrap();
+        let id = fs.create(&PATH, Kind::File, basic()).unwrap();
+        // The first change writes one extent and the next one the other.
+        let data = std::vec![0x5a; 8 * WINDOW + 700];
+        edit(&mut fs, id, &[], &data).unwrap();
+        edit(&mut fs, id, &data, &data).unwrap();
+        for bank in [0, 1] {
+            assert_eq!(fs.entry(0).unwrap().unwrap().bank, bank);
+            let before = (fs.device.reads, fs.device.writes, fs.device.flushes);
+            edit(&mut fs, id, &data, &data).unwrap();
+            // The root's header, which shares a sector with the record, and
+            // its checksum, in one flush.
+            let after = (fs.device.reads, fs.device.writes, fs.device.flushes);
+            assert_eq!(after, (before.0, before.1 + 2, before.2 + 1));
+        }
+        let disk = fs.into_device().power_loss(false);
+        let mut fs = Store::mount(disk, &mut roots).unwrap();
+        let mut read = std::vec![0; data.len()];
+        assert_eq!(fs.load(id, &mut read), Ok(data.len()));
+        assert!(read == data);
+    }
+
+    #[test]
+    fn a_change_is_whole_or_absent_whichever_writes_reached_the_disk() {
+        let mut roots = small_banks();
+        let mut fs = Store::mount(Disk::empty(), &mut roots).unwrap();
+        let id = fs.create(&PATH, Kind::File, basic()).unwrap();
+        let mut seed = 7u32;
+        let mut random = |limit: usize| {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 8) as usize % limit
+        };
+        let mut old = std::vec::Vec::new();
+        let mut seen = [0; 2];
+        for step in 0..2000 {
+            let mut new = old.clone();
+            new.resize(1 + random(2 * WINDOW), step as u8);
+            let at = random(new.len());
+            new[at] ^= 0x10;
+            // Sometimes an abandoned change leaves unflushed pages behind.
+            if random(4) == 0 {
+                let mut source = Edited { old: &old, new: &new, fail_at: Some(random(new.len())) };
+                let _ = fs.replace_from(id, new.len(), basic(), &mut source).inspect(|()| old = new.clone());
+            }
+            if random(3) != 0 {
+                edit(&mut fs, id, &old, &new).unwrap();
+                old = new;
+                continue;
+            }
+            // The flush never returns: data and root are both in flight.
+            fs.device.fail_flush = Some(fs.device.flushes);
+            assert_eq!(edit(&mut fs, id, &old, &new), Err(Error::Device));
+            let odds = random(20);
+            let disk = fs.into_device().partial_loss(|| random(20) >= odds);
+            fs = Store::mount(disk, &mut roots).unwrap();
+            let mut read = std::vec![0; new.len().max(old.len())];
+            let length = fs.load(id, &mut read).unwrap();
+            let is_new = read[..length] == new;
+            assert!(is_new || read[..length] == old, "step {step}");
+            seen[usize::from(is_new)] += 1;
+            if is_new {
+                old = new;
+            }
+        }
+        assert!(seen.iter().all(|&count| count > 20), "{seen:?}");
+    }
+
+    #[test]
+    fn joined_checksums_match_that_of_the_whole() {
+        let data: [u8; 3 * STREAM_PAGE] = core::array::from_fn(|i| (i * 7 ^ i >> 5) as u8);
+        for split in [0, 1, 511, STREAM_PAGE, STREAM_PAGE + 9] {
+            for bytes in [0, 1, 2, 255, 4095, STREAM_PAGE, STREAM_PAGE + 1, 7777] {
+                let (first, second) = data[..split + bytes].split_at(split);
+                let joined = join(checksum(first), checksum(second), bytes);
+                assert_eq!(joined, checksum(&data[..split + bytes]), "{split} {bytes}");
+            }
+        }
+    }
+
+    #[test]
+    fn random_edits_survive_abandoned_changes_and_power_loss() {
+        let mut roots = small_banks();
+        let mut fs = Store::mount(Disk::empty(), &mut roots).unwrap();
+        let other = deados_abi::ascii_wide::<20>("\\Device\\BootVolume\\b");
+        let mut ids = [PATH, other].map(|name| fs.create(&name, Kind::File, basic()).unwrap());
+        let mut files = [std::vec::Vec::new(), std::vec::Vec::new()];
+        let mut seed = 1u32;
+        let mut random = |limit: usize| {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 8) as usize % limit
+        };
+        for step in 0..1500 {
+            let file = random(2);
+            let old = files[file].clone();
+            let mut new = old.clone();
+            match random(8) {
+                0 => new.resize(random(3 * WINDOW), step as u8),
+                1 => new.truncate(random(new.len() + 1)),
+                2 => new.extend_from_slice(&std::vec![step as u8; random(6000)]),
+                3 => {}
+                _ if !new.is_empty() => {
+                    let at = random(new.len());
+                    let end = new.len().min(at + 1 + random(3000));
+                    new[at..end].fill(step as u8);
+                }
+                _ => {}
+            }
+            let mut source = Edited { old: &old, new: &new, fail_at: None };
+            match random(12) {
+                0 => {
+                    source.fail_at = Some(random(new.len() + 1));
+                    let result = fs.replace_from(ids[file], new.len(), basic(), &mut source);
+                    if result.is_ok() {
+                        files[file] = new;
+                    } else {
+                        assert_eq!(result, Err(Error::Missing));
+                    }
+                }
+                1 => {
+                    ids[file] = fs.supersede(ids[file], basic()).unwrap();
+                    files[file].clear();
+                }
+                2 => {
+                    // The replacement takes the other file's name, not its slot.
+                    fs.replace_file(ids[1 - file], ids[file], None, None).unwrap();
+                    files[file].clear();
+                    ids[file] = fs.create(&if file == 0 { other } else { PATH }, Kind::File, basic())
+                        .or_else(|_| fs.create(&if file == 0 { PATH } else { other }, Kind::File, basic()))
+                        .unwrap();
+                }
+                3 => {
+                    let disk = fs.into_device().power_loss(false);
+                    fs = Store::mount(disk, &mut roots).unwrap();
+                }
+                _ => {
+                    fs.replace_from(ids[file], new.len(), basic(), &mut source).unwrap();
+                    files[file] = new;
+                }
+            }
+            for (id, expected) in ids.into_iter().zip(&files) {
+                let mut read = std::vec![0; expected.len()];
+                assert_eq!(fs.load(id, &mut read), Ok(expected.len()), "step {step}");
+                assert!(&read == expected, "step {step}");
+            }
+        }
+    }
+
+    #[test]
     fn roots_with_repeated_names_or_identities_are_refused() {
-        let mut roots = Box::new([[0; ROOT_BYTES]; 2]);
+        let mut roots = small_banks();
         for (name, same_id, valid) in [("A", false, false), ("b", true, false), ("b", false, true)] {
             let mut fs = Store::mount(Disk::empty(), &mut roots).unwrap();
             fs.create(&PATH, Kind::File, basic()).unwrap();
@@ -1126,7 +1384,7 @@ mod tests {
 
     #[test]
     fn data_retained_by_both_roots_is_checked_and_checked_again_when_loaded() {
-        let mut roots = Box::new([[0; ROOT_BYTES]; 2]);
+        let mut roots = small_banks();
         let mut fs = Store::mount(Disk::empty(), &mut roots).unwrap();
         let id = fs.create(&PATH, Kind::File, basic()).unwrap();
         fs.replace_data(id, &[7; WINDOW + 5], basic()).unwrap();
@@ -1149,7 +1407,7 @@ mod tests {
 
     #[test]
     fn root_writes_cover_both_generations_after_an_abandoned_edit() {
-        let mut roots = Box::new([[0; ROOT_BYTES]; 2]);
+        let mut roots = small_banks();
         let mut disk = Disk::empty();
         // Even a corrupt, unused sector of the inactive bank needs repair.
         disk.stable.insert(150, [0xff; SECTOR]);
@@ -1175,7 +1433,7 @@ mod tests {
 
     #[test]
     fn available_slots_follow_creation_and_deletion() {
-        let mut roots = Box::new([[0; ROOT_BYTES]; 2]);
+        let mut roots = small_banks();
         let mut store = Store::mount(Disk::empty(), &mut roots).unwrap();
         assert_eq!(store.free_slots(), Ok(SMALL.files));
         let id = store.create(&PATH, Kind::File, basic()).unwrap();
@@ -1186,7 +1444,7 @@ mod tests {
     #[test]
     fn streamed_candidate_refusal_leaves_old_root_and_retry_commits_ranges() {
         use crate::io::storage::test_source::Patch;
-        let mut roots = Box::new([[0; ROOT_BYTES]; 2]);
+        let mut roots = small_banks();
         let mut fs = Store::mount(Disk::empty(), &mut roots).unwrap();
         let id = fs.create(&PATH, Kind::File, basic()).unwrap();
         let old = [0x39; 8195];
@@ -1217,7 +1475,7 @@ mod tests {
     }
     #[test]
     fn directory_rename_publishes_all_descendants_and_keeps_file_metadata() {
-        let mut roots = Box::new([[0; ROOT_BYTES]; 2]);
+        let mut roots = small_banks();
         let mut fs = Store::mount(Disk::empty(), &mut roots).unwrap();
         let dir = fs.create(&PATH, Kind::Directory, basic()).unwrap();
         let child = deados_abi::ascii_wide::<22>("\\Device\\BootVolume\\A\\x");
@@ -1255,7 +1513,7 @@ mod tests {
     }
     #[test]
     fn committed_names_data_and_removal_survive_new_mounts() {
-        let mut roots = Box::new([[0; ROOT_BYTES]; 2]);
+        let mut roots = small_banks();
         let mut fs = Store::mount(Disk::empty(), &mut roots).unwrap();
         let id = fs.create(&PATH, Kind::File, basic()).unwrap();
         let bytes = [73; 1537];
@@ -1277,7 +1535,7 @@ mod tests {
     }
     #[test]
     fn range_reads_follow_current_bank_and_clip_at_eof() {
-        let mut roots = Box::new([[0; ROOT_BYTES]; 2]);
+        let mut roots = small_banks();
         let mut fs = Store::mount(Disk::empty(), &mut roots).unwrap();
         let id = fs.create(&PATH, Kind::File, basic()).unwrap();
         let data: [u8; 8195] = core::array::from_fn(|i| (i % 251) as u8);
@@ -1301,7 +1559,7 @@ mod tests {
     }
     #[test]
     fn torn_root_refuses_more_writes_and_recovers_the_previous_committed_file() {
-        let mut roots = Box::new([[0; ROOT_BYTES]; 2]);
+        let mut roots = small_banks();
         let mut fs = Store::mount(Disk::empty(), &mut roots).unwrap();
         let id = fs.create(&PATH, Kind::File, basic()).unwrap();
         fs.replace_data(id, b"old", basic()).unwrap();
@@ -1320,7 +1578,7 @@ mod tests {
     }
     #[test]
     fn checked_extent_recovery_does_not_reset_corrupt_media_to_an_empty_volume() {
-        let mut roots = Box::new([[0; ROOT_BYTES]; 2]);
+        let mut roots = small_banks();
         let mut fs = Store::mount(Disk::empty(), &mut roots).unwrap();
         let id = fs.create(&PATH, Kind::File, basic()).unwrap();
         fs.replace_data(id, b"first", basic()).unwrap();
@@ -1342,19 +1600,19 @@ mod tests {
     }
     #[test]
     fn failed_flushes_refuse_mutation_until_the_indeterminate_commit_is_remounted() {
-        for fail_root_flush in [false, true] {
-            let mut roots = Box::new([[0; ROOT_BYTES]; 2]);
+        for persisted in [false, true] {
+            let mut roots = small_banks();
             let mut fs = Store::mount(Disk::empty(), &mut roots).unwrap();
             let id = fs.create(&PATH, Kind::File, basic()).unwrap();
             fs.replace_data(id, b"old", basic()).unwrap();
-            fs.device.fail_flush = Some(fs.device.flushes + usize::from(fail_root_flush));
+            fs.device.fail_flush = Some(fs.device.flushes);
             assert_eq!(fs.replace_data(id, b"new", basic()), Err(Error::Device));
             assert_eq!(fs.flush(), Err(Error::Poisoned));
-            let disk = fs.into_device().power_loss(true);
+            let disk = fs.into_device().power_loss(persisted);
             let mut fs = Store::mount(disk, &mut roots).unwrap();
             let mut bytes = [0; 3];
             assert_eq!(fs.load(id, &mut bytes), Ok(3));
-            assert_eq!(&bytes, if fail_root_flush { b"new" } else { b"old" });
+            assert_eq!(&bytes, if persisted { b"new" } else { b"old" });
         }
     }
     #[test]
@@ -1362,7 +1620,7 @@ mod tests {
         let destination = PATH;
         let source = deados_abi::ascii_wide::<20>("\\Device\\BootVolume\\b");
         let backup = deados_abi::ascii_wide::<20>("\\Device\\BootVolume\\c");
-        let mut roots = Box::new([[0; ROOT_BYTES]; 2]);
+        let mut roots = small_banks();
         let mut fs = Store::mount(Disk::empty(), &mut roots).unwrap();
         let old = fs.create(&destination, Kind::File, basic()).unwrap();
         fs.replace_data(old, b"old", basic()).unwrap();
@@ -1407,7 +1665,7 @@ mod tests {
     }
     #[test]
     fn supersede_replaces_identity_and_eof_in_one_recoverable_root() {
-        let mut roots = Box::new([[0; ROOT_BYTES]; 2]);
+        let mut roots = small_banks();
         let mut fs = Store::mount(Disk::empty(), &mut roots).unwrap();
         let old = fs.create(&PATH, Kind::File, basic()).unwrap();
         fs.replace_data(old, b"before", basic()).unwrap();

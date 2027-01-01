@@ -52,7 +52,10 @@ const _: () = assert!(offset_of!(Dma, table) % 4096 == 0);
 pub(crate) struct Engine {
     controller: Controller,
     dma: DmaBuffer<Dma>,
+    /// The direction bit in the command register.
     direction: u8,
+    /// Written back with each change of the status register.
+    drives: u8,
 }
 impl Engine {
     /// SAFETY: the caller owns the primary channel, no transfer is live and
@@ -66,6 +69,8 @@ impl Engine {
             controller,
             dma: pool.allocate::<Dma>(memory, 32)?,
             direction: 0,
+            // SAFETY: a status read has no side effects.
+            drives: unsafe { in8(controller.port + STATUS) } & protocol::DRIVES,
         };
         // Firmware may have left a transfer behind.
         engine.stop();
@@ -82,7 +87,7 @@ impl Engine {
     }
     fn stop(&self) {
         // SAFETY: this engine exclusively owns the bus-master registers.
-        unsafe { out8(self.controller.port + COMMAND, 0) };
+        unsafe { out8(self.controller.port + COMMAND, self.direction) };
     }
     /// The buffer of `DATA_BYTES`. No transfer is live between calls.
     pub(crate) fn data(&mut self) -> *mut u8 {
@@ -95,16 +100,18 @@ impl Engine {
         }
         let base = self.dma.bus_address();
         let table = protocol::descriptors(base, bytes).ok_or(Error::Range)?;
-        self.direction = if to_memory { TO_MEMORY } else { 0 };
+        let direction = if to_memory { TO_MEMORY } else { 0 };
         let port = self.controller.port;
         // SAFETY: the pinned table and the registers belong to this engine,
         // and the engine is stopped.
         unsafe {
             (&raw mut (*self.dma.as_ptr()).table).write_volatile(table);
             out32(port + TABLE, (base + offset_of!(Dma, table) as u64) as u32);
-            out8(port + COMMAND, self.direction);
-            let drives = in8(port + STATUS) & protocol::DRIVES;
-            out8(port + STATUS, drives | protocol::CLEAR);
+            if direction != self.direction {
+                self.direction = direction;
+                out8(port + COMMAND, direction);
+            }
+            out8(port + STATUS, self.drives | protocol::CLEAR);
         }
         Ok(())
     }
