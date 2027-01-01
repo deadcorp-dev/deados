@@ -145,6 +145,10 @@ impl Ethernet {
         self.link
     }
 
+    pub(crate) fn ready(&mut self) -> bool {
+        self.link && self.access(|p, _| Ok(p.pipes.writable())).unwrap_or(false)
+    }
+
     pub(crate) fn transmit(&mut self, frame: &[u8]) -> bool {
         if self.link
             && self

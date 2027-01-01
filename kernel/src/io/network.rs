@@ -3,9 +3,12 @@
 use crate::drivers::{
     ehci::Ethernet, intel_gigabit::IntelGigabit, rtl8139::Rtl8139, serial::Serial,
 };
-use core::fmt::Write;
+use core::{
+    fmt::Write,
+    sync::atomic::{AtomicBool, Ordering},
+};
 use deados_kernel::drivers::wlan::ipv4::Interface;
-use deados_kernel::net::{Client, Config, FRAME_BYTES, Gateway};
+use deados_kernel::net::{Buffers, Client, Config, FRAME_BYTES, Gateway, Loan, Rings};
 
 enum Nic {
     Realtek(Rtl8139),
@@ -62,6 +65,10 @@ impl Nic {
     fn link(&self) -> bool {
         dispatch!(self, link)
     }
+    /// Whether `transmit` has a free slot. A lost TCP segment costs a second.
+    fn ready(&mut self) -> bool {
+        dispatch!(self, ready)
+    }
     fn transmit(&mut self, frame: &[u8]) -> bool {
         dispatch!(self, transmit, frame)
     }
@@ -81,6 +88,21 @@ pub(crate) struct Network {
     last_config: Option<(Config, u64)>,
     last_gateway: Gateway,
     initialized: bool,
+}
+// The most frames to receive, and to send, in one pump.
+const FRAMES: usize = 16;
+
+/// Stream storage for a started adapter.
+fn lend() -> Option<Loan> {
+    static mut STREAMS: [Buffers; deados_abi::NETWORK_LIMIT] =
+        [const { [const { Rings::EMPTY }; deados_abi::TCP_ADAPTER_LIMIT] }; deados_abi::NETWORK_LIMIT];
+    static TAKEN: [AtomicBool; deados_abi::NETWORK_LIMIT] =
+        [const { AtomicBool::new(false) }; deados_abi::NETWORK_LIMIT];
+    let index = TAKEN.iter().position(|taken| !taken.swap(true, Ordering::Acquire))?;
+    // SAFETY: the flag gives this entry to one loan at a time, and the loan
+    // clears it only when its reference ends.
+    let buffers = unsafe { &mut *(&raw mut STREAMS[index]) };
+    Some(Loan::new(buffers, &TAKEN[index]))
 }
 // Milliseconds between link status reads.
 const LINK_PERIOD: u64 = 50;
@@ -142,7 +164,7 @@ impl Network {
             mac[4],
             mac[5]
         );
-        let ip = match linked_at {
+        let mut ip = match linked_at {
             Some(now) => Interface::new(mac, now),
             None => Interface::with_client(
                 Client::new(
@@ -152,6 +174,9 @@ impl Network {
                 0,
             ),
         };
+        if let Some(loan) = lend() {
+            ip.client.lend(loan);
+        }
         Self {
             nic,
             ip,
@@ -170,8 +195,7 @@ impl Network {
         }
         if !self.initialized {
             // Time and the firmware MAC distinguish successive boot requests.
-            self.ip.client = Client::new(
-                self.nic.mac(),
+            self.ip.client.reseed(
                 seed as u32
                     ^ (seed >> 32) as u32
                     ^ u32::from_be_bytes(self.nic.mac()[2..6].try_into().unwrap()),
@@ -199,18 +223,25 @@ impl Network {
         self.ip.client.set_link(now, self.link);
         let mut output = [0; FRAME_BYTES];
         let mut input = [0; FRAME_BYTES];
-        if let Some(length) = self.ip.client.poll(now, &mut output) {
-            self.nic.transmit(&output[..length]);
-        }
-        // Bound each pump to 16 frames so a busy LAN cannot monopolize GUI
-        // and process work. DMA completion is independent of this CPU.
-        for _ in 0..16 {
+        // Bound each pump so a busy LAN cannot monopolize GUI and process
+        // work. DMA completion is independent of this CPU.
+        for _ in 0..FRAMES {
             let Some(length) = self.nic.receive(&mut input)? else {
                 break;
             };
             if let Some(length) = self.ip.client.receive(now, &input[..length], &mut output) {
                 self.nic.transmit(&output[..length]);
             }
+        }
+        // After receiving, so that one acknowledgment covers all frames.
+        for _ in 0..FRAMES {
+            if !self.nic.ready() {
+                break;
+            }
+            let Some(length) = self.ip.client.poll(now, &mut output) else {
+                break;
+            };
+            self.nic.transmit(&output[..length]);
         }
         self.report_changes();
         Ok(())

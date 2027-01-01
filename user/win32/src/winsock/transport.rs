@@ -33,6 +33,7 @@ impl Stream {
         addr: SockAddrIn,
         binding: Option<Self>,
         keepalive: KeepAlive,
+        nodelay: bool,
     ) -> Result<(Self, SockAddrIn)> {
         let mut random = [0; 8];
         if !crate::random::fill(&mut random) {
@@ -43,7 +44,13 @@ impl Stream {
         // Keep all 32 bits of the initial sequence number in the low half.
         let token = binding.map_or(0, |s| u64::from(s.0));
         let local = stream.call(abi::TCP_OPEN, pack(addr), (nonce >> 32) | (token << 32))?;
-        if keepalive.enabled && let Err(error) = stream.set_keepalive(keepalive) {
+        let options = || {
+            if keepalive.enabled {
+                stream.set_keepalive(keepalive)?;
+            }
+            if nodelay { stream.set_nodelay(true) } else { Ok(()) }
+        };
+        if let Err(error) = options() {
             stream.close();
             return Err(error);
         }
@@ -88,6 +95,14 @@ impl Stream {
         if self.1 != abi::TCP_LOOPBACK {
             let timing = u64::from(value.idle_ms) | (u64::from(value.interval_ms) << 32);
             self.call(abi::TCP_KEEPALIVE, if value.enabled { 2 } else { 0 }, timing)?;
+        }
+        Ok(())
+    }
+
+    pub fn set_nodelay(self, on: bool) -> Result<()> {
+        // Loopback queues every send at once.
+        if self.1 != abi::TCP_LOOPBACK {
+            self.call(abi::TCP_NODELAY, u64::from(on), 0)?;
         }
         Ok(())
     }

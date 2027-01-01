@@ -64,7 +64,20 @@ pub(super) fn ipv4(
     protocol: u8,
     payload: &[u8],
 ) -> usize {
-    let total = 20 + payload.len();
+    out[34..34 + payload.len()].copy_from_slice(payload);
+    ipv4_header(out, mac, dst_mac, src, dst, protocol, payload.len())
+}
+/// Complete a frame whose payload is already in place.
+pub(super) fn ipv4_header(
+    out: &mut [u8; FRAME_BYTES],
+    mac: Mac,
+    dst_mac: Mac,
+    src: Ip,
+    dst: Ip,
+    protocol: u8,
+    length: usize,
+) -> usize {
+    let total = 20 + length;
     assert!(14 + total <= FRAME_BYTES);
     ethernet(out, mac, dst_mac, 0x0800);
     let p = &mut out[14..34];
@@ -78,7 +91,6 @@ pub(super) fn ipv4(
     p[16..20].copy_from_slice(&dst);
     let check = checksum(p);
     p[10..12].copy_from_slice(&check.to_be_bytes());
-    out[34..34 + payload.len()].copy_from_slice(payload);
     14 + total
 }
 pub(super) struct Ipv4<'a> {

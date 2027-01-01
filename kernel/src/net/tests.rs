@@ -1,5 +1,6 @@
 //! Deterministic tests of the protocol owner with a local synthetic DHCP/ARP
 //! peer. No external network access is needed by the host library tests.
+extern crate std;
 use super::*;
 const MAC: Mac = [2, 0, 0, 0, 0, 1];
 const SERVER_MAC: Mac = [2, 0, 0, 0, 0, 2];
@@ -184,8 +185,30 @@ fn diagnostics_distinguish_link_discovery_and_matching_replies() {
     assert_eq!(client.diagnostics(), (0, 1, 1));
 }
 
+pub(crate) fn lend(client: &mut Client) {
+    use std::{boxed::Box, vec::Vec};
+    let mut rings = Vec::new();
+    for _ in 0..deados_abi::TCP_ADAPTER_LIMIT {
+        rings.push(Rings::EMPTY);
+    }
+    let Ok(buffers) = <Box<Buffers>>::try_from(rings.into_boxed_slice()) else {
+        unreachable!()
+    };
+    client.lend(Loan::new(Box::leak(buffers), Box::leak(Box::new(true.into()))));
+}
+
+/// Read like the system call does.
+fn recv(c: &mut Client, owner: u32, token: u32, out: &mut [u8], peek: bool) -> Result<usize, u32> {
+    let n = c.peek(owner, token, 0, out)?;
+    if !peek {
+        c.consume(owner, token, n)?;
+    }
+    Ok(n)
+}
+
 fn configured() -> Client {
     let mut client = Client::new(MAC, 3);
+    lend(&mut client);
     client.set_link(0, true);
     client.bind(
         0,
@@ -358,7 +381,7 @@ fn tcp_keepalive_probes_only_idle_streams_and_expires_after_ten_misses() {
     }
     assert_eq!(c.poll(due + 45_670, &mut out), None);
     assert_eq!(c.stream_status(5, 9), Err(10052));
-    assert_eq!(c.recv(5, 9, &mut [0], false), Err(10052));
+    assert_eq!(recv(&mut c, 5, 9, &mut [0], false), Err(10052));
     c.close_stream(due + 45_671, 5, 9).unwrap();
     assert!(!c.port_in_use(local));
     assert_eq!(c.stream_status(5, 9), Err(10057));
@@ -398,33 +421,37 @@ fn active_stream_retransmit_wraparound_peek_and_fin() {
     reply(&mut c, 16, 4, 3, b"reply");
     assert_eq!(c.stream_status(5, 9), Ok((5, false, true)));
     let mut buffer = [0; 8];
-    assert_eq!(c.recv(5, 9, &mut buffer, true), Ok(5));
+    assert_eq!(recv(&mut c, 5, 9, &mut buffer, true), Ok(5));
     assert_eq!(&buffer[..5], b"reply");
-    assert_eq!(c.recv(5, 9, &mut buffer, false), Ok(5));
-    assert_eq!(c.recv(5, 9, &mut buffer, false), Err(10035));
-    // A large record spans several frames. Check the full receive
-    // window, peek without consuming, and the window update after drain.
-    reply(&mut c, 16, 9, 3, &[1; 1460]);
-    reply(&mut c, 16, 1469, 3, &[2; 1460]);
-    reply(&mut c, 16, 2929, 3, &[3; 1176]);
+    assert_eq!(recv(&mut c, 5, 9, &mut buffer, false), Ok(5));
+    assert_eq!(recv(&mut c, 5, 9, &mut buffer, false), Err(10035));
+    // A full window, a peek that keeps it, and the update after reading.
+    for i in 0..44 {
+        reply(&mut c, 16, 9 + 1460 * i, 3, &[i as u8; 1460]);
+    }
+    reply(&mut c, 16, 64_249, 3, &[44; 1296]);
+    assert_eq!(c.stream_status(5, 9), Ok((65_536, false, true)));
     assert_eq!(c.poll(1005, &mut out), Some(54));
     assert_eq!(&out[48..50], &0u16.to_be_bytes());
+    assert_eq!(c.poll(1005, &mut out), None);
     let mut record = [0; 4096];
-    assert_eq!(c.recv(5, 9, &mut record, true), Ok(4096));
-    assert_eq!(c.stream_status(5, 9), Ok((4096, false, true)));
-    assert_eq!(c.recv(5, 9, &mut record, false), Ok(4096));
-    assert_eq!(&record[..1460], &[1; 1460]);
-    assert_eq!(&record[1460..2920], &[2; 1460]);
-    assert_eq!(&record[2920..], &[3; 1176]);
+    assert_eq!(recv(&mut c, 5, 9, &mut record, true), Ok(4096));
+    assert_eq!(c.stream_status(5, 9), Ok((65_536, false, true)));
+    for i in 0..16 {
+        assert_eq!(recv(&mut c, 5, 9, &mut record, false), Ok(4096));
+        for (j, byte) in record.iter().enumerate() {
+            assert_eq!(usize::from(*byte), (4096 * i + j) / 1460);
+        }
+    }
     assert_eq!(c.poll(1006, &mut out), Some(54));
-    assert_eq!(&out[48..50], &4096u16.to_be_bytes());
-    reply(&mut c, 17, 4105, 3, b"");
-    assert_eq!(c.recv(5, 9, &mut buffer, false), Ok(0));
+    assert_eq!(&out[48..50], &65_535u16.to_be_bytes());
+    reply(&mut c, 17, 65_545, 3, b"");
+    assert_eq!(recv(&mut c, 5, 9, &mut buffer, false), Ok(0));
     c.close_stream(1010, 5, 9).unwrap();
     c.release(5);
     assert_eq!(c.poll(1010, &mut out), Some(54));
     assert_eq!(out[47], 17);
-    reply(&mut c, 16, 4106, 4, b"");
+    reply(&mut c, 16, 65_546, 4, b"");
     assert_eq!(c.poll(1011, &mut out), None);
     assert!(c.connect(1012, 5, 10, ROUTER, 443, 77).is_ok());
     c.set_link(1013, false);

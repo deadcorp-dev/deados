@@ -5,9 +5,11 @@ mod dns;
 pub mod loopback;
 mod tcp;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 mod transport;
 mod wire;
+pub use tcp::Rings;
+pub use transport::{Buffers, Loan};
 use wire::*;
 
 pub const FRAME_BYTES: usize = 1514;
@@ -75,6 +77,10 @@ impl Client {
             transport: transport::Transport::new(),
         }
     }
+    /// Replace the seed of a client that has not sent anything yet.
+    pub fn reseed(&mut self, seed: u32) {
+        self.xid = seed;
+    }
     pub fn config(&self) -> Option<(Config, u64)> {
         match self.state {
             State::Bound(c, start, _) => Some((c, start)),
@@ -101,7 +107,7 @@ impl Client {
     }
     fn restart(&mut self, now: u64, delay: u64) {
         self.xid = self.xid.wrapping_mul(1664525).wrapping_add(1013904223);
-        self.transport = transport::Transport::new();
+        self.transport.clear();
         self.state = State::Discover;
         self.next = now.saturating_add(delay);
         self.retry = 4000;
@@ -125,7 +131,7 @@ impl Client {
                 || old.router != c.router
                 || old.dns != c.dns
         }) {
-            self.transport = transport::Transport::new();
+            self.transport.clear();
         }
         self.state = State::Bound(
             c,
@@ -243,7 +249,7 @@ impl Client {
                 let target: Ip = p[24..28].try_into().ok()?;
                 if let State::Probe(c, _, _) = self.state {
                     if sender == c.address || sender == ZERO && target == c.address {
-                        self.transport = transport::Transport::new();
+                        self.transport.clear();
                         self.state = State::Hold;
                         self.next = now.saturating_add(10000);
                         return Some(dhcp(out, self.mac, self.xid, 4, ZERO, Some(c)));
@@ -253,7 +259,7 @@ impl Client {
                 if sender == c.address {
                     // A different station claims our leased address. Withdraw
                     // rather than continue with a conflicting configuration.
-                    self.transport = transport::Transport::new();
+                    self.transport.clear();
                     self.state = State::Hold;
                     self.next = now.saturating_add(10000);
                     self.gateway = Gateway::None;
@@ -360,6 +366,8 @@ impl Client {
                         && body[8..] == *b"DeadOS !"
                     {
                         self.gateway = Gateway::Reachable;
+                    } else if body[..2] == [3, 4] {
+                        self.transport.too_big(c, body);
                     } else if body[0] == 8
                         && body[1] == 0
                         && now >= self.echo_after

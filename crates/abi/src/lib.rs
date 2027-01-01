@@ -674,6 +674,8 @@ pub const TCP_KEEPALIVE: u64 = 13;
 /// Copy the session's TCP endpoints in one operation. The caller supplies
 /// an array of TCP_ENDPOINTS entries and its byte length. Return the count.
 pub const TCP_SNAPSHOT: u64 = 14;
+/// Nonzero after the stream token sends short segments at once (TCP_NODELAY).
+pub const TCP_NODELAY: u64 = 15;
 pub const TCP_LOCAL_LIMIT: usize = 256;
 pub const TCP_ADAPTER_LIMIT: usize = 8;
 pub const TCP_ENDPOINTS: usize = TCP_LOCAL_LIMIT + NETWORK_LIMIT * TCP_ADAPTER_LIMIT;

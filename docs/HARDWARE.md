@@ -2597,20 +2597,22 @@ never overwrites an existing disk.
 
 The kernel matches the firmware-assigned RTL8139 C-mode I/O BAR from the
 shared PCI inventory against its SYSTEM-hive service configuration. The
-Rust miniport owns its 32 KiB receive ring and four DMA transmit slots
+Rust miniport owns its 64 KiB receive ring and four DMA transmit slots
 allocated through the common pinned DMA pool;
 interrupts remain masked, and the scheduler polls a bounded number of frames.
 An idle poll reads memory instead of the adapter's registers. The adapter
 writes a header in front of each received packet, and the driver keeps the
 rest of the ring zeroed, so a zero header means that nothing has arrived. The
 registers still decide whether a packet is complete, and every 64th idle poll
-reads them to find errors.
+reads them to find errors. After an overflow the driver delivers the packets
+that are still in the ring, and the receiver continues without a reset.
 Shutdown disables bus mastering before the device is stopped. The driver is
 optional; machines without a supported adapter still boot.
 
 The Intel 82574L (8086:10D3) and 82579LM (8086:1502) miniport
 uses the same native network owner, an admitted BAR0 MMIO mapping and
-pinned single-queue 16-byte legacy transmit/receive descriptors. PCH LAN
+pinned single-queue 16-byte legacy descriptors, 128 to receive and 64 to
+transmit. PCH LAN
 uses a firmware semaphore, coordinated MAC/PHY reset when safe (otherwise
 MAC-only), factory address and
 validated MDIO PHY identity and autonegotiation; no SPI flash or NVM
@@ -2645,7 +2647,8 @@ UDP for DHCP and DNS, DHCP address acquisition/conflict probing/expiry/broadcast
 rebinding at the default T2, and local ICMP echo. Link loss withdraws an
 address and link recovery acquires a fresh lease. Up to four started
 network adapters each have a separate protocol client and IPv4 lease.
-The scheduler polls up to 16 frames per adapter per pass. A link loss or
+In each pass the scheduler receives up to 16 frames per adapter. It then sends
+up to 16 while the adapter has a free transmit slot. A link loss or
 driver fault on one port preserves the others and their interface indices.
 A one-time local gateway echo diagnostic records its actual result in
 the serial log, and the adapter responds to rate-limited
@@ -2671,14 +2674,23 @@ to this interface can return through a different router. Off-subnet requests
 use the DHCP gateway. The DNS stub checks the source, ports, question,
 transaction ID and compressed names
 and accepts one IPv4 answer in a datagram of at most 512 DNS bytes.
-Active TCP opens advertise a 1460-byte receive MSS on Ethernet. One read
-can drain the 4 KiB receive window. Sends remain limited to 536 payload
-bytes per segment and a single outstanding segment with bounded retries.
+Each stream has a 64 KiB receive window and a 64 KiB send buffer. The kernel
+reserves 4 MiB for the streams of all adapters. Active TCP opens advertise a
+1460-byte MSS. Segments to the peer are as large as its MSS allows, up to 1460
+bytes, or 536 bytes if it states none. Slow start, congestion avoidance and
+fast retransmit follow RFC 5681, loss recovery RFC 6582 and the retransmission
+timer RFC 6298. Up to eight separate ranges that arrive early are kept. While
+the peer's window is closed, a probe is sent at least every 5 seconds. An ICMP
+report that a packet needs fragmentation lowers the segment size. So do two
+timeouts in a row, because some paths drop large packets without a report. A
+stream fails after 15 seconds without progress, unless the peer answers with a
+closed window.
 Connection state belongs to the opening process. Link or lease loss
 invalidates both transports. A closing stream can finish sending accepted
 data and FIN after the caller releases it. This limited development
-transport has no passive open, out-of-order buffer, window scaling, SACK,
-zero-window persistence or full TIME-WAIT handling. Packet forwarding,
+transport has no passive open, window scaling, SACK or full TIME-WAIT
+handling. Without window scaling, one stream carries at most 64 KiB per round
+trip. See the [TCP checks](audits/network.md). Packet forwarding,
 IP fragment reassembly, IPv6, general UDP sockets and NDIS binary
 compatibility are unavailable.
 DHCP unicast renewal and server-specified renewal/rebinding timers are

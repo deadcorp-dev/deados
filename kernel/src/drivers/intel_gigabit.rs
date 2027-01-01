@@ -524,9 +524,12 @@ impl IntelGigabit {
             self.completed = self.completed.saturating_add(1);
         }
     }
-    pub(crate) fn transmit(&mut self, frame: &[u8]) -> bool {
+    pub(crate) fn ready(&mut self) -> bool {
         self.reclaim_tx();
-        if self.tx.full() || !(14..=FRAME_BYTES).contains(&frame.len()) {
+        !self.tx.full()
+    }
+    pub(crate) fn transmit(&mut self, frame: &[u8]) -> bool {
+        if !self.ready() || !(14..=FRAME_BYTES).contains(&frame.len()) {
             self.dropped += 1;
             return false;
         }

@@ -520,9 +520,11 @@ A duplication ticket is valid once, in the same process, while the
 endpoint is open. The local namespace holds up to 64 service registrations
 with a single IPv4 address pair each and 32 snapshot lookups.
 TCP accepts a zero SO_SNDBUF. Sends then submit directly up to the
-transport's limit. The setting does not remove TCP's in-flight segment
-or the peer's receive queue. Accepted streams inherit the listener's
+transport's limit. The setting does not remove the kernel's 64 KiB send
+buffer or the peer's receive queue. Accepted streams inherit the listener's
 send buffer size.
+On an adapter stream, a short segment waits while earlier data is
+unacknowledged. TCP_NODELAY turns this off. Loopback never waits.
 Synchronous SIO_KEEPALIVE_VALS sets TCP idle and retry times in
 milliseconds. TCP_KEEPIDLE and TCP_KEEPINTVL report whole seconds.
 Accepted sockets inherit the configuration. Disabling keep-alive
@@ -914,8 +916,9 @@ the handshake is in progress. WSAEnumNetworkEvents reports the outcome
 in FD_CONNECT. SO_ERROR consumes the saved asynchronous socket error.
 The adapter requires a DHCP lease and the client needs the shared random
 source described above. The stream supports send, receive, peek, timeouts,
-select, WSAPoll and shutdown. It has a 4 KiB receive window and sends one
-segment at a time. External listening, external connections bound to a
+select, WSAPoll and shutdown. It buffers 64 KiB in each direction and
+reports that it is writable when 2 KiB are free. SO_SNDBUF and SO_RCVBUF do
+not change these sizes. External listening, external connections bound to a
 specific local address, generic UDP, IPv6 and cross-process socket handle
 transfer are unsupported. See docs/HARDWARE.md for transport limits.
 

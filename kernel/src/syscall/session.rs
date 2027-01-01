@@ -33,16 +33,13 @@ fn tcp_service(world: &mut World, slot: usize, frame: &Context) -> Result<u64, u
     let owner = world.pids[slot];
     let now = world.clock.milliseconds();
     let token = frame.arg(1) as u32;
-    // A receive can drain the entire advertised window in one syscall.
-    // Preserve the send capture bound independently of the receive size.
     let mut buffer = [0; 4096];
     let operation = frame.arg(0) & !abi::TCP_LOOPBACK;
-    let limit = if frame.arg(0) == abi::TCP_SEND { 1024 } else { buffer.len() };
-    let n = (frame.arg(3) as usize).min(limit);
-    if operation == abi::TCP_SEND && n != 0 {
-        world.capture_user(slot, frame.arg(2), &mut buffer[..n]).map_err(|_| 10014u32)?;
-    }
     if frame.arg(0) & abi::TCP_LOOPBACK != 0 {
+        let n = (frame.arg(3) as usize).min(buffer.len());
+        if operation == abi::TCP_SEND && n != 0 {
+            world.capture_user(slot, frame.arg(2), &mut buffer[..n]).map_err(|_| 10014u32)?;
+        }
         let local = &mut world.loopback;
         return match operation {
             abi::TCP_OPEN => local.bind_available(owner, frame.arg(2), frame.arg(3) as usize, |p| {
@@ -93,19 +90,43 @@ fn tcp_service(world: &mut World, slot: usize, frame: &Context) -> Result<u64, u
             let (count, eof, ready) = stack.stream_status(owner, token)?;
             Ok(count as u64 | (u64::from(eof) * abi::TCP_EOF) | (u64::from(ready) * abi::TCP_WRITABLE))
         }
-        abi::TCP_SEND => stack.send(now, owner, token, &buffer[..n]).map(|n| n as u64),
-        abi::TCP_RECV | abi::TCP_PEEK => {
-            // Copy first. A fault must leave the receive queue untouched.
-            let bytes = stack.recv(owner, token, &mut buffer[..n], true)?;
-            if bytes != 0 {
-                world.copy_to_user(slot, frame.arg(2), &buffer[..bytes]).map_err(|_| 10014u32)?;
-                if frame.arg(0) == abi::TCP_RECV {
-                    let (_, port) = world.devices.networks[index].as_mut().unwrap();
-                    port.ip.client.recv(owner, token, &mut buffer[..bytes], false)?;
+        abi::TCP_SEND => {
+            let wanted = (frame.arg(3) as usize).min(stack.send_room(owner, token)?);
+            let mut done = 0;
+            while done < wanted {
+                let part = &mut buffer[..(wanted - done).min(4096)];
+                if world.capture_user(slot, frame.arg(2).wrapping_add(done as u64), part).is_err() {
+                    // Earlier parts are on their way. Report those first.
+                    return if done == 0 { Err(10014) } else { Ok(done as u64) };
                 }
+                let (_, port) = world.devices.networks[index].as_mut().unwrap();
+                done += port.ip.client.send(now, owner, token, part)?;
             }
-            Ok(bytes as u64)
+            Ok(done as u64)
         }
+        abi::TCP_RECV | abi::TCP_PEEK => {
+            let wanted = frame.arg(3) as usize;
+            let mut done = 0;
+            loop {
+                let (_, port) = world.devices.networks[index].as_mut().unwrap();
+                let part = &mut buffer[..(wanted - done).min(4096)];
+                let n = port.ip.client.peek(owner, token, done, part)?;
+                if n == 0 {
+                    break;
+                }
+                // A fault must leave the whole receive queue untouched.
+                world
+                    .copy_to_user(slot, frame.arg(2).wrapping_add(done as u64), &part[..n])
+                    .map_err(|_| 10014u32)?;
+                done += n;
+            }
+            if operation == abi::TCP_RECV {
+                let (_, port) = world.devices.networks[index].as_mut().unwrap();
+                port.ip.client.consume(owner, token, done)?;
+            }
+            Ok(done as u64)
+        }
+        abi::TCP_NODELAY => stack.set_nodelay(owner, token, frame.arg(2) != 0).map(|_| 0),
         abi::TCP_KEEPALIVE => {
             let timing = match frame.arg(2) {
                 0 => None,

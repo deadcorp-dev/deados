@@ -42,6 +42,9 @@ pub(crate) struct Rtl8139 {
     original_command: u16,
     rx: ReceiveRing,
     next_tx: usize,
+    // Transmit slots not yet known to be finished, `next_tx` being the oldest
+    // when all are in use.
+    busy: usize,
     pub(crate) mac: [u8; 6],
     pub(crate) received: u64,
     pub(crate) submitted: u64,
@@ -59,6 +62,7 @@ impl Rtl8139 {
             original_command,
             rx: ReceiveRing::default(),
             next_tx: 0,
+            busy: 0,
             mac: [0; 6],
             received: 0,
             submitted: 0,
@@ -130,15 +134,16 @@ impl Rtl8139 {
         self.clear(0..RX_BYTES);
         self.rx = ReceiveRing::default();
         self.next_tx = 0;
+        self.busy = 0;
         // The receiver starts last. A frame accepted while bus mastering is
         // off would count as received without reaching the buffer.
         self.adapter.pci.set_command(self.original_command | 0x405);
         self.w16(0x38, 0xfff0);
         self.w16(0x3e, 0xffff);
         self.w8(0x37, 0x0c);
-        // 32 KiB ring, linear spill into the allocated tail (WRAP), 512 B
-        // FIFO threshold, unlimited Rx DMA burst; directed + broadcast only.
-        self.w32(0x44, (2 << 11) | (1 << 7) | (7 << 8) | (5 << 13) | 0x0a);
+        // 64 KiB ring, 512 B FIFO threshold, unlimited Rx DMA burst;
+        // directed + broadcast only.
+        self.w32(0x44, (3 << 11) | (7 << 8) | (5 << 13) | 0x0a);
         self.w32(0x40, 7 << 8);
         if self.adapter.pci.command() & 5 != 5 || self.r8(0x37) & 0x0c != 0x0c {
             return Err(0xc0000185);
@@ -159,17 +164,23 @@ impl Rtl8139 {
         self.r8(0x58) & 4 == 0
     }
 
+    /// Whether a frame can be sent now. The device finishes slots in order.
+    pub(crate) fn ready(&mut self) -> bool {
+        if self.busy == TX_SLOTS && self.r32(0x10 + (self.next_tx * 4) as u16) & (1 << 13) != 0 {
+            self.busy -= 1;
+        }
+        self.busy < TX_SLOTS
+    }
+
     pub(crate) fn transmit(&mut self, input: &[u8]) -> bool {
         if !(14..=FRAME_BYTES).contains(&input.len()) {
             return false;
         }
-        let Some(index) = (0..TX_SLOTS)
-            .map(|i| (self.next_tx + i) % TX_SLOTS)
-            .find(|&i| self.r32(0x10 + (i * 4) as u16) & (1 << 13) != 0)
-        else {
+        if !self.ready() {
             self.dropped = self.dropped.saturating_add(1);
             return false;
-        };
+        }
+        let index = self.next_tx;
         let length = input.len().max(60);
         let base = unsafe { (&raw mut (*self.dma.as_ptr()).tx).cast::<u8>() };
         // The descriptor reports host ownership before this buffer is written.
@@ -182,6 +193,7 @@ impl Rtl8139 {
         fence(Ordering::SeqCst);
         self.w32(0x10 + (index * 4) as u16, (8 << 16) | length as u32);
         self.next_tx = (index + 1) % TX_SLOTS;
+        self.busy += 1;
         self.submitted = self.submitted.saturating_add(1);
         true
     }
@@ -193,13 +205,20 @@ impl Rtl8139 {
         if !self.rx.needs_registers(unsafe { ptr::read_volatile(self.rx_word(offset)) }) {
             return Ok(None);
         }
-        let interrupt = self.r16(0x3e);
-        if interrupt & 0x8050 != 0 {
-            // Overflow or PCI error: reset with bus mastering off. Never trust
-            // a possibly corrupted producer pointer or use a stale packet.
+        let mut interrupt = self.r16(0x3e);
+        if interrupt & 0x8000 != 0 {
+            // PCI error: reset with bus mastering off. Never trust a possibly
+            // corrupted producer pointer or use a stale packet.
             self.dropped = self.dropped.saturating_add(1);
             self.initialize()?;
             return Ok(None);
+        }
+        if interrupt & 0x50 != 0 {
+            // Overflow: newer packets were lost, but those in the ring are
+            // whole. The receiver resumes when CAPR moves and both the ring's
+            // overflow bit and ROK are acknowledged (RTL8139 programming guide).
+            self.dropped = self.dropped.saturating_add(1);
+            interrupt |= 0x11;
         }
         if self.r8(0x37) & 1 != 0 {
             // Status bits are write-one-to-clear. An idle poll skips the
@@ -230,12 +249,10 @@ impl Rtl8139 {
         let valid = status & 0x3f == 1;
         if valid {
             fence(Ordering::Acquire);
-            unsafe {
-                // The offset is four-byte aligned and less than RING. Valid
-                // lengths cannot extend beyond the allocated linear spill.
-                for (i, byte) in output[..length].iter_mut().enumerate() {
-                    *byte = ptr::read_volatile(base.add(offset + 4 + i));
-                }
+            let bytes = self.rx.packet(length).into_iter().flatten();
+            for (byte, at) in output[..length].iter_mut().zip(bytes) {
+                // SAFETY: the positions stay inside the ring.
+                *byte = unsafe { ptr::read_volatile(base.add(at)) };
             }
             self.received = self.received.saturating_add(1);
         } else {
@@ -243,7 +260,9 @@ impl Rtl8139 {
         }
         // The packet's bytes stay ours until CAPR moves past them.
         let (used, pointer) = self.rx.release(size);
-        self.clear(used);
+        for part in used {
+            self.clear(part);
+        }
         fence(Ordering::SeqCst);
         self.w16(0x38, pointer);
         self.w16(0x3e, interrupt);

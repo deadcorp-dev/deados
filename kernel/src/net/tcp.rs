@@ -1,17 +1,63 @@
-//! Small active-open IPv4 stream, RFC 9293. One segment in flight,
-//! cumulative ACKs, no IP fragmentation, SACK, scaling or passive opens.
+//! Active-open IPv4 streams, RFC 9293. Each direction has one ring that a
+//! window without scaling can fill. No SACK, passive opens or fragmentation.
 use super::{transport::Route, *};
+
+mod receiver;
+mod sender;
+#[cfg(test)]
+mod tests;
+use receiver::Receiver;
+use sender::Sender;
 
 const FIN: u8 = 1;
 const SYN: u8 = 2;
 const RST: u8 = 4;
+const PSH: u8 = 8;
 const ACK: u8 = 16;
 const AGAIN: u32 = 10035;
-// This Ethernet profile accepts full-size IPv4 datagrams. Outbound
-// traffic keeps the conservative limit until we support path MTU discovery.
-const RECEIVE_MSS: u16 = (FRAME_BYTES - 14 - 20 - 20) as u16;
-pub const MSS: usize = 536;
-const WINDOW: usize = 4096;
+const SEGMENT: usize = FRAME_BYTES - 14 - 20;
+const MAXIMUM_MSS: usize = SEGMENT - 20;
+// The limit for a peer that states none, and for paths that lose larger
+// packets without a report.
+const DEFAULT_MSS: usize = 536;
+const CAPACITY: usize = 65536;
+// A sender waits for this much room, or it would wake for every segment.
+const WRITABLE: usize = 2048;
+// Give up after this long without progress.
+const PATIENCE: u64 = 15000;
+
+type Ring = [u8; CAPACITY];
+
+/// Both rings of one stream.
+pub struct Rings {
+    send: Ring,
+    receive: Ring,
+}
+impl Rings {
+    pub const EMPTY: Self = Self {
+        send: [0; CAPACITY],
+        receive: [0; CAPACITY],
+    };
+}
+
+fn store(ring: &mut Ring, sequence: u32, bytes: &[u8]) {
+    let start = sequence as usize % CAPACITY;
+    let first = bytes.len().min(CAPACITY - start);
+    ring[start..start + first].copy_from_slice(&bytes[..first]);
+    ring[..bytes.len() - first].copy_from_slice(&bytes[first..]);
+}
+
+fn load(ring: &Ring, sequence: u32, bytes: &mut [u8]) {
+    let start = sequence as usize % CAPACITY;
+    let (first, rest) = bytes.split_at_mut(bytes.len().min(CAPACITY - start));
+    first.copy_from_slice(&ring[start..start + first.len()]);
+    rest.copy_from_slice(&ring[..rest.len()]);
+}
+
+/// Whether sequence number `a` comes after `b`.
+fn after(a: u32, b: u32) -> bool {
+    a.wrapping_sub(b) as i32 > 0
+}
 
 // The probe timer is independent of retransmission
 // for application data, SYN and FIN. All deadlines use monotonic milliseconds.
@@ -40,29 +86,51 @@ pub(super) struct Stream {
     peer: Ip,
     port: u16,
     local: u16,
-    seq: u32,
-    next: u32,
-    peer_window: u16,
-    mss: usize,
+    // Until the peer answers the SYN, `first` is its sequence number.
+    send: Sender,
+    receive: Receiver,
     syn: bool,
+    retry: u64,
+    attempts: u8,
     shutdown: bool,
     detached: bool,
     finished: bool,
-    eof: bool,
-    ack: bool,
-    retry: u64,
-    attempts: u8,
     deadline: u64,
     keepalive: Option<KeepAlive>,
     error: u32,
-    out: [u8; MSS],
-    sent: usize,
-    input: [u8; WINDOW],
-    used: usize,
 }
 
 fn number(bytes: &[u8]) -> u32 {
     u32::from_be_bytes(bytes[..4].try_into().unwrap())
+}
+
+/// The peer's largest segment from the options of its SYN.
+fn peer_mss(mut options: &[u8]) -> Option<usize> {
+    let mut mss = DEFAULT_MSS;
+    while let Some(&kind) = options.first() {
+        if kind == 0 {
+            break;
+        }
+        if kind == 1 {
+            options = &options[1..];
+            continue;
+        }
+        let length = usize::from(*options.get(1)?);
+        if length < 2 || length > options.len() {
+            return None;
+        }
+        if kind == 2 {
+            if length != 4 {
+                return None;
+            }
+            mss = MAXIMUM_MSS.min(be16(options, 2)?.into());
+            if mss == 0 {
+                return None;
+            }
+        }
+        options = &options[length..];
+    }
+    Some(mss)
 }
 
 impl Stream {
@@ -72,7 +140,9 @@ impl Stream {
 
     pub(super) fn retired(&self, now: u64) -> bool {
         self.detached
-            && (self.error != 0 || now >= self.deadline || self.finished && self.eof && !self.ack)
+            && (self.error != 0
+                || now >= self.deadline
+                || self.finished && self.receive.eof && self.receive.acks == 0)
     }
 
     pub(super) fn learn(&mut self, ip: Ip, mac: Mac) {
@@ -86,21 +156,18 @@ impl Stream {
         }
     }
 
-    fn sending_fin(&self) -> bool {
-        !self.syn && self.shutdown && self.sent == 0 && !self.finished
-    }
-
     pub(super) fn poll(
         &mut self,
         now: u64,
         mac: Mac,
         c: Config,
+        rings: &Rings,
         out: &mut [u8; FRAME_BYTES],
     ) -> Option<usize> {
         if self.error != 0 {
             return None;
         }
-        let pending = self.syn || self.sent != 0 || self.sending_fin();
+        let pending = self.syn || self.send.pending();
         if pending && now >= self.deadline {
             self.error = 10060;
             return None;
@@ -108,11 +175,40 @@ impl Stream {
         if self.route.mac == [0; 6] {
             return self.route.resolve(now, mac, c.address, out);
         }
-        let send = pending && now >= self.retry;
-        let probe = !self.ack && !send;
-        if probe {
+        let segment = &mut out[34..];
+        let mut flags = ACK;
+        let mut seq = self.send.end();
+        let mut n = 20;
+        if self.syn {
+            if now < self.retry {
+                return None;
+            }
+            self.retry = now.saturating_add(1000u64 << self.attempts.min(3));
+            self.attempts = self.attempts.saturating_add(1);
+            flags = SYN;
+            seq = self.send.first;
+            segment[20..22].copy_from_slice(&[2, 4]);
+            segment[22..24].copy_from_slice(&(MAXIMUM_MSS as u16).to_be_bytes());
+            n += 4;
+        } else if let Some(part) = self.send.poll(now) {
+            seq = self.send.first.wrapping_add(part.offset as u32);
+            load(&rings.send, seq, &mut segment[20..20 + part.length]);
+            n += part.length;
+            if part.fin {
+                flags |= FIN;
+            }
+            if part.length != 0 && part.offset + part.length == self.send.queued {
+                flags |= PSH;
+            }
+            // Repeated acknowledgments count only without data.
+            if self.receive.acks == 1 {
+                self.receive.acks = 0;
+            }
+        } else if self.receive.acks != 0 {
+            self.receive.acks -= 1;
+        } else {
             let timer = self.keepalive.as_mut()?;
-            if pending || self.shutdown || self.eof || now < timer.next {
+            if pending || self.shutdown || self.receive.eof || now < timer.next {
                 return None;
             }
             if timer.probes == 10 {
@@ -121,58 +217,54 @@ impl Stream {
             }
             timer.probes += 1;
             timer.next = now.saturating_add(u64::from(timer.interval_ms));
+            // RFC 9293 section 3.8.4. No payload and no sequence space consumed.
+            seq = seq.wrapping_sub(1);
         }
-        let mut segment = [0; 20 + MSS];
+        let window = if self.syn { u16::MAX } else { self.receive.window(self.send.mss) };
         segment[..2].copy_from_slice(&self.local.to_be_bytes());
         segment[2..4].copy_from_slice(&self.port.to_be_bytes());
-        let seq = if probe {
-            // RFC 9293 section 3.8.4. No payload and no sequence space consumed.
-            self.seq.wrapping_sub(1)
-        } else if send {
-            self.seq
-        } else {
-            self.seq.wrapping_add(
-                self.sent as u32 + u32::from(self.sending_fin() && self.attempts != 0),
-            )
-        };
         segment[4..8].copy_from_slice(&seq.to_be_bytes());
-        segment[8..12].copy_from_slice(&self.next.to_be_bytes());
-        segment[12] = 5 << 4;
-        segment[13] = ACK;
-        let mut n = 20;
-        if send {
-            self.retry = now.saturating_add(1000u64 << self.attempts.min(3));
-            self.attempts = self.attempts.saturating_add(1);
-            if self.syn {
-                segment[13] = SYN;
-                segment[12] = 6 << 4;
-                segment[20..22].copy_from_slice(&[2, 4]);
-                segment[22..24].copy_from_slice(&RECEIVE_MSS.to_be_bytes());
-                n += 4;
-            } else if self.sent > 0 {
-                segment[13] |= 8;
-                segment[20..20 + self.sent].copy_from_slice(&self.out[..self.sent]);
-                n += self.sent;
-            } else {
-                segment[13] |= FIN;
-            }
-        }
-        self.ack = false;
-        segment[14..16].copy_from_slice(&((WINDOW - self.used) as u16).to_be_bytes());
+        segment[8..12].copy_from_slice(&self.receive.next.to_be_bytes());
+        segment[12] = if self.syn { 6 << 4 } else { 5 << 4 };
+        segment[13] = flags;
+        segment[14..16].copy_from_slice(&window.to_be_bytes());
+        segment[16..20].fill(0);
         let check = transport_checksum(c.address, self.peer, 6, &segment[..n]);
         segment[16..18].copy_from_slice(&check.to_be_bytes());
-        Some(ipv4(
+        Some(ipv4_header(
             out,
             mac,
             self.route.mac,
             c.address,
             self.peer,
             6,
-            &segment[..n],
+            n,
         ))
     }
 
-    pub(super) fn receive(&mut self, now: u64, c: Config, ip: &Ipv4<'_>) {
+    fn connected(&mut self, now: u64, p: &[u8], options: &[u8]) {
+        let (flags, seq, ack) = (p[13], number(&p[4..]), number(&p[8..]));
+        if self.attempts == 0 || flags & ACK == 0 || ack != self.send.first.wrapping_add(1) {
+            return;
+        }
+        if flags & RST != 0 {
+            self.error = 10061;
+            return;
+        }
+        if flags & (SYN | FIN) != SYN {
+            return;
+        }
+        let Some(mss) = peer_mss(options) else {
+            return;
+        };
+        let window = u16::from_be_bytes([p[14], p[15]]).into();
+        self.restart_keepalive(now);
+        self.send.start(now, seq, ack, window, mss, self.attempts > 1);
+        self.receive.start(seq.wrapping_add(1));
+        self.syn = false;
+    }
+
+    pub(super) fn receive(&mut self, now: u64, c: Config, ip: &Ipv4<'_>, rings: &mut Rings) {
         let p = ip.payload;
         // ARP selects the outbound hop. Replies can arrive through another
         // Ethernet peer, so demultiplex TCP by the address and port pair.
@@ -190,109 +282,67 @@ impl Stream {
         if header < 20 || header > p.len() {
             return;
         }
+        if self.syn {
+            self.connected(now, p, &p[20..header]);
+            return;
+        }
         let flags = p[13];
         let seq = number(&p[4..]);
         let ack = number(&p[8..]);
-        let window = u16::from_be_bytes([p[14], p[15]]);
-        if self.syn {
-            if self.attempts == 0 || flags & ACK == 0 || ack != self.seq.wrapping_add(1) {
-                return;
-            }
-            if flags & RST != 0 {
-                self.error = 10061;
-                return;
-            }
-            if flags & (SYN | FIN) != SYN {
-                return;
-            }
-            let mut opts = &p[20..header];
-            let mut mss = MSS;
-            while let Some(&kind) = opts.first() {
-                if kind == 0 {
-                    break;
-                }
-                if kind == 1 {
-                    opts = &opts[1..];
-                    continue;
-                }
-                if opts.len() < 2 {
-                    return;
-                }
-                let len = opts[1] as usize;
-                if len < 2 || len > opts.len() {
-                    return;
-                }
-                if kind == 2 {
-                    if len != 4 {
-                        return;
-                    }
-                    mss = MSS.min(u16::from_be_bytes([opts[2], opts[3]]) as usize);
-                    if mss == 0 {
-                        return;
-                    }
-                }
-                opts = &opts[len..];
-            }
-            self.restart_keepalive(now);
-            self.mss = mss;
-            self.next = seq.wrapping_add(1);
-            self.seq = ack;
-            self.peer_window = window;
-            self.syn = false;
-            self.attempts = 0;
-            self.ack = true;
-            return;
-        }
-        if seq != self.next || flags & SYN != 0 {
-            self.ack |= flags & RST == 0;
-            return;
-        }
+        let data = &p[header..];
+        let fin = flags & FIN != 0;
+        let admitted = self.receive.admits(seq, data.len() + usize::from(fin));
         if flags & RST != 0 {
-            self.error = 10054;
+            // Only the exact position proves that the peer sent this. It
+            // repeats a real reset in answer to our acknowledgment (RFC 5961).
+            if seq == self.receive.next {
+                // After both FINs nothing is lost (RFC 9293, 3.10.7.4).
+                if !(self.finished && self.receive.eof) {
+                    self.error = 10054;
+                }
+            } else if admitted {
+                self.receive.owe();
+            }
+            return;
+        }
+        let advance = ack.wrapping_sub(self.send.first) as i32;
+        if !admitted
+            || flags & SYN != 0
+            || advance > self.send.highest as i32
+            || advance < -i32::from(u16::MAX)
+        {
+            self.receive.owe();
             return;
         }
         if flags & ACK == 0 {
             return;
         }
-        let acknowledged = ack.wrapping_sub(self.seq) as usize;
-        let outstanding = if self.attempts == 0 {
-            0
-        } else {
-            self.sent + usize::from(self.sending_fin())
-        };
-        if acknowledged > outstanding {
-            self.ack = true;
-            return;
-        }
         self.restart_keepalive(now);
-        self.peer_window = window;
-        if acknowledged != 0 {
-            self.seq = ack;
-            if self.sending_fin() {
-                self.finished = true;
-            } else {
-                self.out.copy_within(acknowledged..self.sent, 0);
-                self.sent -= acknowledged;
+        if advance >= 0 {
+            let window = u16::from_be_bytes([p[14], p[15]]).into();
+            let fin_sent = self.send.fin;
+            if self.send.acknowledge(now, seq, ack, window, data.is_empty() && !fin)
+                || window == 0 && !self.detached
+            {
+                // A peer that answers but has no room is still alive. After
+                // a close it must not hold one of the few streams for that.
+                self.deadline = now.saturating_add(PATIENCE);
             }
-            self.attempts = u8::from(self.sent != 0);
-            self.retry = now;
-            self.deadline = now.saturating_add(15000);
+            self.finished |= fin_sent && !self.send.fin;
         }
-        let data = &p[header..];
-        if data.is_empty() && flags & FIN == 0 {
-            return;
-        }
-        self.ack = true;
-        if self.eof {
-            return;
-        }
-        let n = data.len().min(WINDOW - self.used);
-        self.input[self.used..self.used + n].copy_from_slice(&data[..n]);
-        self.used += n;
-        self.next = self.next.wrapping_add(n as u32);
-        if n == data.len() && flags & FIN != 0 && self.used < WINDOW {
-            self.next = self.next.wrapping_add(1);
-            self.eof = true;
+        self.receive.accept(&mut rings.receive, seq, data, fin);
+    }
+
+    /// A router reported that a packet of this stream did not fit into `mtu`.
+    pub(super) fn too_big(&mut self, peer: Ip, head: &[u8], mtu: usize) {
+        if !self.syn
+            && peer == self.peer
+            && be16(head, 0) == Some(self.local)
+            && be16(head, 2) == Some(self.port)
+            // Only a router on the path knows what is in flight.
+            && (number(&head[4..]).wrapping_sub(self.send.first) as usize) < self.send.highest
+        {
+            self.send.shrink(mtu.saturating_sub(40));
         }
     }
 }
@@ -305,16 +355,16 @@ impl Client {
             .iter()
             .flatten()
             .filter_map(move |s| {
-                if s.error != 0 || (s.finished && s.eof) {
+                if s.error != 0 || (s.finished && s.receive.eof) {
                     return None;
                 }
                 let state = if s.syn {
                     3 // SYN_SENT
                 } else if s.finished {
                     7 // FIN_WAIT_2
-                } else if s.sending_fin() {
-                    if s.eof { 10 } else { 6 } // LAST_ACK or FIN_WAIT_1
-                } else if s.eof {
+                } else if s.shutdown {
+                    if s.receive.eof { 10 } else { 6 } // LAST_ACK or FIN_WAIT_1
+                } else if s.receive.eof {
                     8 // CLOSE_WAIT
                 } else {
                     5 // ESTABLISHED
@@ -365,6 +415,9 @@ impl Client {
         if self.owns_stream(owner, token) {
             return Err(10055);
         }
+        if !self.transport.lent() {
+            return Err(10055);
+        }
         let streams = &mut self.transport.streams;
         let index = streams.iter().position(Option::is_none).ok_or(10055u32)?;
         // Tokens are process-local. Even identical low bits must produce
@@ -385,25 +438,17 @@ impl Client {
             peer,
             port,
             local,
-            seq,
-            next: 0,
-            peer_window: 0,
-            mss: MSS,
+            send: Sender::new(seq),
+            receive: Receiver::default(),
             syn: true,
+            retry: 0,
+            attempts: 0,
             shutdown: false,
             detached: false,
             finished: false,
-            eof: false,
-            ack: false,
-            retry: 0,
-            attempts: 0,
-            deadline: now.saturating_add(15000),
+            deadline: now.saturating_add(PATIENCE),
             keepalive: None,
             error: 0,
-            out: [0; MSS],
-            sent: 0,
-            input: [0; WINDOW],
-            used: 0,
         });
         Ok((c.address, local))
     }
@@ -416,13 +461,21 @@ impl Client {
             .any(|s| s.owned(owner) && s.token == token)
     }
 
-    fn stream(&mut self, owner: u32, token: u32) -> Result<&mut Stream, u32> {
+    fn stream(&mut self, owner: u32, token: u32) -> Result<(&mut Stream, &mut Rings), u32> {
         self.transport
-            .streams
-            .iter_mut()
-            .flatten()
-            .find(|s| s.owned(owner) && s.token == token)
+            .streams()
+            .find(|(s, _)| s.owned(owner) && s.token == token)
             .ok_or(10057)
+    }
+
+    /// The stream, once it is connected and unless it has failed.
+    fn open_stream(&mut self, owner: u32, token: u32) -> Result<(&mut Stream, &mut Rings), u32> {
+        let (stream, rings) = self.stream(owner, token)?;
+        match stream.error {
+            0 if stream.syn => Err(AGAIN),
+            0 => Ok((stream, rings)),
+            error => Err(error),
+        }
     }
 
     pub fn set_keepalive(
@@ -432,7 +485,7 @@ impl Client {
         token: u32,
         timing: Option<(u32, u32)>,
     ) -> Result<(), u32> {
-        let stream = self.stream(owner, token)?;
+        let (stream, _) = self.stream(owner, token)?;
         if stream.error != 0 {
             return Err(stream.error);
         }
@@ -440,69 +493,77 @@ impl Client {
         Ok(())
     }
 
+    /// Send short segments at once instead of waiting for acknowledgments.
+    pub fn set_nodelay(&mut self, owner: u32, token: u32, on: bool) -> Result<(), u32> {
+        let (stream, _) = self.stream(owner, token)?;
+        stream.send.nodelay = on;
+        Ok(())
+    }
+
+    /// Unread bytes, end of stream and whether there is room to send.
     pub fn stream_status(&mut self, owner: u32, token: u32) -> Result<(usize, bool, bool), u32> {
-        let s = self.stream(owner, token)?;
-        if s.error != 0 {
-            return Err(s.error);
-        }
-        if s.syn {
-            return Err(AGAIN);
-        }
+        let (s, _) = self.open_stream(owner, token)?;
         Ok((
-            s.used,
-            s.eof,
-            !s.shutdown && s.sent == 0 && s.peer_window != 0,
+            s.receive.used,
+            s.receive.eof,
+            !s.shutdown && s.send.room() >= WRITABLE,
         ))
     }
 
-    pub fn send(&mut self, now: u64, owner: u32, token: u32, bytes: &[u8]) -> Result<usize, u32> {
-        let (_, _, ready) = self.stream_status(owner, token)?;
-        let s = self.stream(owner, token)?;
+    /// How much `send` accepts now.
+    pub fn send_room(&mut self, owner: u32, token: u32) -> Result<usize, u32> {
+        let (s, _) = self.open_stream(owner, token)?;
         if s.shutdown {
             return Err(10058);
         }
-        if !ready {
-            return Err(AGAIN);
+        match s.send.room() {
+            0 => Err(AGAIN),
+            room => Ok(room),
         }
-        let n = bytes.len().min(s.mss).min(s.peer_window as usize);
-        s.out[..n].copy_from_slice(&bytes[..n]);
-        s.sent = n;
-        s.deadline = now.saturating_add(15000);
-        s.retry = 0;
-        Ok(n)
     }
 
-    pub fn recv(
+    pub fn send(&mut self, now: u64, owner: u32, token: u32, bytes: &[u8]) -> Result<usize, u32> {
+        self.send_room(owner, token)?;
+        let (s, rings) = self.stream(owner, token)?;
+        if !s.send.pending() {
+            s.deadline = now.saturating_add(PATIENCE);
+        }
+        Ok(s.send.queue(&mut rings.send, bytes))
+    }
+
+    /// Copy unread bytes after the first `skip` ones. They stay unread.
+    pub fn peek(
         &mut self,
         owner: u32,
         token: u32,
+        skip: usize,
         out: &mut [u8],
-        peek: bool,
     ) -> Result<usize, u32> {
-        let (used, eof, _) = self.stream_status(owner, token)?;
-        if used == 0 && !eof && !out.is_empty() {
+        let (s, rings) = self.open_stream(owner, token)?;
+        if s.receive.used == 0 && !s.receive.eof && !out.is_empty() {
             return Err(AGAIN);
         }
-        let s = self.stream(owner, token)?;
-        let n = used.min(out.len());
-        out[..n].copy_from_slice(&s.input[..n]);
-        if !peek && n != 0 {
-            s.input.copy_within(n..used, 0);
-            s.used -= n;
-            s.ack = true;
+        Ok(s.receive.read(&rings.receive, skip, out))
+    }
+
+    /// Drop bytes that `peek` has returned.
+    pub fn consume(&mut self, owner: u32, token: u32, count: usize) -> Result<(), u32> {
+        let (s, _) = self.open_stream(owner, token)?;
+        if count > s.receive.used {
+            return Err(10022);
         }
-        Ok(n)
+        s.receive.consume(count, s.send.mss);
+        Ok(())
     }
 
     pub fn shutdown(&mut self, now: u64, owner: u32, token: u32) -> Result<(), u32> {
-        self.stream_status(owner, token)?;
-        let s = self.stream(owner, token)?;
+        let (s, _) = self.open_stream(owner, token)?;
         if !s.shutdown {
             s.shutdown = true;
-            if s.sent == 0 {
-                s.deadline = now.saturating_add(15000);
-                s.retry = 0;
+            if !s.send.pending() {
+                s.deadline = now.saturating_add(PATIENCE);
             }
+            s.send.fin = true;
         }
         Ok(())
     }
@@ -523,9 +584,9 @@ impl Client {
             // Detach the application immediately. The NIC still owes the
             // peer any acknowledged-to-user data followed by a FIN.
             self.shutdown(now, owner, token)?;
-            let s = self.stream(owner, token)?;
+            let (s, _) = self.stream(owner, token)?;
             s.detached = true;
-            s.deadline = now.saturating_add(15000);
+            s.deadline = now.saturating_add(PATIENCE);
         }
         Ok(())
     }

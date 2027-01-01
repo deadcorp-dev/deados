@@ -131,6 +131,7 @@ fn encrypted_dhcp_requires_valid_replies_and_conflict_probes() {
     assert_eq!(ip.report().gateway, 3);
     assert_eq!(ip.report().tx_ok, 8);
     assert_eq!(link.status(), (7, 1, 4, 4, 0));
+    crate::net::tests::lend(&mut ip.client);
     // Desktop sockets operate on this same client. A new off-subnet
     // stream must actually post its next-hop request on the protected link.
     let (source, _) = ip.client.connect(4006, 12, 9, [192, 0, 2, 1], 443, 17).unwrap();

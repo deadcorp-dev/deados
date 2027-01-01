@@ -3,9 +3,10 @@
 //! receive status register in the packet header.
 use core::ops::Range;
 
-pub const RING: usize = 32768;
-/// With WRAP set, a packet that starts inside the ring runs past its end.
-pub const RX_BYTES: usize = RING + 16 + 2048;
+/// The largest ring holds a full TCP window in full-size packets. A packet
+/// that reaches its end continues at the start.
+pub const RING: usize = 65536;
+pub const RX_BYTES: usize = RING + 16;
 /// Idle polls answered from memory before one reads the registers again.
 pub const MEMORY_POLLS: u8 = 64;
 
@@ -19,6 +20,12 @@ pub struct ReceiveRing {
     offset: usize,
     idle: u8,
 }
+/// The ring positions of `length` bytes from `offset`, which may pass the end.
+fn span(offset: usize, length: usize) -> [Range<usize>; 2] {
+    let end = offset + length;
+    [offset.min(RING)..end.min(RING), 0..end.saturating_sub(RING)]
+}
+
 impl ReceiveRing {
     /// Where the next header appears: four-byte aligned and below `RING`.
     pub fn offset(&self) -> usize {
@@ -35,13 +42,17 @@ impl ReceiveRing {
         self.idle = 0;
         true
     }
+    /// Where the packet after the next header is, `length` bytes of it.
+    pub fn packet(&self, length: usize) -> [Range<usize>; 2] {
+        span(self.offset + 4, length)
+    }
     /// Step over a packet whose header holds `size`, which includes the FCS.
-    /// Returns the bytes to clear and then the value for CAPR.
-    pub fn release(&mut self, size: usize) -> (Range<usize>, u16) {
-        let end = (self.offset + 4 + size + 3) & !3;
-        assert!(end <= RX_BYTES);
-        let used = self.offset..end;
-        self.offset = end % RING;
+    /// Returns the words to clear and then the value for CAPR.
+    pub fn release(&mut self, size: usize) -> ([Range<usize>; 2], u16) {
+        let length = (4 + size + 3) & !3;
+        assert!(length < RING);
+        let used = span(self.offset, length);
+        self.offset = (self.offset + length) % RING;
         // The device keeps CAPR 16 bytes behind the next header.
         (used, (self.offset as u16).wrapping_sub(16))
     }
@@ -58,7 +69,9 @@ mod tests {
     fn deliver(memory: &mut [u8], offset: &mut usize, size: usize) {
         memory[*offset..*offset + 2].copy_from_slice(&1u16.to_le_bytes());
         memory[*offset + 2..*offset + 4].copy_from_slice(&(size as u16).to_le_bytes());
-        memory[*offset + 4..*offset + 4 + size].fill(0xff);
+        for i in 0..size {
+            memory[(*offset + 4 + i) % RING] = i as u8 | 1;
+        }
         *offset = ((*offset + 4 + size + 3) & !3) % RING;
     }
     fn header(memory: &[u8], offset: usize) -> u32 {
@@ -84,17 +97,21 @@ mod tests {
                 let start = ring.offset();
                 let space = (4 + size + 3) & !3;
                 assert_eq!(header(&memory, start), (size as u32) << 16 | 1);
+                let packet = ring.packet(size).into_iter().flat_map(|part| &memory[part]);
+                assert!(packet.copied().eq((0..size).map(|i| i as u8 | 1)));
                 let (used, pointer) = ring.release(size);
-                assert_eq!((used.start, used.len()), (start, space));
-                assert!(used.start % 4 == 0 && used.end <= RX_BYTES);
-                memory[used].fill(0);
+                assert_eq!((used[0].start, used[0].len() + used[1].len()), (start, space));
+                for part in used {
+                    assert!(part.start % 4 == 0 && part.end % 4 == 0 && part.end <= RING);
+                    memory[part].fill(0);
+                }
                 assert_eq!(usize::from(pointer.wrapping_add(16)), ring.offset());
                 laps += usize::from(ring.offset() < start);
                 held -= space;
             }
             assert_eq!(header(&memory, ring.offset()) == 0, waiting.is_empty());
         }
-        assert!(laps > 1000);
+        assert!(laps > 500);
     }
 
     #[test]

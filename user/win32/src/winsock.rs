@@ -588,7 +588,7 @@ pub unsafe extern "system" fn connect(id: usize, addr: *const SockAddrIn, len: i
                 return Err(UNSUPPORTED);
             }
             let asynchronous = s.nonblock;
-            let (stream, local) = transport::Stream::open(a, s.stream, s.keepalive)?;
+            let (stream, local) = transport::Stream::open(a, s.stream, s.keepalive, s.nodelay != 0)?;
             if asynchronous && let Err(e) = transport::monitor(n) {
                 stream.close();
                 return Err(e);
@@ -983,7 +983,12 @@ pub unsafe extern "system" fn setsockopt(
             }
             (65535, 0x1005) => s.send_timeout = v as u32,
             (65535, 0x1006) => s.recv_timeout = v as u32,
-            (6, 1) if s.kind == TCP => s.nodelay = i32::from(v != 0),
+            (6, 1) if s.kind == TCP => {
+                if let Some(stream) = s.stream {
+                    stream.set_nodelay(v != 0)?
+                }
+                s.nodelay = i32::from(v != 0);
+            }
             _ => return Err(10042),
         }
         signal();

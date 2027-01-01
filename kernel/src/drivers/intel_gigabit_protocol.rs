@@ -2,7 +2,8 @@
 //! Intel 82579 datasheet, MAC programming interface, receive/transmit descriptors.
 use core::mem::{offset_of, size_of};
 
-pub const RX_COUNT: usize = 32;
+// A full TCP window is 45 frames, which arrive within one scheduler pass.
+pub const RX_COUNT: usize = 128;
 // Retain at least 64 transmit descriptors as used by the compatible
 // e1000e driver. The 31-descriptor prefetch threshold must fit the ring.
 pub const TX_COUNT: usize = 64;

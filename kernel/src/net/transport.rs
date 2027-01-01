@@ -1,8 +1,10 @@
 //! Outbound IPv4 endpoint ownership. Never use a previous lease's route.
 use super::{
     dns::{Answer, Question},
+    tcp::Rings,
     *,
 };
+use core::sync::atomic::{AtomicBool, Ordering};
 
 pub(super) struct Route {
     next_hop: Ip,
@@ -117,10 +119,34 @@ impl Lookup {
 
 // Keep the per-adapter allocation bounded, including streams draining a FIN.
 const STREAMS: usize = deados_abi::TCP_ADAPTER_LIMIT;
+
+/// Storage for every stream of one adapter.
+pub type Buffers = [Rings; STREAMS];
+
+/// Stream storage on loan from the kernel, which has no general allocator.
+/// Dropping the loan frees it for the next adapter.
+pub struct Loan {
+    buffers: &'static mut Buffers,
+    taken: &'static AtomicBool,
+}
+impl Loan {
+    /// `taken` belongs to `buffers`, and the caller has just set it.
+    pub fn new(buffers: &'static mut Buffers, taken: &'static AtomicBool) -> Self {
+        Self { buffers, taken }
+    }
+}
+impl Drop for Loan {
+    fn drop(&mut self) {
+        self.taken.store(false, Ordering::Release);
+    }
+}
+
 pub(super) struct Transport {
     lookup: Option<Lookup>,
     pub(super) streams: [Option<tcp::Stream>; STREAMS],
     next: usize,
+    // Without storage there are only lookups.
+    loan: Option<Loan>,
 }
 
 impl Transport {
@@ -129,7 +155,26 @@ impl Transport {
             lookup: None,
             streams: [const { None }; STREAMS],
             next: 0,
+            loan: None,
         }
+    }
+
+    pub(super) fn lent(&self) -> bool {
+        self.loan.is_some()
+    }
+
+    /// End every stream and lookup, for example with the lease.
+    pub(super) fn clear(&mut self) {
+        self.lookup = None;
+        self.streams = [const { None }; STREAMS];
+    }
+
+    pub(super) fn streams(&mut self) -> impl Iterator<Item = (&mut tcp::Stream, &mut Rings)> {
+        let rings = self.loan.iter_mut().flat_map(|loan| loan.buffers.iter_mut());
+        self.streams
+            .iter_mut()
+            .zip(rings)
+            .filter_map(|(stream, rings)| Some((stream.as_mut()?, rings)))
     }
 
     pub(super) fn poll(
@@ -147,13 +192,15 @@ impl Transport {
             }
         }
         // A busy sender must leave turns for other flows' ACKs and retransmits.
+        let loan = self.loan.as_ref()?;
         for _ in 0..STREAMS {
             let slot = &mut self.streams[self.next];
+            let rings = &loan.buffers[self.next];
             self.next = (self.next + 1) % STREAMS;
             if let Some(stream) = slot {
                 if stream.retired(now) {
                     *slot = None;
-                } else if let Some(size) = stream.poll(now, mac, config, out) {
+                } else if let Some(size) = stream.poll(now, mac, config, rings, out) {
                     return Some(size);
                 }
             }
@@ -172,8 +219,8 @@ impl Transport {
 
     pub(super) fn receive(&mut self, now: u64, config: Config, ip: &Ipv4<'_>) {
         if ip.protocol == 6 {
-            for s in self.streams.iter_mut().flatten() {
-                s.receive(now, config, ip);
+            for (s, rings) in self.streams() {
+                s.receive(now, config, ip, rings);
             }
         }
         if ip.protocol == 17
@@ -182,9 +229,31 @@ impl Transport {
             q.receive(config, ip);
         }
     }
+
+    /// An ICMP "fragmentation needed" report, RFC 1191. It quotes the packet.
+    pub(super) fn too_big(&mut self, config: Config, report: &[u8]) {
+        let (Some(mtu), Some(packet)) = (be16(report, 6), report.get(8..)) else {
+            return;
+        };
+        let header = usize::from(packet.first().map_or(0, |byte| byte & 15)) * 4;
+        let Some(head) = packet.get(header.max(20)..header.max(20) + 8) else {
+            return;
+        };
+        if packet[9] == 6 && packet[12..16] == config.address {
+            let peer = packet[16..20].try_into().unwrap();
+            for s in self.streams.iter_mut().flatten() {
+                s.too_big(peer, head, mtu.into());
+            }
+        }
+    }
 }
 
 impl Client {
+    /// Accept stream storage. Connections need it.
+    pub fn lend(&mut self, loan: Loan) {
+        self.transport.loan = Some(loan);
+    }
+
     pub fn release(&mut self, owner: u32) {
         for slot in &mut self.transport.streams {
             if slot.as_ref().is_some_and(|s| s.owned(owner)) {
