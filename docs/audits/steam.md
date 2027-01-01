@@ -1250,6 +1250,65 @@ host.
 Sign-in, online use and GPU composition remain untested. The sandbox has the
 limits listed in the Chrome audit, so keep using an offline, disposable guest.
 
+## Startup profile
+
+The guest, client and launch options were those of the previous section. The
+host ran QEMU 10.0.13 with KVM inside WSL 2 on a Core i7-1250U. Guest exits
+are expensive there because virtualization is nested. One serial port access
+took about 15 microseconds.
+
+A host script read the position of the virtual CPU about 100 times a second
+through the QEMU monitor. As a check, it assigned 9.9 of 10 seconds of a
+user-mode loop to the right process. A first start on a new disk took 237
+seconds from launch to the complete form, and the samples covered 213 of
+them:
+
+| Where the virtual CPU was | Seconds | Share |
+| --- | --- | --- |
+| Writing the kernel log to COM1 | 95.5 | 45% |
+| Commands to the legacy IDE disk | 33.0 | 16% |
+| CPUID, to find the current processor | 20.5 | 10% |
+| Unmasking the timer before each return to user mode | 16.6 | 8% |
+| Polling the RTL8139 adapter | 8.1 | 4% |
+| Other kernel code | 30.0 | 14% |
+| User mode, all processes | 8.4 | 4% |
+
+The virtual CPU was idle for half a second. The wait is therefore kernel
+overhead and not work of the client.
+
+- The log reached 3.1 MB. Lines for each memory allocation and release made
+  up 81% of it. Every boot menu entry writes them unless the command line has
+  `brief-vm`.
+- C: read 634 MB and wrote 47 MB in 49,600 commands. Changing a file compares
+  the whole file with its previous version on the disk. The IDE driver does
+  so in 4 KiB steps.
+- Each system call executes CPUID twice and reads and writes the interrupt
+  controller's mask. A loop of SetEvent calls took 20.9 microseconds per call.
+
+Timed starts on copies of a used disk had no sampler. The experimental kernel
+was a private copy. It checked the serial port once per eight bytes, skipped
+CPUID with one processor and the mask when the timer was already enabled, and
+compared files in 32 KiB steps. The last column starts at the click that
+closes the service prompt.
+
+| Pair | Kernel | Launch to form | Prompt to form |
+| --- | --- | --- | --- |
+| 1 | Regular | 201 s | 177 s |
+| 1 | Regular with `brief-vm` | 86 s | 62 s |
+| 2 | Regular with `brief-vm` | 86 s | 62 s |
+| 2 | Experimental with `brief-vm` | 62 s | 41 s |
+| 3 | Regular with `brief-vm` | 138 s | 103 s |
+| 3 | Experimental with `brief-vm` | 95 s | 59 s |
+
+The host's clock speed varied with its temperature, so compare only runs of
+the same pair. Pairs 1 and 2 share a run. A first start with `brief-vm` took
+121 seconds. On the experimental kernel a SetEvent call took 1.2 microseconds.
+
+The experiments were timed together, not one by one. Other hosts, several
+processors and physical machines were not measured. Exits cost less without
+nesting. A physical COM1 at the configured 115,200 baud would need over four
+minutes for a log of this size.
+
 ## Interface references
 
 - [GetDC](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getdc),
