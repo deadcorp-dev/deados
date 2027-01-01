@@ -1132,7 +1132,7 @@ impl Cache {
                 }
             }
         }
-        if idle != 0 || active != 0 {
+        if (idle != 0 || active != 0) && crate::init::trace_vm() {
             let _ = writeln!(
                 crate::drivers::serial::Serial::emergency(),
                 "deados: volume cache reclaimed pages={} idle={idle} open={active}",

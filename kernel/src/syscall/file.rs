@@ -672,13 +672,6 @@ fn open(world: &mut World, slot: usize, frame: &Context) -> Result<u32, u32> {
     arm_cleanup(world, slot, handle, options)?;
     write_handle(world, slot, frame.arg(0), handle)?;
     io.publish(world, slot, 0, 1)?;
-    let _ = writeln!(
-        Serial::emergency(),
-        "deados: file opened pid={} handle={} bytes={:?}",
-        world.pids[slot],
-        handle.raw(),
-        world.files.info(node).map_err(lookup_error)?.length
-    );
     Ok(0)
 }
 fn create(world: &mut World, slot: usize, frame: &Context) -> Result<u32, u32> {
@@ -1833,13 +1826,6 @@ fn enumerate(world: &mut World, slot: usize, frame: &Context) -> Result<u32, u32
         .complete_directory(plan)
         .map_err(|e| e.status())?;
     io.publish(world, slot, completed.status, completed.bytes)?;
-    let _ = writeln!(
-        Serial::emergency(),
-        "deados: directory query pid={} bytes={} status={:#x}",
-        world.pids[slot],
-        completed.bytes,
-        completed.status
-    );
     Ok(completed.status)
 }
 fn attributes(world: &mut World, slot: usize, frame: &Context) -> Result<u32, u32> {

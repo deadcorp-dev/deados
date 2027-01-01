@@ -1622,19 +1622,21 @@ impl World {
                         .clamp(foreign::CAPACITY, foreign::MAX_FILE_BYTES) as u64,
                     None => ANONYMOUS_LIMIT,
                 };
-                if crate::init::trace_loader() {
+                let created = if bytes > limit {
+                    Err(NO_MEMORY)
+                } else {
+                    self.create_backing(name, token.user(), maximum, bytes, node)
+                };
+                if created.is_err() && crate::init::trace_loader() {
                     let _ = writeln!(
                         Serial::emergency(),
-                        "deados: backing pid={} file={file:#x} bytes={bytes} limit={limit} shared={} objects={} backings={}",
+                        "deados: backing refused pid={} file={file:#x} bytes={bytes} limit={limit} shared={} objects={} backings={}",
                         self.pids[slot], self.memory.shared_available(),
                         self.section_objects.statistics().objects,
                         self.section_backings.statistics().objects
                     );
                 }
-                if bytes > limit {
-                    return Err(NO_MEMORY);
-                }
-                self.create_backing(name, token.user(), maximum, bytes, node)?
+                created?
             }
         };
         if !existing {
@@ -2125,11 +2127,13 @@ impl World {
                     );
                     return Err(SpaceError::PagingIo);
                 }
-                let _ = writeln!(
-                    Serial::emergency(),
-                    "deados: file disk page-in id={:#x} offset={offset} bytes={count} reason={reason}",
-                    node.identifier()
-                );
+                if crate::init::trace_vm() {
+                    let _ = writeln!(
+                        Serial::emergency(),
+                        "deados: file disk page-in id={:#x} offset={offset} bytes={count} reason={reason}",
+                        node.identifier()
+                    );
+                }
             }
         }
         output[count..].fill(0);
@@ -2357,11 +2361,13 @@ impl World {
                 .ok_or(UNSUPPORTED)?
                 .read_direct_run(node, offset, &mut bytes[..count])
                 .map_err(crate::syscall::file::storage_error)?;
-            let _ = writeln!(
-                Serial::emergency(),
-                "deados: file disk page-in group id={:#x} offset={offset} pages={pages} bytes={count} reason=read-ahead",
-                node.identifier()
-            );
+            if crate::init::trace_vm() {
+                let _ = writeln!(
+                    Serial::emergency(),
+                    "deados: file disk page-in group id={:#x} offset={offset} pages={pages} bytes={count} reason=read-ahead",
+                    node.identifier()
+                );
+            }
         }
         let mut loans = [const { None }; ZERO_FILL_BATCH];
         let result = (|| {
@@ -2458,7 +2464,7 @@ impl World {
             .expect("retired view reservation");
         let view = self.section_views[target][index].take().unwrap();
         let reclaimed = self.reclaim_file_range(&view.section, view.offset, view.bytes);
-        if reclaimed != 0 {
+        if reclaimed != 0 && crate::init::trace_vm() {
             let _ = writeln!(
                 Serial::emergency(),
                 "deados: file cache reclaimed pages={reclaimed} reason=view-unmap"
@@ -3024,7 +3030,7 @@ impl World {
             _ => Err(INVALID),
         }
         .unwrap_or_else(|e| e);
-        if crate::init::trace_loader() {
+        if status >= 0x80000000 && crate::init::trace_loader() {
             let _ = writeln!(
                 Serial::emergency(),
                 "deados: section pid={} service={:#x} status={status:#x} views={}",

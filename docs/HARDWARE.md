@@ -40,9 +40,12 @@ framebuffer validation. Check the loader screen for early failures and
 COM1 (115200 baud) for kernel messages. See the [DeadBoot guide](audits/deadboot.md)
 for the image layout, troubleshooting and verification steps.
 
-The kernel command line option `trace-vm` adds a COM1 line for each memory
-allocation and release that succeeds. `scripts/image.py --trace-vm` puts it in
-the first menu entry. Programs that allocate often run much slower with it.
+Routine memory operations write nothing to COM1 unless they fail. The kernel
+command line option `trace-vm` adds a line for each successful allocation and
+release, stack growth, page read from a mapped file or the paging disk, and
+reclaim of cached pages, and for the image pages that processes share.
+`scripts/image.py --trace-vm` puts it in the first menu entry. Programs that
+allocate often run much slower with it.
 
 PS/2 keyboard and mouse are admitted independently. The desktop can start
 without either. The i8042 driver negotiates the

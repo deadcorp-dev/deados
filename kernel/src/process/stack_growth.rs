@@ -160,11 +160,13 @@ impl World {
             &page.to_le_bytes()[..width as usize],
         )
         .expect("prevalidated retained TEB stack limit");
-        let _ = writeln!(
-            Serial::emergency(),
-            "deados: stack grown pid={} page={page:#x}",
-            world.pids[slot]
-        );
+        if crate::init::trace_vm() {
+            let _ = writeln!(
+                Serial::emergency(),
+                "deados: stack grown pid={} page={page:#x}",
+                world.pids[slot]
+            );
+        }
         true
     }
 }

@@ -22,8 +22,9 @@ pub(crate) fn trace_gui() -> bool {
 
 static TRACE_VM: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
-// Programs allocate often. A COM1 line for each call can take longer than
-// all of their other work.
+// Programs allocate, touch and release memory often. A COM1 line for each
+// success can take longer than all of their other work. Failures always
+// write one.
 pub(crate) fn trace_vm() -> bool {
     TRACE_VM.load(core::sync::atomic::Ordering::Relaxed)
 }

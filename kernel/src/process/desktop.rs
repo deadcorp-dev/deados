@@ -248,6 +248,19 @@ pub(crate) struct ProcessRuntime {
     startup_suspended: bool,
     /// One desktop input queue, plus worker message queues keyed by TID.
     pub(crate) gui_thread: Option<ThreadId>,
+    /// GUI operations that were refused at least once.
+    refused: u128,
+}
+impl ProcessRuntime {
+    /// Programs use some refusals as an answer, for example to find the end
+    /// of a list. The log needs only the first one of each operation.
+    /// Numbers that no operation has share the last bit.
+    pub(crate) fn first_refusal(&mut self, operation: u64) -> bool {
+        let bit = 1 << operation.min(127);
+        let first = self.refused & bit == 0;
+        self.refused |= bit;
+        first
+    }
 }
 struct LiveThread {
     impersonation: Option<Reference>,
@@ -2728,6 +2741,7 @@ impl World {
             strict_handles: false,
             startup_suspended: options.suspended != 0,
             gui_thread: None,
+            refused: 0,
         });
         // The 32-bit entry sees a return-address slot.
         let registers = if compat {

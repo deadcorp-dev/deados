@@ -1415,6 +1415,10 @@ README's commands, so each flush reached the drive.
 | 2 | After | 61 s | 13,000 | 1.41 million |
 | 2 | Before | 67 s | 27,500 | 1.91 million |
 
+These times include about 20 seconds in which the guest waited for pauses in
+the test script. The [later runs](#smaller-log) without them show a difference
+of 8 to 15 seconds.
+
 A first start on a new disk took 66 seconds and 19,800 commands.
 
 A test program measured single operations with the same cache mode and one
@@ -1432,7 +1436,9 @@ virtual CPU. Each kernel ran twice, alternating. All file contents were correct.
 
 The disk is no longer the main part of a start. Samples from a start of the new
 kernel covered 65 of 74 seconds. Commands to the disk took about 17 of them, 8
-of which were flushes. Writing the kernel log to COM1 took 13 seconds.
+of which were flushes. Writing the kernel log to COM1 took 13 seconds. About 40%
+of that log came from the option `trace-loader`, which `scripts/image.py` adds
+only to images with a verification tree.
 
 With a single flush, recovery after a power loss depends on the checksums and
 no longer on the order of the writes. QEMU recorded every write and flush of
@@ -1456,6 +1462,46 @@ These checks also ran on the changed kernel:
 
 All of this ran on one host with nested virtualization. Physical disks and
 controllers other than QEMU's PIIX3 IDE were not measured.
+
+### Smaller log
+
+Most of the remaining lines on COM1 reported routine successes. Steam alone hid
+two windows that were already hidden about 2,000 times in one start, and each
+call had a line. The kernel now writes less:
+
+- Opened files and directory queries have no line. Those lines named neither
+  the file nor the directory.
+- Stack growth, pages read from mapped files or the paging disk, reclaimed
+  cache pages and shared image pages have a line only with `trace-vm`.
+- `trace-loader` reports a section call only if it fails.
+- A refused GUI call has a line once per process and operation. Hiding a hidden
+  window has none.
+
+Failures, processes, windows and loaded modules still have their lines.
+
+The test script now reacts to each prompt and looks for the form all the time.
+The times above in this startup profile come from the older script, so compare
+them only with each other. The kernels alternated on an otherwise idle host,
+with a copy of the same used disk and `cache=writeback`. Private builds of both
+kernels mounted the verification tree without `trace-loader`, to match the
+options of a regular image.
+
+| Options | Kernel | Launch to form | Log at the form | Port accesses |
+| --- | --- | --- | --- | --- |
+| Regular | Before | 42, 47 and 41 s | 227 to 238 KB | 1.04 to 1.23 million |
+| Regular | Smaller log | 36, 35 and 37 s | 49 to 51 KB | 0.75 to 0.86 million |
+| `trace-loader` | Before the disk changes | 58 and 57 s | 441 to 456 KB | 1.82 to 1.86 million |
+| `trace-loader` | With the disk changes | 50 and 42 s | 439 to 440 KB | 1.18 to 1.53 million |
+| `trace-loader` | Smaller log | 35 and 37 s | 145 to 146 KB | 0.82 to 0.86 million |
+
+In the local page check of Chrome the log from launch on shrank from 131 to 145
+KB to 23 KB.
+
+The provider checks gave the same 1,397 values as the older kernel. Process,
+completion port and window checks also matched. `scripts/verify_compositor.py`
+passed with and without `trace-vm`, `scripts/verify_sleep.py` with S0 and S3,
+`scripts/verify_chrome.py` with its local page check, and the Setup check on
+the IDE channel. A paging disk was not tested.
 
 ## Interface references
 

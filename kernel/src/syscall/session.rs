@@ -1111,14 +1111,16 @@ fn service_call(world: &mut World, mut frame: Context) {
             Ok(Some(value)) => world.set_result(value),
             Ok(None) => {}
             Err(()) => {
-                let _ = writeln!(
-                    Serial::emergency(),
-                    "deados: GUI refused role={} op={} a={:#x} b={:#x}",
-                    world.roles[slot],
-                    frame.arg(0),
-                    frame.arg(1),
-                    frame.arg(2)
-                );
+                if world.task_mut(slot).first_refusal(frame.arg(0)) {
+                    let _ = writeln!(
+                        Serial::emergency(),
+                        "deados: GUI refused role={} op={} a={:#x} b={:#x}",
+                        world.roles[slot],
+                        frame.arg(0),
+                        frame.arg(1),
+                        frame.arg(2)
+                    );
+                }
                 world.set_result(u64::MAX);
             }
         },

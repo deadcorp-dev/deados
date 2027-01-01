@@ -907,11 +907,14 @@ pub(crate) fn call(world: &mut World, slot: usize, frame: &Context) -> Result<Op
                 _ => return Err(()),
             }.map_err(|_| ())?;
             world.present_desktop();
-            let _ = writeln!(
-                Serial::emergency(),
-                "deados: window show role={} hwnd={a} mode={b}",
-                world.roles[slot]
-            );
+            // Some programs hide a hidden window again and again.
+            if b != 0 || previous {
+                let _ = writeln!(
+                    Serial::emergency(),
+                    "deados: window show role={} hwnd={a} mode={b}",
+                    world.roles[slot]
+                );
+            }
             u64::from(previous)
         }
         abi::DESTROY if b <= 1 => {

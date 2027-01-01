@@ -41,6 +41,9 @@ impl ImagePool {
         self.counts
     }
     pub(super) fn report(&self, kind: &str, before: Counts) {
+        if !crate::init::trace_vm() {
+            return;
+        }
         let c = self.counts;
         let _ = writeln!(
             Serial::emergency(),

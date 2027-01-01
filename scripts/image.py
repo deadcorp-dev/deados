@@ -46,7 +46,7 @@ parser.add_argument('--d3d11-lab-runtime', type=Path,
 parser.add_argument('--qemu-s3', action='store_true',
     help='Use ACPI S3 for Sleep on the supported SeaBIOS guest')
 parser.add_argument('--trace-vm', action='store_true',
-    help='Write a line for each virtual memory allocation and release on COM1')
+    help='Write a line for each successful memory operation on COM1')
 parser.add_argument('--fixture-tree', type=Path,
     help='Add a verification-only tree of boot files to a new, private ISO')
 parser.add_argument('--fixture-writable', action='append', default=[], metavar='PATH',

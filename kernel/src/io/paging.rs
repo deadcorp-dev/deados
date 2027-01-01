@@ -82,11 +82,13 @@ impl PagingDisk {
             .read(slot.index(), &mut page)
             .map_err(|_| SpaceError::PagingIo)?;
         output.copy_from_slice(&page[offset..end]);
-        let _ = writeln!(
-            Serial::emergency(),
-            "deados: paging capture slot={}",
-            slot.index()
-        );
+        if crate::init::trace_vm() {
+            let _ = writeln!(
+                Serial::emergency(),
+                "deados: paging capture slot={}",
+                slot.index()
+            );
+        }
         Ok(())
     }
 }
@@ -110,11 +112,13 @@ impl PageIo for PagingDisk {
             .read(slot.index(), &mut page)
             .map_err(|_| SpaceError::PagingIo)?;
         Physical.initialize(frame.address(), &page)?;
-        let _ = writeln!(
-            Serial::emergency(),
-            "deados: paging page-in slot={}",
-            slot.index()
-        );
+        if crate::init::trace_vm() {
+            let _ = writeln!(
+                Serial::emergency(),
+                "deados: paging page-in slot={}",
+                slot.index()
+            );
+        }
         Ok(())
     }
     fn page_in_batch(&mut self, reads: &[PageRead<'_>]) -> Result<(), SpaceError> {
@@ -142,11 +146,13 @@ impl PageIo for PagingDisk {
         for (read, page) in reads.iter().zip(bytes.chunks_exact(PAGE_SIZE)) {
             Physical.initialize(read.frame.address(), page)?;
         }
-        let _ = writeln!(
-            Serial::emergency(),
-            "deados: paging page-in batch first={first} pages={}",
-            reads.len()
-        );
+        if crate::init::trace_vm() {
+            let _ = writeln!(
+                Serial::emergency(),
+                "deados: paging page-in batch first={first} pages={}",
+                reads.len()
+            );
+        }
         Ok(())
     }
 }
