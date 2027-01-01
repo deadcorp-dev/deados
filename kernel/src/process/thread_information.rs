@@ -24,23 +24,19 @@ impl World {
             .map_or(priority, |p| p.min(priority))
     }
 
-    fn open_thread_id(
+    pub(super) fn open_thread_by_id(
         &mut self,
         slot: usize,
+        access: u32,
         id: u64,
-        access: u64,
-        inherit: u64,
+        flags: HandleFlags,
     ) -> Result<u32, u32> {
-        if inherit != 0 {
-            return Err(0xc00000bb);
-        }
-        let access = u32::try_from(access).map_err(|_| INVALID)?;
         let live = self
             .live_threads
             .iter()
             .flatten()
             .find(|t| u64::from(t.tid.raw()) == id)
-            .ok_or(INVALID)?;
+            .ok_or(0xc000000bu32)?; // STATUS_INVALID_CID
         if live.slot != slot
             && self.compositor.channel.owns(self.pids[live.slot])
             && access & !(0x100000 | 0x800 | 0x40) != 0
@@ -53,13 +49,7 @@ impl World {
             .inspect_mut(self.process_refs[slot].as_ref().unwrap())
             .unwrap();
         p.handles_mut()
-            .open(
-                self.thread_objects,
-                &live.reference,
-                &token,
-                access,
-                HandleFlags::default(),
-            )
+            .open(self.thread_objects, &live.reference, &token, access, flags)
             .map(|h| h.raw())
             .map_err(|e| {
                 if e == deados_kernel::objects::Error::Capacity {
@@ -76,7 +66,6 @@ impl World {
         op: u64,
         h: u64,
         arg: u64,
-        extra: u64,
     ) -> Result<u32, u32> {
         if op == 25 || op == 26 {
             let current = self.scheduler.current().ok_or(BAD_HANDLE)?;
@@ -86,9 +75,6 @@ impl World {
                 thread.last_status = h as u32;
             }
             return Ok(thread.last_status);
-        }
-        if op == 17 {
-            return self.open_thread_id(slot, h, arg, extra);
         }
         if op == 20 || op == 27 {
             self.account_cpu(1)

@@ -391,6 +391,27 @@ fn search_from(
     }
     Err(missing(other))
 }
+/// Whether a process may map an image as executable. The binary signature
+/// policy admits only the providers of DeadOS, the files of the boot volume's
+/// system directories. DeadOS does not evaluate Authenticode signatures.
+pub(in crate::process) fn permits_signer(world: &World, slot: usize, node: Node<'static>) -> bool {
+    !world.task(slot).system_images_only || system_file(world, node)
+}
+/// Whether a file is a read-only one of the boot volume's system directories.
+fn system_file(world: &World, node: Node<'static>) -> bool {
+    let Ok(path) = world.files.name(node) else {
+        return false;
+    };
+    [UserLayout::Native64, UserLayout::Compat32]
+        .iter()
+        .any(|&layout| {
+            let directory = super::system_directory(layout);
+            path.len() > directory.len()
+                && path[directory.len()] == 92
+                && same(&path[..directory.len()], &directory)
+        })
+        && world.files.info(node).is_ok_and(|info| !info.writable)
+}
 fn add_node(
     world: &mut World,
     slot: usize,
@@ -407,8 +428,18 @@ fn add_node(
         }
         return Ok(catalog.get(index).unwrap().base);
     }
-    let token = world.effective_token(slot);
-    super::admit_image(&world.files, &world.file_objects, token, node)?;
+    // Windows resolves an API set contract without opening a file. A contract
+    // that has its own DLL here therefore needs no access to that file.
+    let contract = ["api-ms-win-", "ext-ms-win-"]
+        .iter()
+        .any(|set| name.as_str().starts_with(set));
+    if !(contract && system_file(world, node)) {
+        let token = world.effective_token(slot);
+        super::admit_image(&world.files, &world.file_objects, token, node)?;
+    }
+    if !permits_signer(world, slot, node) {
+        return Err(577); // ERROR_INVALID_IMAGE_HASH
+    }
     let file = world.stage_loader_image(node)?;
     if file.characteristics & 0x2000 == 0
         || catalog.get(0).is_some_and(|module| module.file.machine() != file.machine())

@@ -3,9 +3,15 @@
 //! `deados_kernel::process::exceptions`.
 use super::World;
 use crate::arch::{faults::UserFault, user::Context};
-use deados_kernel::process::exceptions::{
-    self as layout, Fault, Record, Registers, STATUS_ACCESS_VIOLATION, amd64, i386,
+use deados_abi as abi;
+use deados_kernel::{
+    objects::Handle,
+    process::exceptions::{
+        self as layout, Fault, Record, Registers, STATUS_ACCESS_VIOLATION, amd64, i386,
+    },
 };
+
+const STATUS_INVALID_HANDLE: u32 = 0xc000_0008;
 
 pub(super) fn registers(context: &Context) -> Registers {
     let c = context;
@@ -198,6 +204,98 @@ impl World {
         self.read_context(slot, address, &mut state)?;
         restore(&state, &mut self.scheduler.current_context_mut().unwrap().registers);
         Ok(())
+    }
+
+    /// Whether a service call names a handle that is not open in its process.
+    /// Null, pseudo handles and handles of the wrong type only fail the call,
+    /// and so do closing a handle and the source of a duplicate.
+    pub(crate) fn names_stray_handle(&self, slot: usize, service: u64, call: &Context) -> bool {
+        let book = self
+            .processes
+            .inspect(self.process_refs[slot].as_ref().unwrap())
+            .unwrap()
+            .handles();
+        let stray = |value: u64| {
+            value != 0
+                && value < 0x8000_0000
+                && book.granted_access(Handle::from_raw(value as u32)).is_err()
+        };
+        match service {
+            0x04
+            | 0x06
+            | 0x08
+            | 0x0d
+            | 0x11
+            | 0x16
+            | 0x17
+            | 0x18
+            | 0x19
+            | 0x1e
+            | 0x24
+            | 0x27
+            | 0x28
+            | 0x2a
+            | 0x2c
+            | 0x2f
+            | 0x30
+            | 0x3a
+            | 0x3f
+            | 0x4b
+            | 0x133
+            | 0x14d
+            | abi::PROCESS_POLICY_SERVICE
+            | abi::MEMORY_PROTECT_SERVICE
+            | abi::MEMORY_QUERY_SERVICE => stray(call.arg(0)),
+            abi::SYNC_SERVICE => {
+                matches!(
+                    call.arg(0),
+                    abi::SYNC_SET_EVENT
+                        ..=abi::SYNC_RELEASE_SEMAPHORE
+                            | abi::SYNC_SET_TIMER
+                            | abi::SYNC_CANCEL_TIMER
+                            | abi::SYNC_SIGNAL
+                ) && stray(call.arg(1))
+            }
+            abi::WAIT_MANY_SERVICE => (0..call.arg(0).min(abi::MAX_WAIT_OBJECTS as u64))
+                .any(|i| self.read(slot, call.arg(1) + i * 8).is_ok_and(stray)),
+            abi::HANDLE_SERVICE if call.arg(0) == abi::HANDLE_DUPLICATE => self
+                .read::<abi::HandleDuplicate>(slot, call.arg(1))
+                .is_ok_and(|request| {
+                    stray(request.source_process) || stray(request.target_process)
+                }),
+            // Operations that create a thread, or that concern only the
+            // caller, have no handle.
+            abi::THREAD_SERVICE => {
+                !matches!(call.arg(0), 0 | 1 | 3 | 4 | 13 | 25 | 26) && stray(call.arg(1))
+            }
+            abi::HANDLE_SERVICE | abi::AFFINITY_SERVICE => stray(call.arg(1)),
+            abi::JOB_SERVICE => call.arg(0) != 0 && stray(call.arg(1)),
+            abi::COMPLETION_SERVICE => {
+                matches!(call.arg(0), 1..=3 | abi::COMPLETION_WAIT) && stray(call.arg(1))
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether the current thread's completed call must raise an exception.
+    pub(crate) fn failed_strict_handle_check(&mut self, service: u64) -> bool {
+        let task = self.scheduler.current_context_mut().unwrap();
+        let (slot, call) = (task.slot, task.registers);
+        self.task(slot).strict_handles
+            && call.result() as u32 == STATUS_INVALID_HANDLE
+            && self.names_stray_handle(slot, service, &call)
+    }
+
+    /// Raise STATUS_INVALID_HANDLE at the return address of the current call.
+    /// A handler that continues execution receives the failed call's result.
+    pub(crate) fn raise_invalid_handle(&mut self, slot: usize) {
+        let mut context = self.scheduler.current_context_mut().unwrap().registers;
+        let record = Record::new(STATUS_INVALID_HANDLE, context.pc(), &[]);
+        if self.deliver_exception(slot, &record, &mut context).is_ok() {
+            self.scheduler.current_context_mut().unwrap().registers = context;
+        } else {
+            self.exit(slot, STATUS_INVALID_HANDLE as i32);
+        }
     }
 
     /// NtRaiseException. A first-chance raise is delivered to the thread's

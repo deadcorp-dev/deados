@@ -1088,7 +1088,8 @@ profile. The test harness used a staged ISO and captured the desktop via
 QMP. The following equivalent options stage a new copy. Add --app-window
 for the app variant. The diagnostic --no-sandbox flag disables Chrome
 process isolation. Keep this experiment offline with trusted test files
-and a throwaway profile. Sandboxed browsing remains unverified.
+and a throwaway profile. The [browser sandbox](#browser-sandbox) section
+covers the same page without that flag.
 
 ~~~sh
 python3 -B scripts/verify_chrome.py \
@@ -1211,6 +1212,113 @@ file and compared it. It passed with 4, 128, 256 and 1,024 entries on QEMU
 Color fonts, OpenType features beyond the kern table, font sets and large
 text drawn as outlines were not tested in the browser.
 
+## Browser sandbox
+
+Chromium's [sandbox](https://chromium.googlesource.com/chromium/src/+/main/docs/design/sandbox.md)
+starts each child suspended with a restricted token, a job and a private
+desktop. The browser writes settings and NTDLL patches into the child
+before it runs. The child then lowers its own integrity, drops its startup
+token and applies the remaining mitigations. Without `--no-sandbox` the
+unmodified system refused the first of those writes, and the browser
+stopped every child. The missing parts were:
+
+- Allocation, protection and writes in a suspended child, including image
+  pages, and the real system call stubs that the browser patches in the
+  child's AMD64 NTDLL.
+- Opening processes, threads and tokens through NTDLL, job notifications
+  on a completion port, handle duplication with reduced rights, and the
+  signature and strict handle policies.
+- Lowering the integrity of a live token, and the access rules that follow
+  for processes, pipes, sections and synchronization objects.
+- Drawing by the sandboxed graphics process. It stays on the interactive
+  desktop at low integrity and calls GetDC on the browser's window. DeadOS
+  refused such a token, so the window stayed blank.
+- Loading `api-ms-win-core-realtime-l1-1-1.dll` after the lockdown. Windows
+  resolves the contract without opening a file. DeadOS checked access to
+  its forwarder DLL and the renderer stopped at a breakpoint.
+- Room for the processes. The guest limit was 12, and Chrome could not start
+  the renderer of its status page. It is 24 now, with larger tables for
+  pipes and overlapped requests. Chrome also gives each sandboxed child a
+  job, so the session holds 32 jobs instead of 16. One job can hold all 24
+  processes instead of 8.
+
+The [process isolation probe](../../user/tests/modules/process_isolation.rs)
+plays both the browser and its children. Its exit code has one bit per
+group. The [drawing probe](../../user/tests/modules/parent_client_dc.rs)
+has an ordinary child, a grandchild, a restricted token at low integrity, a
+deny-only token at untrusted integrity and a job with a handle restriction
+draw into three kinds of windows of another process. Both print the source
+line of each failed check. Build them with the command from
+[window occlusion](#window-occlusion-without-workarounds) and the new
+source name. Neither needs elevation.
+
+| System | Isolation, x64 and x86 | Drawing, x64 and x86 |
+| --- | --- | --- |
+| Windows 11 10.0.26300 AMD64, non-elevated | 0 | 0 |
+| DeadOS AMD64 before the change | Not loaded, NtOpenProcess missing | 0x1000FFE |
+| DeadOS AMD64 after the change | 0 | 0 |
+
+The isolation probe also passed on two and four vCPUs and the drawing probe
+on two. The 1,382 results of the provider suite were the same as before. The
+workspace library run passed 1,128 tests with 18 ignored.
+
+Chrome 159.0.8154.113 then ran the unmodified page check of
+verify_chrome.py with its sandbox, its JIT compiler and a separate graphics
+process. The guest had one KVM vCPU and no network adapter:
+
+~~~sh
+python3 -B scripts/verify_chrome.py \
+  --kvm --scsi-cd --cpus 1 --memory-mib 4096 --fat-profile \
+  --page-check --interact-delay 20 --seconds 360 --until-exit \
+  --arguments ' --no-first-run --use-gl=angle --use-angle=swiftshader --disable-gpu-compositing --ipc-connection-timeout=900 --user-data-dir=c:\p --disable-extensions --disable-background-networking --disable-gpu-shader-disk-cache --disable-component-update --disable-sync'
+~~~
+
+The check accepted the page before and after Space and exited zero in under
+two minutes. The page needs none of `--no-sandbox`, `--js-flags=--jitless`,
+`--in-process-gpu` or `--renderer-process-limit=1` any longer.
+
+`chrome://sandbox` lists the renderers and the storage service as Lockdown at
+untrusted integrity and the graphics process as Limited at low integrity.
+Every mitigation value is zero. The network service is not sandboxed, which
+is Chrome's default. With `--no-sandbox` the page lists every process as not
+sandboxed.
+
+### Pending pipe reads
+
+With 24 processes but the old tables, Chrome's window stopped responding in
+three of four runs with the sandbox. The guests had two vCPUs and ran two at
+a time. A thread dump and Chrome's public symbols placed the browser's main
+thread in a synchronous call to the graphics process. Chrome keeps one read
+pending on each end of each pipe, and 62 of the 64 overlapped requests were
+in use. Once the rest were taken, reads and writes failed with
+STATUS_INSUFFICIENT_RESOURCES, and a lost message left the call waiting
+forever. Four of four runs without the
+sandbox stayed responsive. What kept those below the limit was not traced.
+
+The session now has 256 overlapped requests and 96 pipes. All eight repeated
+runs took later input. Seven opened the status page. In the other the address
+typed during startup became a web search, which was not traced. The
+[capacity probe](../../user/tests/modules/completion_capacity.rs) now keeps
+80 pipe reads pending on one port, completes them in reverse order and then
+opens 80 pipes, three times over.
+
+| System | Capacity, x64 and x86 |
+| --- | --- |
+| Windows 11 10.0.26300 AMD64, non-elevated | 0 |
+| DeadOS AMD64 before the change | 1564, the 65th pending read |
+| DeadOS AMD64 after the change | 0 |
+
+The following limits remain:
+
+- This Chrome sandbox is weaker than on Windows. AppContainer, creation-time
+  mitigations and most process mitigations are unsupported. Chrome runs
+  without them.
+- Chrome keeps two vCPUs busy for about a minute after launch, with and
+  without the sandbox. Input during that time is handled late.
+- The Crashpad handler still exits at startup, with and without the sandbox.
+- Live sites were not repeated with the sandbox. Use an offline, disposable
+  guest until they have been.
+
 ## Live HTTP in an isolated guest
 
 Chrome 159.0.8154.58 displayed the [CERN homepage](http://info.cern.ch/)
@@ -1275,7 +1383,8 @@ in a regular Chrome tab. Use the local rendering command above with
 Use this diagnostic configuration only in the isolated disposable guest.
 The default command without the diagnostic arguments keeps the sandbox.
 In the sandboxed attempt, child processes exited with status 1 after
-unsupported startup allocations and the tab failed.
+unsupported startup allocations and the tab failed. The
+[later sandbox support](#browser-sandbox) was tested with a local page only.
 
 Restricted QEMU networking forwards port 443 on two guest addresses to
 `www.microsoft.com` and `cdn-dynmedia-1.microsoft.com`. Chrome maps only

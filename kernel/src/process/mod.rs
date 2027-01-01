@@ -70,6 +70,9 @@ pub struct Process<'f, const H: usize = 64> {
     state: State,
     image: ProcessImage,
     token: Token,
+    /// Mandatory label from the token at creation. Lowering the token later
+    /// does not open the process to other processes of the lower level.
+    level: u32,
     handles: HandleTable<H>,
     dacl: Option<&'f [u8]>,
     token_default:[u8;1024],
@@ -127,6 +130,7 @@ impl<'f, const H: usize> Process<'f, H> {
             id,
             state: State::Created,
             image,
+            level: token.integrity(),
             token,
             handles: HandleTable::new(),
             dacl,
@@ -186,6 +190,12 @@ impl<'f, const H: usize> Process<'f, H> {
     pub fn token(&self) -> &Token {
         &self.token
     }
+    pub fn level(&self) -> u32 {
+        self.level
+    }
+    pub fn lower_integrity(&mut self, level: u32) -> Result<(), crate::security::Error> {
+        self.token.lower_integrity(level)
+    }
     pub fn adjust_privilege(
         &mut self,
         privilege: crate::security::Privilege,
@@ -233,7 +243,12 @@ impl<'f, const H: usize> Process<'f, H> {
     }
 }
 impl<const H: usize> Secured for Process<'_, H> {
-    fn write_level(&self)->u32{self.token.integrity()}
+    fn write_level(&self) -> u32 {
+        self.level
+    }
+    fn no_read_up(&self) -> bool {
+        true
+    }
     fn descriptor(&self) -> Descriptor<'_> {
         Descriptor {
             owner: self.token.user(),

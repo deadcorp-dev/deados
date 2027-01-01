@@ -3,8 +3,8 @@ mod access;
 mod sid;
 mod token;
 pub use access::{
-    Descriptor, GenericMapping, Grant, check_access, check_labeled_access, mandatory_write_level,
-    validate_dacl,
+    Descriptor, GenericMapping, Grant, Label, check_access, check_labeled_access,
+    mandatory_write_level, validate_dacl, write_allow_list,
 };
 pub use sid::Sid;
 pub use token::{GroupAttributes, Privilege, Token};

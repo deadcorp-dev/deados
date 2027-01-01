@@ -69,15 +69,9 @@ impl Port {
 }
 impl World {
     pub(in super::super) fn poll_serial(&mut self) {
-        if self.channels.pipes[SERIAL].id != [0, 0]
-            && self
-                .completions
-                .pending
-                .iter()
-                .flatten()
-                .any(|op| op.channel.is_some() && self.channels.pipes[SERIAL].id.contains(&op.id))
-        {
-            self.pump_channels()
+        let ids = self.channels.pipes[SERIAL].id;
+        if ids != [0, 0] {
+            self.pump_channels(ids)
         }
     }
     pub(super) fn serial_open(&mut self, slot: usize, a: [u64; 8]) -> Result<u32, u32> {
@@ -101,7 +95,8 @@ impl World {
         p.id[side] = id;
         p.incoming[side].clear();
         self.channels.serial[side] = Port::new();
-        self.pump_channels();
+        let ids = self.channels.pipes[SERIAL].id;
+        self.pump_channels(ids);
         Ok(h)
     }
     pub(super) fn serial_control(
@@ -185,7 +180,8 @@ impl World {
             }
             _ => return Err(INVALID),
         }
-        self.pump_channels();
+        let ids = self.channels.pipes[SERIAL].id;
+        self.pump_channels(ids);
         Ok(0)
     }
 
@@ -232,7 +228,7 @@ impl World {
                     remote.errors |= 4
                 }
                 let mask = 0xffu8 >> (8 - local.dcb.bits.min(remote.dcb.bits));
-                for b in &mut q.data[q.used..q.used + w.size] {
+                for b in &mut self.channels.bytes[SERIAL][peer][q.used..q.used + w.size] {
                     *b &= mask
                 }
                 q.used += w.size;
@@ -254,7 +250,7 @@ impl World {
         }
         let n = have.min(w.size);
         self.channel_copy(slot, SERIAL, side, w.address, n, false)?;
-        self.channels.pipes[SERIAL].incoming[side].consume(n);
+        self.channels.consume(SERIAL, side, n);
         Ok((0, n as u32))
     }
 }

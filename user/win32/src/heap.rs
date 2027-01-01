@@ -209,7 +209,7 @@ pub unsafe extern "system" fn VirtualQuery(
     unsafe { VirtualQueryEx(usize::MAX, address, information, length) }
 }
 
-mod catalog;
+pub(crate) mod catalog;
 use catalog::*;
 #[repr(C)]
 #[derive(Clone, Copy)]

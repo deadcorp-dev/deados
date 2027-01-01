@@ -35,7 +35,11 @@ static mut STREAMS: Streams = Streams::new();
 fn system_affinity() -> u64 {
     (1u64 << arch::smp::online_count()) - 1
 }
-const SLOTS: usize = 12;
+const GENERIC_READ: u32 = 0x8000_0000;
+const GENERIC_ALL: u32 = 0x1000_0000;
+// A browser isolates every site and service in a process of its own. The
+// job, pipe, endpoint and overlapped request tables are sized for this many.
+const SLOTS: usize = 24;
 // The stopped BSP constructs a single session. Keep both live and rollback
 // catalogues out of the boot stack, including during World construction.
 type Catalogues = [deados_kernel::process::modules::Catalog<'static, { loader::MODULES }>; SLOTS];
@@ -117,6 +121,8 @@ mod development;
 mod snapshot;
 #[path = "requests.rs"]
 mod requests;
+#[path = "native.rs"]
+mod native;
 mod tokens;
 mod stations;
 #[path = "jobs.rs"]
@@ -234,12 +240,12 @@ pub(crate) struct ProcessRuntime {
     pub(crate) shutdown_level: u32,
     pub(crate) memory_priority: u8,
     pub(crate) prohibit_dynamic_code: bool,
+    /// Map only images from the system directories as executable.
+    pub(crate) system_images_only: bool,
+    /// Raise STATUS_INVALID_HANDLE when a call names a handle that is not open.
+    pub(crate) strict_handles: bool,
     /// Ends permanently when the primary thread first becomes runnable.
     startup_suspended: bool,
-    /// Optional private data reservation for a child created suspended.
-    pub(crate) startup_data: Option<deados_kernel::memory::Region>,
-    /// Separate startup reservation. Only the child can supply its contents.
-    pub(crate) startup_reservation: Option<deados_kernel::memory::Region>,
     /// One desktop input queue, plus worker message queues keyed by TID.
     pub(crate) gui_thread: Option<ThreadId>,
 }
@@ -267,7 +273,12 @@ struct ThreadObject {
     ticks: [u64; 2],
 }
 impl Secured for ThreadObject {
-    fn write_level(&self)->u32{self.level}
+    fn write_level(&self) -> u32 {
+        self.level
+    }
+    fn no_read_up(&self) -> bool {
+        true
+    }
     fn descriptor(&self) -> Descriptor<'_> {
         Descriptor {
             owner: self.owner,
@@ -400,8 +411,8 @@ pub(crate) struct World {
     firmware: &'static arch::power::Tables,
     battery: Option<crate::drivers::elitebook::Monitor>,
     firmware_type: deados_bootinfo::Firmware,
-    jobs: &'static mut ObjectStore<jobs::Job, 16>,
-    endpoints: &'static mut ObjectStore<channels::End, 128>,
+    jobs: &'static mut ObjectStore<jobs::Job, 32>,
+    endpoints: &'static mut ObjectStore<channels::End, { channels::ENDPOINTS }>,
     channels: &'static mut channels::Channels,
     consoles: &'static mut consoles::Links,
     ports: &'static mut ObjectStore<completion::Port, COMPLETION_PORTS>,
@@ -731,8 +742,8 @@ pub(crate) unsafe fn run(
         primary_tokens: boot_store!(tokens::Primary, 32),
         primary_changes:[None;SLOTS],
         power_requests: boot_store!(requests::Request, 32),
-        jobs: boot_store!(jobs::Job, 16),
-        endpoints: boot_store!(channels::End, 128),
+        jobs: boot_store!(jobs::Job, 32),
+        endpoints: boot_store!(channels::End, { channels::ENDPOINTS }),
         consoles: {
             static mut LINKS: consoles::Links = consoles::Links::new();
             // The BSP is the only owner of the stopped session.
@@ -2442,14 +2453,23 @@ impl World {
             token.set_privilege(Privilege::Shutdown, false);
             // The desktop session permits directory traversal by default.
             token.set_privilege(Privilege::ChangeNotify, true);
-            (token,[0;1024])
+            let mut default_dacl = [0; 1024];
+            deados_kernel::security::write_allow_list(
+                &mut default_dacl,
+                &[
+                    (token.user(), GENERIC_ALL),
+                    (Sid::ADMINISTRATORS, GENERIC_ALL),
+                ],
+            );
+            (token, default_dacl)
         };
         if block_children {
             token.block_child_processes();
         }
         let desktop=parameters.desktop;
         if desktop.is_empty(){
-            if parent.is_some_and(|p|self.private_desktop(p)) || token.integrity()<0x2000{return Err(5)}
+            // The interactive desktop admits low integrity, as on Windows.
+            if parent.is_some_and(|p|self.private_desktop(p)) || token.integrity()<0x1000{return Err(5)}
         }else if desktop.len()>255 || desktop.contains(&0) || !desktop.contains(&92){return Err(87)}
         let source = self.files.immutable_bytes(node);
         let role = crate::init::files::PROGRAMS
@@ -2704,9 +2724,9 @@ impl World {
             shutdown_level: 0x280,
             memory_priority: 5,
             prohibit_dynamic_code: false,
+            system_images_only: false,
+            strict_handles: false,
             startup_suspended: options.suspended != 0,
-            startup_data: None,
-            startup_reservation: None,
             gui_thread: None,
         });
         // The 32-bit entry sees a return-address slot.
@@ -2955,7 +2975,7 @@ impl World {
             } else if self.jobs.inspect(object).is_ok() {
                 let kill = self.job_last_close(object);
                 if let Some(job)=book.close(self.jobs, handle).map_err(|_| 0xc0000008u32)?{
-                    self.global_atoms.retire(job.namespace);
+                    self.final_job(job);
                 }
                 for (target, member) in kill.into_iter().enumerate() {
                     if member {
@@ -3089,7 +3109,7 @@ impl World {
             network.ip.client.release(self.pids[slot]);
         }
         self.cancel_slot_io(slot);
-        self.leave_job(slot);
+        self.leave_job(slot, status);
         self.detach_compositor(slot);
         self.retire_graphics(slot);
         self.gui.remove_owner(self.pids[slot]);

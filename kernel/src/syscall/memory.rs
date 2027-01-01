@@ -7,6 +7,7 @@ const INVALID: u32 = 0xc000000d;
 const FAULT: u32 = 0xc0000005;
 const UNSUPPORTED: u32 = 0xc00000bb;
 const CONFLICT: u32 = 0xc0000018;
+const VM_OPERATION: u32 = 8;
 fn region_error(error: RegionError) -> u32 {
     match error {
         RegionError::Capacity => 0xc0000017,
@@ -27,7 +28,7 @@ fn space_error(error: SpaceError) -> u32 {
     }
 }
 fn protect(value: u64) -> Result<Protection, u32> {
-    match value {
+    match value as u32 {
         1 => Ok(Protection::NoAccess),
         2 => Ok(Protection::Read),
         4 => Ok(Protection::ReadWrite),
@@ -35,7 +36,7 @@ fn protect(value: u64) -> Result<Protection, u32> {
         0x20 => Ok(Protection::ExecuteRead),
         0x40 => Ok(Protection::ExecuteReadWrite),
         0x8 | 0x80 => Err(0xc0000045),
-        _ if value == 0 || value & 0xff == 0 || (value & 0xff).count_ones() != 1 => Err(0xc0000045),
+        value if value & 0xff == 0 || (value & 0xff).count_ones() != 1 => Err(0xc0000045),
         _ => Err(UNSUPPORTED),
     }
 }
@@ -120,40 +121,26 @@ fn page_range(base: u64, bytes: u64) -> Result<(u64, u64), u32> {
         .ok_or(INVALID)?;
     Ok((start, end - start))
 }
-/// Keep operand storage in the caller's address space even when a
-/// creator supplies a private startup buffer to a suspended child.
-fn allocation_owner(world: &World, caller: usize, handle: u64) -> Result<usize, u32> {
-    if handle == u64::MAX {
-        return Ok(caller);
-    }
-    let child = target(world, caller, handle, 8)?; // PROCESS_VM_OPERATION
-    if child == caller {
-        return Err(UNSUPPORTED);
-    }
-    world.check_startup_child(caller, child)?;
-    Ok(child)
-}
-
+/// The operands always belong to the caller. Access to the process whose
+/// memory changes depends only on the rights of the handle.
 fn allocate(world: &mut World, caller: usize, frame: &Context) -> Result<(), u32> {
     if frame.arg(2) != 0 {
         return Err(UNSUPPORTED);
     }
-    let slot = allocation_owner(world, caller, frame.arg(0))?;
+    let slot = target(world, caller, frame.arg(0), VM_OPERATION)?;
     let operands = RangeOperands::new(frame, frame.arg(3));
     let (requested, bytes) = operands.capture(world, caller)?;
-    let flags: u64 = world.arg(caller, frame, 4).map_err(|_| FAULT)?;
+    // Callers leave the upper half of a 32-bit stack argument undefined.
+    let flags = world.arg(caller, frame, 4).map_err(|_| FAULT)? as u32;
     let protection: u64 = world.arg(caller, frame, 5).map_err(|_| FAULT)?;
-    const MEM_RESET: u64 = 0x80000;
+    const MEM_RESET: u32 = 0x80000;
     if flags & MEM_RESET != 0 {
         if flags != MEM_RESET || bytes == 0 {
             return Err(INVALID);
         }
-        if slot != caller {
-            return Err(UNSUPPORTED);
-        }
         // Validate the protection without applying it. Write-copy values
         // are valid here even though private commits cannot use them.
-        if !matches!(protection, 8 | 0x80) {
+        if !matches!(protection as u32, 8 | 0x80) {
             protect(protection)?;
         }
         // Build 26100 selects only pages wholly inside the supplied range.
@@ -164,45 +151,22 @@ fn allocate(world: &mut World, caller: usize, frame: &Context) -> Result<(), u32
             return Err(CONFLICT);
         }
         operands.check_width(base, count)?;
-        if operands.overlaps(base, count) {
+        if slot == caller && operands.overlaps(base, count) {
             return Err(UNSUPPORTED);
         }
         operands.prepare(world, caller)?;
         world.edit_space(slot, |edit| edit.reset_private(base, count)).map_err(space_error)?;
         return operands.publish(world, caller, base, count);
     }
-    const MEM_TOP_DOWN: u64 = 0x0010_0000;
+    const MEM_TOP_DOWN: u32 = 0x0010_0000;
     let top_down = flags & MEM_TOP_DOWN != 0;
     let flags = flags & !MEM_TOP_DOWN;
     if flags & !0x3000 != 0 || flags & 0x3000 == 0 {
         return Err(UNSUPPORTED);
     }
     let protection = protect(protection)?;
-    if protection.executable() && world.task(slot).prohibit_dynamic_code {
-        return Err(0xc0000604);
-    }
+    check_dynamic_code(world, caller, protection)?;
     if slot != caller {
-        // The separate reservation may acquire demand-zero pages, but
-        // never becomes a destination for transfers from another process.
-        let child = world.task(slot);
-        let allowed = match (flags, protection) {
-            (0x1000, _) if requested != 0 => !protection.executable(),
-            (0x1000 | 0x3000, Protection::ReadWrite) => {
-                child.startup_data.is_none() && requested == 0
-            }
-            (0x2000, Protection::NoAccess) => child.startup_reservation.is_none(),
-            _ => false,
-        };
-        if !allowed || bytes > 65536 {
-            if crate::init::trace_loader() {
-                let _ = writeln!(
-                    crate::drivers::serial::Serial::emergency(),
-                    "deados: unsupported startup allocation pid={} bytes={bytes} flags={flags:#x} protection={protection:?}",
-                    world.pids[slot]
-                );
-            }
-            return Err(UNSUPPORTED);
-        }
         operands.prepare(world, caller)?;
     }
     let priority = world.allocation_priority(slot);
@@ -228,28 +192,6 @@ fn allocate(world: &mut World, caller: usize, frame: &Context) -> Result<(), u32
         (base, count, None)
     };
     operands.check_width(base, count)?;
-    let mut added = 0u16;
-    if slot != caller {
-        if count > 65536 {
-            return Err(UNSUPPORTED);
-        }
-        if !reserve {
-            let child = world.task(slot);
-            if !child.startup_reservation.is_some_and(|region| region.contains(base, count)) {
-                return Err(CONFLICT);
-            }
-            // Only admit zero-filled pages and identical recommits. On
-            // output failure retire just the newly charged pages.
-            let space = child.space.as_ref().unwrap();
-            for (index, page) in (base..base + count).step_by(4096).enumerate() {
-                match space.protection_run(page, page + 4096).0 {
-                    None => added |= 1 << index,
-                    Some(old) if old == protection => {}
-                    Some(_) => return Err(UNSUPPORTED),
-                }
-            }
-        }
-    }
     if flags & 0x1000 != 0 {
         if slot == caller && !protection.writable() && operands.overlaps(base, count) {
             return Err(INVALID);
@@ -280,24 +222,8 @@ fn allocate(world: &mut World, caller: usize, frame: &Context) -> Result<(), u32
             world.edit_space(slot, |edit| edit.unmap_range(base, count))
                 .map_err(space_error)?;
             world.task_mut(slot).regions.release(base).map_err(region_error)?;
-        } else if added != 0 {
-            world.edit_space(slot, |edit| {
-                for (index, page) in (base..base + count).step_by(4096).enumerate() {
-                    if added & (1 << index) != 0 {
-                        edit.unmap_range(page, 4096)?;
-                    }
-                }
-                Ok(())
-            }).map_err(space_error)?;
         }
         return Err(status);
-    }
-    if slot != caller && reserve {
-        if protection == Protection::NoAccess {
-            world.task_mut(slot).startup_reservation = pending;
-        } else {
-            world.task_mut(slot).startup_data = pending;
-        }
     }
     if crate::init::trace_vm() {
         let _ = writeln!(
@@ -310,10 +236,11 @@ fn allocate(world: &mut World, caller: usize, frame: &Context) -> Result<(), u32
     Ok(())
 }
 fn free(world: &mut World, caller: usize, frame: &Context) -> Result<(), u32> {
-    let slot = allocation_owner(world, caller, frame.arg(0))?;
+    let slot = target(world, caller, frame.arg(0), VM_OPERATION)?;
     let operands = RangeOperands::new(frame, frame.arg(2));
     let (requested, size) = operands.capture(world, caller)?;
-    if !matches!(frame.arg(3), 0x4000 | 0x8000) {
+    let kind = frame.arg(3) as u32;
+    if !matches!(kind, 0x4000 | 0x8000) {
         return Err(UNSUPPORTED);
     }
     let region = world
@@ -322,8 +249,8 @@ fn free(world: &mut World, caller: usize, frame: &Context) -> Result<(), u32> {
         .containing(requested, size)
         .filter(|r| r.private())
         .ok_or(0xc000001au32)?;
-    let (base, bytes) = if frame.arg(3) == 0x8000 || size == 0 {
-        if requested != region.base || frame.arg(3) == 0x8000 && size != 0 {
+    let (base, bytes) = if kind == 0x8000 || size == 0 {
+        if requested != region.base || kind == 0x8000 && size != 0 {
             return Err(INVALID);
         }
         (region.base, region.bytes)
@@ -336,12 +263,6 @@ fn free(world: &mut World, caller: usize, frame: &Context) -> Result<(), u32> {
     operands.check_width(base, bytes)?;
     // Both output operands must remain writable when the operation completes.
     if slot != caller {
-        let child = world.task(slot);
-        if frame.arg(3) != 0x8000
-            || !(child.startup_data == Some(region) || child.startup_reservation == Some(region))
-        {
-            return Err(UNSUPPORTED);
-        }
         operands.prepare(world, caller)?;
     } else if operands.overlaps(base, bytes) {
         return Err(INVALID);
@@ -349,28 +270,19 @@ fn free(world: &mut World, caller: usize, frame: &Context) -> Result<(), u32> {
     world
         .edit_space(slot, |edit| edit.unmap_range(base, bytes))
         .map_err(space_error)?;
-    if frame.arg(3) == 0x8000 {
+    if kind == 0x8000 {
         world
             .task_mut(slot)
             .regions
             .release(region.base)
             .expect("retired private reservation");
     }
-    if slot != caller {
-        let child = world.task_mut(slot);
-        if child.startup_reservation == Some(region) {
-            child.startup_reservation = None;
-        } else {
-            child.startup_data = None;
-        }
-    }
     operands.publish(world, caller, base, bytes)?;
     if crate::init::trace_vm() {
         let _ = writeln!(
             crate::drivers::serial::Serial::emergency(),
-            "deados: VM freed pid={} base={base:#x} bytes={bytes} kind={:#x}",
-            world.pids[slot],
-            frame.arg(3)
+            "deados: VM freed pid={} base={base:#x} bytes={bytes} kind={kind:#x}",
+            world.pids[slot]
         );
     }
     Ok(())
@@ -394,8 +306,23 @@ fn target(world: &World, caller: usize, handle: u64, rights: u32) -> Result<usiz
         .ok_or(0xc000010au32)
 }
 
+/// Arbitrary code guard restricts what a process can make executable
+/// anywhere. Another process without the policy may still do so in it.
+fn check_dynamic_code(world: &World, caller: usize, protection: Protection) -> Result<(), u32> {
+    if protection.executable() && world.task(caller).prohibit_dynamic_code {
+        return Err(0xc0000604);
+    }
+    Ok(())
+}
+
 fn change_protection(world: &mut World, caller: usize, frame: &Context) -> Result<(), u32> {
-    let protection = protect(frame.arg(3))?;
+    // Every image page is private once writable, so the two copy-on-write
+    // protections become the writable state that follows the first write.
+    let (protection, copy) = match frame.arg(3) as u32 {
+        8 => (Protection::ReadWrite, true),
+        0x80 => (Protection::ExecuteReadWrite, true),
+        _ => (protect(frame.arg(3))?, false),
+    };
     let operands = RangeOperands::new(frame, frame.arg(2));
     let (requested, size) = operands.capture(world, caller)?;
     let old_pointer: u64 = world.arg(caller, frame, 4).map_err(|_| FAULT)?;
@@ -411,22 +338,17 @@ fn change_protection(world: &mut World, caller: usize, frame: &Context) -> Resul
     }
     let (base, bytes) = page_range(requested, size)?;
     operands.check_width(base, bytes)?;
-    let target = target(world, caller, frame.arg(0), 8)?; // PROCESS_VM_OPERATION
-    if protection.executable() && world.task(target).prohibit_dynamic_code {
-        return Err(0xc0000604);
-    }
+    let target = target(world, caller, frame.arg(0), VM_OPERATION)?;
+    check_dynamic_code(world, caller, protection)?;
     let region = world
         .task(target)
         .regions
         .containing(base, bytes)
         .ok_or(CONFLICT)?;
-    if target != caller
-        && (world.task(target).startup_reservation == Some(region)
-            || (world.task(target).startup_data == Some(region) && protection.executable()))
-    {
-        return Err(UNSUPPORTED);
+    let image = region.kind == deados_kernel::memory::RegionKind::Image;
+    if region.private() && copy {
+        return Err(0xc0000045);
     }
-    let image = region.kind == deados_kernel::memory::RegionKind::Image && target == caller;
     if !region.private() && !image {
         return Err(UNSUPPORTED);
     }
@@ -450,9 +372,10 @@ fn change_protection(world: &mut World, caller: usize, frame: &Context) -> Resul
     Ok(())
 }
 
-/// A writable PE initializer may still be a shared clean page. Retire
-/// those aliases through the normal write-fault owner before sealing data.
-/// The edit itself never grants write access to an immutable image frame.
+/// Image pages may be shared with other processes or not resident. Give
+/// each one its own frame first, and retire the clean aliases of writable
+/// data through the normal write-fault owner. The edit itself never grants
+/// write access to an immutable image frame.
 fn protect_image(
     world: &mut World,
     slot: usize,
@@ -467,29 +390,26 @@ fn protect_image(
     if next == end && protection == old {
         return Ok(old);
     }
-    if !matches!(protection, Protection::Read | Protection::ReadWrite) {
-        return Err(UNSUPPORTED);
-    }
-    // Reject gaps and executable pages before touching any initializer.
+    // Reject gaps and section views before touching any page.
     space
-        .validate_image_data(base, bytes)
+        .validate_image_range(base, bytes)
         .map_err(space_error)?;
     for page in (base..end).step_by(4096) {
         let space = world.task(slot).space.as_ref().unwrap();
         let current = space.protection_run(page, page + 4096).0;
-        if current == Some(Protection::Read) {
+        if current == Some(Protection::WriteCopy) {
+            world
+                .prepare_user_write(slot, page, 4096)
+                .map_err(|_| 0xc0000017u32)?;
+        } else if current.is_some_and(|current| !current.writable()) {
             if space.is_image_pending(page) {
                 world.resolve_image_page(slot, page, Access::Read).map_err(space_error)?;
             }
             world
                 .edit_space(slot, |edit| {
-                    edit.detach_image_data(page, &mut crate::arch::physical::Physical)
+                    edit.detach_image(page, &mut crate::arch::physical::Physical)
                 })
                 .map_err(space_error)?;
-        } else if current == Some(Protection::WriteCopy) {
-            world
-                .prepare_user_write(slot, page, 4096)
-                .map_err(|_| 0xc0000017u32)?;
         }
     }
     world
@@ -718,8 +638,8 @@ pub(crate) fn policy(world: &mut World, caller: usize, frame: &Context) -> Resul
     let slot = match op {
         0 | 5 => target(world, caller, frame.arg(0), 0x1000 | 0x400)?,
         1 => target(world, caller, frame.arg(0), 0x200)?,
-        2 | 6 => target(world, caller, frame.arg(0), 0x400)?,
-        3 | 4 if frame.arg(0) == u64::MAX => caller,
+        2 | 6 | 7 | 9 => target(world, caller, frame.arg(0), 0x400)?,
+        3 | 4 | 8 | 10 if frame.arg(0) == u64::MAX => caller,
         _ => return Err(INVALID),
     };
     if op == 6 {
@@ -735,6 +655,14 @@ pub(crate) fn policy(world: &mut World, caller: usize, frame: &Context) -> Resul
         3 if arg > 1 => return Err(UNSUPPORTED),
         3 if arg == 0 && task.prohibit_dynamic_code => return Err(0xc0000022),
         3 => task.prohibit_dynamic_code = arg != 0,
+        7 => return Ok(u32::from(task.system_images_only)),
+        8 if arg > 1 => return Err(UNSUPPORTED),
+        8 if arg == 0 && task.system_images_only => return Err(0xc0000022),
+        8 => task.system_images_only = arg != 0,
+        9 => return Ok(u32::from(task.strict_handles)),
+        10 if arg > 1 => return Err(INVALID),
+        10 if arg == 0 && task.strict_handles => return Err(0xc0000022),
+        10 => task.strict_handles = arg != 0,
         4 if arg <= 0x3ff && frame.arg(3) <= 1 => task.shutdown_level = arg,
         5 => return Ok(match task.layout {
             deados_kernel::memory::UserLayout::Native64 => 0x8664,

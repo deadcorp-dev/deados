@@ -3,6 +3,7 @@ from pathlib import Path
 import json
 from datetime import datetime, timezone
 import os
+import re
 import shutil
 import struct
 import subprocess
@@ -160,6 +161,40 @@ def provider_exports(root, machine):
     return exports
 
 
+def native_services(root):
+    """Service numbers that user/win32 declares with ntdll::native!."""
+    declaration = re.compile(r'\bnative! \{ (0x[0-9a-f]+);\s+pub unsafe extern "system" fn (\w+)\(')
+    services = {}
+    for source in sorted((root / "user/win32/src").rglob("*.rs")):
+        for number, name in declaration.findall(source.read_text(encoding="utf-8")):
+            if name in services:
+                raise ValueError("native service declared twice: " + name)
+            services[name] = int(number, 16)
+    if len(set(services.values())) != len(services):
+        raise ValueError("native services share a number")
+    return services
+
+
+def service_stub(number):
+    """The x64 system call stub of NTDLL: mov r10, rcx; mov eax, number;
+    syscall; ret. Native clients recognize these instructions, copy them and
+    write their own entry over the 16 bytes."""
+    return b"\x4c\x8b\xd1\xb8" + struct.pack("<I", number) + bytes.fromhex("0f05c3 666690 6690")
+
+
+def service_object(machine, services):
+    """A COFF object that defines one public function per native service."""
+    code = b"".join(service_stub(number) for number in services.values())
+    symbols, strings = b"", b""
+    for index, name in enumerate(services):
+        symbols += struct.pack("<IIIhHBB", 0, 4 + len(strings), index * 16, 1, 0x20, 2, 0)
+        strings += name.encode("ascii") + b"\0"
+    header = struct.pack("<HHIIIHH", machine, 1, 0, 60 + len(code), len(services), 0, 0)
+    # Executable code, readable, aligned on 16 bytes.
+    section = struct.pack("<8sIIIIIIHHI", b".text", 0, 0, len(code), 60, 0, 0, 0, 0, 0x60500020)
+    return header + section + code + symbols + struct.pack("<I", 4 + len(strings)) + strings
+
+
 def exported_names(path):
     """Names in a PE export directory, for checking forwarder targets."""
     data = Path(path).read_bytes()
@@ -300,12 +335,15 @@ def build_machine(machine, release=None):
             from resources import build as build_resources
             resources.append(str(build_resources(ROOT/'user/resources/shell32.rc',definitions/'shell32-resources.obj',machine)))
         # Native AMD64 clients can resolve NTDLL exports by reading the
-        # PE export table directly. Let the linker emit callable import
-        # thunks backed by the common runtime. Keep private transports
-        # as forwarders, including the process bootstrap.
+        # PE export table directly. NTDLL owns the system call stubs that
+        # the runtime imports. The linker emits callable import thunks for
+        # its other exports, backed by the common runtime. Keep private
+        # transports as forwarders, including the process bootstrap.
         native = machine == "x64" and library == "ntdll.dll"
         if native:
-            resources.append(str(dll.with_suffix(".dll.lib")))
+            stubs = definitions / "services.obj"
+            stubs.write_bytes(service_object(profile["coff"], native_services(ROOT)))
+            resources += [str(stubs), str(dll.with_suffix(".dll.lib"))]
         definition = definitions / (library + ".def")
         definition.write_text("LIBRARY " + library + "\nEXPORTS\n" + "".join(
             "    " + name + ("" if native and not name.startswith("Deados") else "=deados_runtime." + name)

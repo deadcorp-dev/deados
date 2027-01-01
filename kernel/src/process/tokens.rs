@@ -19,6 +19,8 @@ pub(super) struct Primary {
     id: u64,
     modified: u64,
     pid: Option<u32>,
+    /// A live process's token keeps its creation label when it is lowered.
+    level: Option<u32>,
     origin: u32,
     default_dacl: [u8; 1024],
     impersonation: Option<u32>,
@@ -26,7 +28,7 @@ pub(super) struct Primary {
 }
 impl Secured for Primary {
     fn write_level(&self) -> u32 {
-        self.token.integrity()
+        self.level.unwrap_or(self.token.integrity())
     }
     fn descriptor(&self) -> Descriptor<'_> {
         Descriptor {
@@ -41,9 +43,9 @@ impl Secured for Primary {
     }
     fn mapping(&self) -> GenericMapping {
         GenericMapping {
-            read: READ_CONTROL | QUERY,
-            write: 0x200e0,
-            execute: READ_CONTROL,
+            read: READ_CONTROL | 0x1a,
+            write: READ_CONTROL | 0x1e0,
+            execute: READ_CONTROL | 5,
             all: TOKEN_ALL_ACCESS,
         }
     }
@@ -194,8 +196,9 @@ impl World {
         &mut self,
         caller: usize,
         h: u64,
-        desired: u64,
-        as_self: u64,
+        desired: u32,
+        as_self: bool,
+        flags: HandleFlags,
     ) -> Result<u32, u32> {
         let index = self.token_thread(caller, h, 0x840)?;
         let live = self.live_threads[index].as_ref().unwrap();
@@ -213,7 +216,7 @@ impl World {
             }
         }
         let r = live.impersonation.as_ref().ok_or(1008u32)?;
-        let subject = if as_self != 0 {
+        let subject = if as_self {
             self.processes
                 .inspect(self.process_refs[caller].as_ref().unwrap())
                 .unwrap()
@@ -225,7 +228,7 @@ impl World {
             self.effective_token(caller)
         };
         Self::check_thread_query(subject, self.primary_tokens.inspect(r).unwrap())?;
-        let mut access = u32::try_from(desired).map_err(|_| 87u32)?;
+        let mut access = desired;
         if access & !(QUERY | READ_CONTROL | 0x80000000 | MAXIMUM_ALLOWED) != 0 {
             return Err(DENIED);
         }
@@ -233,14 +236,15 @@ impl World {
             access = QUERY | READ_CONTROL;
         }
         let r = self.primary_tokens.retain(r).map_err(|_| 8u32)?;
-        self.publish_as(caller, r, access, as_self != 0)
+        self.publish_as(caller, r, access, as_self, flags)
     }
 
     pub(super) fn open_primary(
         &mut self,
         caller: usize,
         process: u64,
-        desired: u64,
+        desired: u32,
+        flags: HandleFlags,
     ) -> Result<u32, u32> {
         let target = self
             .process_reference(caller, process, 0x1400)
@@ -252,7 +256,7 @@ impl World {
         if subject.user() != target.token().user() {
             return Err(DENIED);
         }
-        let mut access = u32::try_from(desired).map_err(|_| 87u32)?;
+        let mut access = desired;
         // Opening a handle to the caller's own token records the requested
         // rights. Each operation still checks its required grant. The
         // immutable token has no adjustment or impersonation operations.
@@ -287,6 +291,7 @@ impl World {
                         .and_then(|i| self.primary_changes[i])
                         .unwrap_or((2 << 32) | u64::from(pid)),
                     pid: Some(pid),
+                    level: Some(target.level()),
                     origin: pid,
                     default_dacl: *target.token_default_dacl(),
                     impersonation: None,
@@ -294,7 +299,7 @@ impl World {
                 })
                 .map_err(|_| 8u32)?,
         };
-        self.publish_primary(caller, reference, access)
+        self.publish_as(caller, reference, access, false, flags)
     }
 
     fn publish_primary(
@@ -303,7 +308,7 @@ impl World {
         reference: Reference,
         access: u32,
     ) -> Result<u32, u32> {
-        self.publish_as(caller, reference, access, false)
+        self.publish_as(caller, reference, access, false, HandleFlags::default())
     }
     fn publish_as(
         &mut self,
@@ -311,6 +316,7 @@ impl World {
         reference: Reference,
         access: u32,
         as_self: bool,
+        flags: HandleFlags,
     ) -> Result<u32, u32> {
         let own = self.process_refs[caller].as_ref().unwrap();
         let subject = if as_self {
@@ -324,13 +330,7 @@ impl World {
             .inspect_mut(own)
             .unwrap()
             .handles_mut()
-            .open(
-                self.primary_tokens,
-                &reference,
-                &subject,
-                access,
-                HandleFlags::default(),
-            )
+            .open(self.primary_tokens, &reference, &subject, access, flags)
             .map(|h| h.raw())
             .map_err(|e| match e {
                 deados_kernel::objects::Error::Capacity => 8u32,
@@ -422,6 +422,7 @@ impl World {
             id: next_luid()?,
             modified: next_luid()?,
             pid: None,
+            level: None,
             origin: source.origin,
             token: source.token.clone(),
             default_dacl: source.default_dacl,
@@ -490,10 +491,22 @@ impl World {
         level: u64,
     ) -> Result<u32, u32> {
         let level = u32::try_from(level).map_err(|_| 87u32)?;
-        let p = self.mutable_derivative(caller, handle, 0x80)?;
+        let p = self.mutable_token(caller, handle, 0x80)?;
         let modified = next_luid()?;
-        p.token.lower_integrity(level).map_err(|_| DENIED)?;
+        p.token.lower_integrity(level).map_err(|_| 1314u32)?;
         p.modified = modified;
+        // A process may lower its own live token. The handle grants the right.
+        if let Some(pid) = p.pid
+            && let Some(slot) = self.pids.iter().position(|v| *v == pid)
+            && let Some(process) = &self.process_refs[slot]
+        {
+            self.processes
+                .inspect_mut(process)
+                .unwrap()
+                .lower_integrity(level)
+                .expect("live token copy");
+            self.primary_changes[slot] = Some(modified);
+        }
         Ok(0)
     }
 
@@ -557,6 +570,19 @@ impl World {
         handle: u64,
         required: u32,
     ) -> Result<&mut Primary, u32> {
+        let primary = self.mutable_token(caller, handle, required)?;
+        if primary.pid.is_some() {
+            return Err(50);
+        }
+        Ok(primary)
+    }
+
+    fn mutable_token(
+        &mut self,
+        caller: usize,
+        handle: u64,
+        required: u32,
+    ) -> Result<&mut Primary, u32> {
         let book = self
             .processes
             .inspect(self.process_refs[caller].as_ref().unwrap())
@@ -570,9 +596,6 @@ impl World {
             .map_err(|_| BAD)?;
         if book.granted_access(h).map_err(|_| BAD)? & required != required {
             return Err(DENIED);
-        }
-        if primary.pid.is_some() {
-            return Err(50);
         }
         Ok(primary)
     }
@@ -610,6 +633,7 @@ impl World {
                 id: next_luid()?,
                 modified: next_luid()?,
                 pid: None,
+                level: None,
                 origin: source.origin,
                 token,
                 default_dacl: source.default_dacl,

@@ -65,6 +65,21 @@ fn ace(bytes: &[u8], at: usize) -> Result<Ace, Error> {
         next: end,
     })
 }
+/// Write an access list of allow entries without inheritance flags and
+/// return its length.
+pub fn write_allow_list(out: &mut [u8], entries: &[(Sid, u32)]) -> usize {
+    out[..8].copy_from_slice(&[2, 0, 0, 0, entries.len() as u8, 0, 0, 0]);
+    let mut at = 8;
+    for (sid, mask) in entries {
+        let bytes = 8 + sid.bytes().len();
+        out[at..at + 4].copy_from_slice(&[0, 0, bytes as u8, 0]);
+        out[at + 4..at + 8].copy_from_slice(&mask.to_le_bytes());
+        out[at + 8..at + bytes].copy_from_slice(sid.bytes());
+        at += bytes;
+    }
+    out[2..4].copy_from_slice(&(at as u16).to_le_bytes());
+    at
+}
 /// Validate the entire ordinary ACL before storing it or issuing a grant.
 pub fn validate_dacl(acl: &[u8]) -> Result<u16, Error> {
     inspect_dacl(acl).map(|(count, _)| count)
@@ -126,6 +141,22 @@ pub fn check_access<const G: usize>(
     check_labeled_access(token, descriptor, desired, mapping, valid, 0x2000)
 }
 
+/// Mandatory label of an object. Every label denies writing from below its
+/// level. Processes and threads also deny reading from below.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Label {
+    pub level: u32,
+    pub no_read_up: bool,
+}
+impl From<u32> for Label {
+    fn from(level: u32) -> Self {
+        Self {
+            level,
+            no_read_up: false,
+        }
+    }
+}
+
 /// Apply no-write-up before evaluating an object's ordinary ACL. A
 /// threshold of zero imposes no mandatory restriction.
 pub fn check_labeled_access<const G: usize>(
@@ -134,10 +165,15 @@ pub fn check_labeled_access<const G: usize>(
     desired: u32,
     mapping: GenericMapping,
     valid: u32,
-    write_level: u32,
+    label: impl Into<Label>,
 ) -> Result<Grant, Error> {
-    let valid = if token.integrity() < write_level {
-        let permitted = (mapping.read | mapping.execute) & !(0x000d0000 | 0x01000000);
+    let label = label.into();
+    let valid = if token.integrity() < label.level {
+        let permitted = if label.no_read_up {
+            mapping.execute & !(0x000f0000 | 0x01000000)
+        } else {
+            (mapping.read | mapping.execute) & !(0x000d0000 | 0x01000000)
+        };
         if mapping.map(desired) & !(permitted | 0x02000000) != 0 {
             return Err(Error::AccessDenied);
         }
@@ -229,6 +265,37 @@ mod tests {
     use super::*;
     use crate::security::GroupAttributes;
     use std::{vec, vec::Vec};
+    #[test]
+    fn allow_list_matches_the_ordinary_layout_and_grants_each_trustee() {
+        let logon = Sid::logon(0x3e7);
+        let mut bytes = [0xcc; 128];
+        let used = write_allow_list(
+            &mut bytes,
+            &[(Sid::LOCAL_SYSTEM, 0x1000_0000), (logon, 0x8000_0000)],
+        );
+        assert_eq!(
+            bytes[..used],
+            acl(&[(0, Sid::LOCAL_SYSTEM, 0x1000_0000), (0, logon, 0x8000_0000)])
+        );
+        assert_eq!(validate_dacl(&bytes[..used]), Ok(2));
+        assert!(bytes[used..].iter().all(|b| *b == 0xcc));
+        let descriptor = Descriptor {
+            owner: Sid::AUTHENTICATED_USERS,
+            dacl: Some(&bytes[..used]),
+        };
+        let system = Token::<2>::new(Sid::LOCAL_SYSTEM, 0, 1);
+        assert!(check_access(&system, descriptor, 7, MAP, 7).is_ok());
+        // Neither the disabled user nor the null restriction is listed.
+        let locked = system
+            .restrict(&[Sid::LOCAL_SYSTEM], &[Sid::single(0, 0)], u64::MAX)
+            .unwrap();
+        for bit in [1, 2, 4] {
+            assert_eq!(
+                check_access(&locked, descriptor, bit, MAP, 7),
+                Err(Error::AccessDenied)
+            );
+        }
+    }
     fn acl(entries: &[(u8, Sid, u32)]) -> Vec<u8> {
         let mut bytes = vec![2, 0, 0, 0, entries.len() as u8, 0, 0, 0];
         for &(kind, sid, mask) in entries {
@@ -305,6 +372,25 @@ mod tests {
             check_labeled_access(&token, sd, 2, MAP, 7, 0x3000),
             Err(Error::AccessDenied)
         );
+        // Process rights: a low token keeps only terminate, limited query
+        // and synchronize on a medium process.
+        let process = GenericMapping {
+            read: 0x20410,
+            write: 0x20bea,
+            execute: 0x121001,
+            all: 0x1fffff,
+        };
+        let label = Label {
+            level: 0x2000,
+            no_read_up: true,
+        };
+        for bit in (0..21).map(|bit| 1 << bit) {
+            assert_eq!(
+                check_labeled_access(&token, sd, bit, process, 0x1fffff, label).is_ok(),
+                bit & 0x101001 != 0,
+                "{bit:#x}"
+            );
+        }
     }
     #[test]
     fn restrictions_intersect_grants_and_cannot_restore_privileges() {

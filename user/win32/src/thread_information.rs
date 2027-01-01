@@ -26,7 +26,8 @@ fn request(op: u64, h: Handle, arg: u64, extra: u64) -> Option<u32> {
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn OpenThread(access: u32, inherit: i32, id: u32) -> Handle {
-    request(17, id as usize, access as u64, (inherit != 0) as u64).unwrap_or_default() as Handle
+    use crate::snapshot::{NtOpenThread, open_client};
+    unsafe { open_client(NtOpenThread, access, inherit, [0, id as usize]) }
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn GetThreadId(thread: Handle) -> u32 {

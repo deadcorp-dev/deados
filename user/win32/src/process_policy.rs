@@ -114,6 +114,20 @@ pub unsafe extern "system" fn GetProcessMitigationPolicy(
             };
             unsafe { out.write_unaligned(bits) }
         }
+        (3, 4) => {
+            // ProcessStrictHandleCheckPolicy always has both flags.
+            let Some(enabled) = policy(process, 9, 0, 0) else {
+                return 0;
+            };
+            unsafe { out.write_unaligned(enabled * 3) }
+        }
+        (8, 4) => {
+            // ProcessSignaturePolicy. Windows also reports MitigationOptIn.
+            let Some(enabled) = policy(process, 7, 0, 0) else {
+                return 0;
+            };
+            unsafe { out.write_unaligned(enabled * 5) }
+        }
         (0, 8) => {
             if policy(process, 5, 0, 0).is_none() {
                 return 0;
@@ -139,10 +153,25 @@ pub unsafe extern "system" fn SetProcessMitigationPolicy(
     value: *const u32,
     len: usize,
 ) -> i32 {
-    if class != 2 || len != 4 || value.is_null() {
+    if !matches!(class, 2 | 3 | 8) || len != 4 || value.is_null() {
         return fail(87);
     }
-    policy(usize::MAX, 3, unsafe { value.read_unaligned() }, 0).is_some() as i32
+    let value = unsafe { value.read_unaligned() };
+    if class == 8 {
+        // ProcessSignaturePolicy has five defined bits.
+        if value & !0x1f != 0 {
+            return fail(87);
+        }
+        return policy(usize::MAX, 8, value, 0).is_some() as i32;
+    }
+    if class == 3 {
+        // Raising the exception and enabling it permanently are one setting.
+        return match value {
+            0 | 3 => policy(usize::MAX, 10, value & 1, 0).is_some() as i32,
+            _ => fail(87),
+        };
+    }
+    policy(usize::MAX, 3, value, 0).is_some() as i32
 }
 use deados_bindings::SystemPowerStatus;
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]

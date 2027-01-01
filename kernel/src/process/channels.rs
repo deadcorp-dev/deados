@@ -14,8 +14,10 @@ const MORE: u32 = 0x80000005;
 const WAIT: u32 = 0x103;
 const CAP: usize = 65536;
 // Leave the serial pair outside the pool of named pipe instances.
-const SERIAL: usize = 48;
+const SERIAL: usize = 96;
 const COUNT: usize = SERIAL + 1;
+/// Both ends of every pipe, duplicates excluded, and directory handles.
+pub(super) const ENDPOINTS: usize = 256;
 #[path = "pipe_security.rs"]
 mod pipe_security;
 #[path = "serial.rs"]
@@ -27,15 +29,21 @@ const CONNECT: u64 = 8;
 const RECEIVE: u64 = 9;
 const SEND: u64 = 10;
 const TRANSACT: u64 = 11;
+const LOW: u32 = 0x1000;
+const MEDIUM: u32 = 0x2000;
 
 #[derive(Clone, Copy)]
 pub(super) struct End {
     pub(super) id: u64,
     owner: Sid,
+    level: u32,
     rights: u32,
     directory: bool,
 }
 impl Secured for End {
+    fn write_level(&self) -> u32 {
+        self.level
+    }
     fn descriptor(&self) -> Descriptor<'_> {
         Descriptor {
             owner: self.owner,
@@ -55,8 +63,11 @@ impl Secured for End {
     }
 }
 
+// The bytes queued for each end. Zeroed storage of its own stays out of the
+// kernel image.
+type Bytes = [[[u8; CAP]; 2]; COUNT];
+static mut BYTES: Bytes = [[[0; CAP]; 2]; COUNT];
 struct Queue {
-    data: [u8; CAP],
     used: usize,
     lengths: [usize; 64],
     count: usize,
@@ -64,7 +75,6 @@ struct Queue {
 impl Queue {
     const fn new() -> Self {
         Self {
-            data: [0; CAP],
             used: 0,
             lengths: [0; 64],
             count: 0,
@@ -74,8 +84,8 @@ impl Queue {
         self.used = 0;
         self.count = 0;
     }
-    fn consume(&mut self, n: usize) {
-        self.data.copy_within(n..self.used, 0);
+    fn consume(&mut self, data: &mut [u8; CAP], n: usize) {
+        data.copy_within(n..self.used, 0);
         self.used -= n;
         let mut remaining = n;
         while self.count != 0 {
@@ -107,6 +117,7 @@ struct Instance {
     pid: [u32; 2],
     owner: Option<Sid>,
     policy: Option<PipeAcl>,
+    level: u32,
     access: u32,
     message: bool,
     max: u32,
@@ -124,6 +135,7 @@ impl Instance {
             pid: [0; 2],
             owner: None,
             policy: None,
+            level: 0,
             access: 0,
             message: false,
             max: 0,
@@ -141,6 +153,7 @@ impl Instance {
 }
 pub(super) struct Channels {
     pipes: [Instance; COUNT],
+    bytes: &'static mut Bytes,
     sequence: u64,
     serial: [serial::Port; 2],
 }
@@ -148,6 +161,8 @@ impl Channels {
     pub(super) const fn new() -> Self {
         Self {
             pipes: [const { Instance::new() }; COUNT],
+            // SAFETY: the session owns the only Channels value.
+            bytes: unsafe { &mut *(&raw mut BYTES) },
             sequence: 1 << 63,
             serial: [serial::Port::new(); 2],
         }
@@ -155,6 +170,9 @@ impl Channels {
     fn next(&mut self) -> u64 {
         self.sequence += 1;
         self.sequence
+    }
+    fn consume(&mut self, i: usize, side: usize, n: usize) {
+        self.pipes[i].incoming[side].consume(&mut self.bytes[i][side], n);
     }
     pub(super) fn pipe_name(&self, end: &End, out: &mut [u16; 512]) -> Result<u32, u32> {
         if end.directory {
@@ -208,7 +226,7 @@ impl World {
         inherit: bool,
         overlapped: bool,
     ) -> Result<(u32, u64), u32> {
-        self.open_endpoint(slot, rights, inherit, overlapped, false)
+        self.open_endpoint(slot, rights, inherit, overlapped, false, MEDIUM)
     }
     fn open_endpoint(
         &mut self,
@@ -217,6 +235,7 @@ impl World {
         inherit: bool,
         overlapped: bool,
         directory: bool,
+        level: u32,
     ) -> Result<(u32, u64), u32> {
         let id = self.channels.next();
         if overlapped {
@@ -231,6 +250,7 @@ impl World {
             let end = End {
                 id,
                 owner: token.user(),
+                level,
                 rights,
                 directory,
             };
@@ -283,10 +303,10 @@ impl World {
             .unwrap()
             .token()
             .user();
-        let mut policy = if op == 1 {
+        let (mut policy, mut level) = if op == 1 {
             PipeAcl::capture(self, slot, descriptor, owner)?
         } else {
-            None
+            (None, MEDIUM)
         };
         let mut found = 0;
         let mut available = None;
@@ -309,12 +329,11 @@ impl World {
             // Each additional server handle requires FILE_CREATE_PIPE_INSTANCE.
             if op == 1 {
                 policy = p.policy;
-                if let Some(acl) = &policy {
-                    let desired = 4
-                        | if rights & READ != 0 { 0x80000000 } else { 0 }
-                        | if rights & WRITE != 0 { 0x40000000 } else { 0 };
-                    acl.check(self, slot, owner, desired)?;
-                }
+                level = p.level;
+                let desired = 4
+                    | if rights & READ != 0 { 0x80000000 } else { 0 }
+                    | if rights & WRITE != 0 { 0x40000000 } else { 0 };
+                PipeAcl::check(policy.as_ref(), level, self, slot, owner, desired)?;
             }
             timeout = p.timeout;
             if op == 1
@@ -342,7 +361,11 @@ impl World {
             if found >= max {
                 return Err(0xc00000ab);
             }
-            return self.new_server(slot, name, owner, policy, a);
+            // The pipe namespace does not admit names from below low integrity.
+            if found == 0 && self.effective_token(slot).integrity() < LOW {
+                return Err(DENIED);
+            }
+            return self.new_server(slot, name, owner, policy, level, a);
         }
         if found == 0 {
             return Err(0xc0000034);
@@ -352,11 +375,15 @@ impl World {
             return Ok(if available.is_some() { 0 } else { WAIT });
         }
         let i = available.ok_or(0xc00000aeu32)?;
-        if let Some(acl) = self.channels.pipes[i].policy.as_ref() {
-            // Derive minimum rights from the actual endpoint, independently
-            // of the caller's additional requested file access.
-            acl.check(self, slot, owner, a[3] as u32 | rights)?;
-        }
+        // Derive minimum rights from the actual endpoint, independently
+        // of the caller's additional requested file access.
+        let pipe = &self.channels.pipes[i];
+        let access = if pipe.policy.is_some() {
+            a[3] as u32 | rights
+        } else {
+            rights
+        };
+        PipeAcl::check(pipe.policy.as_ref(), pipe.level, self, slot, owner, access)?;
         self.connect_pipe(slot, i, rights, a[7] != 0, flags & 0x40000000 != 0)
     }
     fn connect_pipe(
@@ -371,13 +398,15 @@ impl World {
         if rights & READ != 0 && server & WRITE == 0 || rights & WRITE != 0 && server & READ == 0 {
             return Err(DENIED);
         }
-        let (h, id) = self.channel_handle(slot, rights, inherit, overlapped)?;
+        let level = self.creator_level(slot);
+        let (h, id) = self.open_endpoint(slot, rights, inherit, overlapped, false, level)?;
         let p = &mut self.channels.pipes[i];
         p.id[1] = id;
         p.pid[1] = self.pids[slot];
         p.mode[1] = 0;
         p.state = State::Connected;
-        self.pump_channels();
+        let ids = p.id;
+        self.pump_channels(ids);
         Ok(h)
     }
     fn new_server(
@@ -386,6 +415,7 @@ impl World {
         name: [u16; 256],
         owner: Sid,
         policy: Option<PipeAcl>,
+        level: u32,
         a: [u64; 8],
     ) -> Result<u32, u32> {
         let flags = a[2] as u32;
@@ -399,13 +429,16 @@ impl World {
             .take(SERIAL)
             .position(|p| p.state == State::Free)
             .ok_or(FULL)?;
-        let (h, id) = self.channel_handle(slot, rights, a[7] != 0, flags & 0x40000000 != 0)?;
+        let overlapped = flags & 0x40000000 != 0;
+        let own = self.creator_level(slot);
+        let (h, id) = self.open_endpoint(slot, rights, a[7] != 0, overlapped, false, own)?;
         let p = &mut self.channels.pipes[i];
         p.reset();
         p.name = name;
         p.state = State::Listening;
         p.owner = Some(owner);
         p.policy = policy;
+        p.level = level;
         p.access = rights;
         p.id = [id, 0];
         p.pid = [self.pids[slot], 0];
@@ -426,7 +459,7 @@ impl World {
     }
 
     pub(crate) fn open_pipe_directory(&mut self, slot: usize, inherit: bool) -> Result<u32, u32> {
-        self.open_endpoint(slot, READ, inherit, false, true)
+        self.open_endpoint(slot, READ, inherit, false, true, MEDIUM)
             .map(|(h, _)| h)
     }
 
@@ -457,7 +490,8 @@ impl World {
             ms.into(),
             inherit.into(),
         ];
-        self.new_server(slot, [0; 256], owner, None, args)
+        let level = self.creator_level(slot);
+        self.new_server(slot, [0; 256], owner, None, level, args)
     }
 
     pub(crate) fn connect_unnamed_pipe(
@@ -485,10 +519,11 @@ impl World {
         if let Ok((i, side)) = self.channels.locate(end.id) {
             let p = &mut self.channels.pipes[i];
             p.id[side] = 0;
+            let ids = p.id;
             if i == SERIAL {
                 p.incoming[side].clear();
                 self.channels.serial[side] = serial::Port::new();
-                self.pump_channels();
+                self.pump_channels(ids);
                 return;
             }
             p.state = if p.id[1 - side] == 0 {
@@ -496,7 +531,7 @@ impl World {
             } else {
                 State::Closed
             };
-            self.pump_channels();
+            self.pump_channels(ids);
         }
     }
 
@@ -528,9 +563,9 @@ impl World {
             if send {
                 self.capture_user(slot, addr, &mut buffer[..len])
                     .map_err(|_| FAULT)?;
-                self.channels.pipes[i].incoming[side].data[range].copy_from_slice(&buffer[..len]);
+                self.channels.bytes[i][side][range].copy_from_slice(&buffer[..len]);
             } else {
-                buffer[..len].copy_from_slice(&self.channels.pipes[i].incoming[side].data[range]);
+                buffer[..len].copy_from_slice(&self.channels.bytes[i][side][range]);
                 self.copy_to_user(slot, addr, &buffer[..len])
                     .map_err(|_| FAULT)?;
             }
@@ -627,7 +662,7 @@ impl World {
         let offered = if mode & 2 != 0 { q.lengths[0] } else { q.used };
         let n = work.size.min(offered);
         self.channel_copy(slot, i, side, work.address, n, false)?;
-        self.channels.pipes[i].incoming[side].consume(n);
+        self.channels.consume(i, side, n);
         Ok((
             if mode & 2 != 0 && n < offered {
                 MORE
@@ -638,7 +673,8 @@ impl World {
         ))
     }
 
-    fn pump_channels(&mut self) {
+    /// Complete what a change to one pipe allows. `ids` names both its ends.
+    fn pump_channels(&mut self, ids: [u64; 2]) {
         // Process in submission order even after a hole is reused by another
         // request. A read may unblock a write in the same pass or vice versa.
         loop {
@@ -652,7 +688,8 @@ impl World {
                 .filter_map(|(i, entry)| {
                     let op = entry.as_ref()?;
                     let work = op.channel?;
-                    (work.order > after).then_some((i, op.id, op.slot, work))
+                    (ids.contains(&op.id) && work.order > after)
+                        .then_some((i, op.id, op.slot, work))
                 })
                 .min_by_key(|v| v.3.order)
             {
@@ -744,10 +781,11 @@ impl World {
                     return Err(GONE);
                 }
                 p.state = State::Disconnected;
+                let ids = p.id;
                 p.id[1] = 0;
                 p.pid[1] = 0;
                 p.reset();
-                self.pump_channels()
+                self.pump_channels(ids)
             }
             7 => {
                 let q = &p.incoming[side];
@@ -822,7 +860,8 @@ impl World {
                 } else {
                     n
                 };
-                self.pump_channels();
+                let ids = self.channels.pipes[i].id;
+                self.pump_channels(ids);
                 self.write(slot, out, &n).map_err(|_| FAULT)?;
                 if ov == 0 && status == WAIT && work.kind != op {
                     return Ok(0x104);

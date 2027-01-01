@@ -183,7 +183,13 @@ pub(crate) fn runs_beside_users(frame: &Context) -> bool {
             | 0x55
             | 0x11
             | 0x27
+            | 0x28
+            | 0x2a
             | 0x33
+            | 0x37
+            | 0x3a
+            | 0x3f
+            | 0x4a
             | 0x3d
             | 0x151
             | 0x14d
@@ -261,6 +267,9 @@ pub(crate) fn service(world: &mut World, frame: Context) {
     let tid = world.scheduler.current().unwrap();
     service_call(world, frame);
     world.drain_job_exits();
+    let stray = frame.service() != abi::EXCEPTION_SERVICE
+        && world.scheduler.current() == Some(tid)
+        && world.failed_strict_handle_check(frame.service());
     // A resumed exception context has its own registers.
     if frame.is_compat()
         && frame.service() != abi::EXCEPTION_SERVICE
@@ -268,6 +277,10 @@ pub(crate) fn service(world: &mut World, frame: Context) {
         && let Ok(task) = world.scheduler.context_mut(tid)
     {
         task.registers.split_result();
+    }
+    if stray {
+        let slot = world.scheduler.current_context_mut().unwrap().slot;
+        world.raise_invalid_handle(slot);
     }
 }
 
@@ -832,9 +845,16 @@ fn service_call(world: &mut World, mut frame: Context) {
             world.set_result(u64::from(result));
         }
         abi::SECTION_SERVICE => {
-            let result =
-                world.section_call(slot, frame.arg(0), frame.arg(1), frame.arg(2), frame.arg(3));
+            let result = world.section_call(slot, frame.arg(0), frame.arg(1), frame.arg(2));
             world.set_result(u64::from(result));
+        }
+        0x28 | 0x2a | 0x37 | 0x4a => {
+            let status = world.native_section_call(slot, &frame);
+            world.set_result(u64::from(status));
+        }
+        0x0d | 0x24 | 0x26 | 0x2f | 0x30 | 0x133 | 0x139 => {
+            let status = world.native_call(slot, &frame);
+            world.set_result(u64::from(status));
         }
         abi::SYNC_SERVICE if frame.arg(0) == abi::SYNC_FLUSH_WRITES => {
             // The BSP has already stopped and acquired all AP user contexts.
@@ -940,16 +960,25 @@ fn service_call(world: &mut World, mut frame: Context) {
             world.set_result(u64::from(status));
         }
         abi::SELF_PROCESS_SERVICE => {
-            let status = world.self_process_service(slot, frame.arg(0), frame.arg(1), frame.arg(2))
-                .err().unwrap_or(0);
+            let status = world
+                .self_process_service(slot, frame.arg(0), frame.arg(1))
+                .err()
+                .unwrap_or(0);
             world.set_result(u64::from(status));
         }
-        abi::READ_PROCESS_MEMORY_SERVICE => {
+        // NtWriteVirtualMemory and NtReadVirtualMemory
+        0x3a | 0x3f => {
+            let copy = if frame.service() == 0x3a {
+                World::write_process_memory
+            } else {
+                World::read_process_memory
+            };
             let status = world
                 .arg(slot, &frame, 4)
                 .map_err(|_| 0xc0000005u32)
                 .and_then(|count| {
-                    world.read_process_memory(
+                    copy(
+                        world,
                         slot,
                         frame.arg(0),
                         frame.arg(1),
@@ -1036,15 +1065,9 @@ fn service_call(world: &mut World, mut frame: Context) {
                 world.set_result(u64::from(status));
             }
             13 => world.wait_for_loader(slot),
-            2 | 17..=30 | 32 => {
+            2 | 18..=30 | 32 => {
                 let value = world
-                    .thread_information(
-                        slot,
-                        frame.arg(0),
-                        frame.arg(1),
-                        frame.arg(2),
-                        frame.arg(3),
-                    )
+                    .thread_information(slot, frame.arg(0), frame.arg(1), frame.arg(2))
                     .unwrap_or_else(|status| status);
                 world.set_result(u64::from(value));
             }

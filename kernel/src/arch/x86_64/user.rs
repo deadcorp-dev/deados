@@ -86,6 +86,10 @@ impl Context {
     pub(crate) fn service(&self) -> u64 {
         self.rax
     }
+    /// What a completed call returns, before `split_result`.
+    pub(crate) fn result(&self) -> u64 {
+        self.rax
+    }
     /// An argument in a register, counted from zero.
     #[inline(always)]
     pub(crate) fn arg(&self, index: usize) -> u64 {

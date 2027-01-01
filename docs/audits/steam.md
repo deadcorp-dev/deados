@@ -9,8 +9,9 @@ No Valve binaries or assets are distributed. No sign-in, user profile,
 game library, saved configuration or host Steam process was used.
 
 For the later client display tests and their isolation requirements, see
-[Visible Steam login form](#visible-steam-login-form) and
-[Login form without the occlusion option](#login-form-without-the-occlusion-option).
+[Visible Steam login form](#visible-steam-login-form),
+[Login form without the occlusion option](#login-form-without-the-occlusion-option)
+and [Login form with the browser sandbox](#login-form-with-the-browser-sandbox).
 
 The initial guest rejected KERNEL32.ConvertThreadToFiber with error 127.
 After extending the shared providers, inspection against the generated
@@ -723,7 +724,8 @@ and an empty profile used Steam's -no-cef-sandbox, -cef-disable-gpu and
 -cef-disable-hang-timeouts options. The helper command line confirmed
 that Chromium's sandbox was disabled in that guest. This is unsuitable
 for browsing or entering credentials. No client, host or OS defaults
-were changed.
+were changed. Later builds
+[run with the sandbox](#login-form-with-the-browser-sandbox).
 
 The helper got past its previous breakpoint but reported four failed
 GPU process launches with Chromium result 63 and quit its message loop.
@@ -1019,7 +1021,9 @@ With a separate caller-owned common DC targeting the parent process's
 child window, the same probes exited 0 in regular AMD64 and I386 runs.
 Kernel tests cover owner checks, selection isolation, clipping, upload
 publication, caller exit and window destruction. The workspace library
-run passed 1,100 tests with 18 ignored.
+run passed 1,100 tests with 18 ignored. Later measurements showed that
+Windows lets any process on the desktop draw this way. The rule, the probe
+and its exit codes changed with the [browser sandbox](chrome-launch.md#browser-sandbox).
 
 Two fresh isolated Steam runs used the experimental virtio-blk scratch
 volume described above, one with call tracing and one with the regular
@@ -1143,8 +1147,9 @@ box still clear, and another click set it again.
 
 This client froze on its first frames, while build 1794536281 above stayed
 black. That older build was not repeated with the fixes. The results do
-not cover default launch settings, the CEF sandbox, GPU composition,
-sign-in or online use. With the service prompt left open, a CEF helper
+not cover default launch settings, GPU composition, sign-in or online use.
+The CEF sandbox is covered [below](#login-form-with-the-browser-sandbox).
+With the service prompt left open, a CEF helper
 stopped on breakpoint 0x80000003 on both kernels. Its cause is unknown.
 
 ## Static TLS for steamclient64
@@ -1216,6 +1221,34 @@ one first start on a new 640-record IDE disk showed the complete form less
 than six minutes after launch. The checkbox, minimize and restore steps
 passed again. The private kernel above needed less than five minutes with C:
 on a VirtIO disk.
+
+## Login form with the browser sandbox
+
+The commands above turn off the sandbox of Steam's browser helper. The
+[process, token, job and drawing changes](chrome-launch.md#browser-sandbox)
+made for Chrome remove that need, and Steam needed nothing else:
+
+```text
+C:\Steam\steam.exe -cef-disable-hang-timeouts -cef-disable-gpu
+```
+
+The test used the regular kernel and the client build above on a 640-record
+legacy IDE disk kept from an earlier start. The guest had one KVM vCPU and
+4 GiB, and its network was restricted. No credentials were entered.
+
+| Build | Result |
+| --- | --- |
+| Before the change | Helper children stopped with 0x80000003 26 times in five minutes. The window stayed on its loading picture |
+| After the change | Complete form within three minutes of launch |
+
+Clicking Remember me set the check. It was still set after a minimize and
+restore from the taskbar, and another click cleared it. An earlier run took
+about four minutes. A run that shared the host with a compiler still showed
+the loading picture at the same point, so compare times only on an idle
+host.
+
+Sign-in, online use and GPU composition remain untested. The sandbox has the
+limits listed in the Chrome audit, so keep using an offline, disposable guest.
 
 ## Interface references
 

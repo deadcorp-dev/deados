@@ -99,6 +99,7 @@ impl Session<'_> {
         let (dc, w) = self.dc_window(owner, dc).ok()?;
         if dc.menu
             || dc.outer
+            || w.owner != owner
             || w.child
             || w.transparent
             || w.region.is_some()

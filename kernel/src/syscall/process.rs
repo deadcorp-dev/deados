@@ -380,6 +380,18 @@ pub(crate) fn spawn(world: &mut World, slot: usize, address: u64, extra: u64) ->
 }
 pub(crate) fn query(world: &mut World, slot: usize, frame: &crate::arch::user::Context) -> u32 {
     (|| -> Result<u32, u32> {
+        // ProcessHandleTable
+        if frame.arg(1) as u32 == 58 {
+            let returned: u64 = world.arg(slot, frame, 4).map_err(|_| 0xc0000005u32)?;
+            let length = frame.arg(3) as u32 as usize;
+            let bytes = world.query_handle_table(slot, frame.arg(0), frame.arg(2), length)?;
+            if returned != 0 {
+                world
+                    .write(slot, returned, &bytes)
+                    .map_err(|_| 0xc0000005u32)?;
+            }
+            return Ok(0);
+        }
         if frame.arg(1) as u32 != 0 {
             return Err(0xc00000bb);
         }

@@ -169,7 +169,6 @@ pub const ATOM_SERVICE: u64 = 0x101c;
 pub const DEBUG_STRING_SERVICE: u64 = 0x101d;
 pub const DEBUG_STRING_UNITS: usize = 512;
 /// Process handle, source, destination, length and optional caller-sized count.
-pub const READ_PROCESS_MEMORY_SERVICE: u64 = 0x101f;
 pub const HANDLE_SERVICE: u64 = 0x101e;
 pub const HANDLE_DUPLICATE: u64 = 0;
 pub const HANDLE_GET_INFORMATION: u64 = 1;
@@ -231,48 +230,6 @@ pub const NATIVE_EXCEPTION_RECORD_OFFSET: u64 = 0x4f0;
 /// Byte offset of the machine frame (Rip, Cs, EFlags, Rsp, Ss) that follows
 /// the record, from RSP at the native dispatcher entry.
 pub const NATIVE_EXCEPTION_MACHINE_FRAME_OFFSET: u64 = NATIVE_EXCEPTION_RECORD_OFFSET + 0xa0;
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct SectionCreate {
-    pub output: u64,
-    pub desired: u32,
-    pub protection: u32,
-    pub attributes: u64,
-    pub maximum_size: u64,
-    pub allocation: u32,
-    pub reserved: u32,
-    pub file: u64,
-}
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct SectionOpen {
-    pub output: u64,
-    pub attributes: u64,
-    pub desired: u32,
-    pub reserved: u32,
-}
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct SectionMap {
-    pub section: u64,
-    pub process: u64,
-    pub base: u64,
-    pub zero_bits: u64,
-    pub commit_size: u64,
-    pub offset: u64,
-    pub size: u64,
-    pub inherit: u32,
-    pub allocation: u32,
-    pub protection: u32,
-    pub reserved: u32,
-}
-const _: () = {
-    assert!(core::mem::size_of::<SectionCreate>() == 48);
-    assert!(core::mem::offset_of!(SectionCreate, file) == 40);
-    assert!(core::mem::size_of::<SectionOpen>() == 24);
-    assert!(core::mem::size_of::<SectionMap>() == 72);
-    assert!(core::mem::offset_of!(SectionMap, inherit) == 56);
-};
 /// Private transport for the native section query. The output layouts
 /// below are independent of the syscall packet.
 #[repr(C)]
@@ -1432,6 +1389,8 @@ const _: () = {
     assert!(core::mem::offset_of!(SerialDcb, reserved1) == 26);
 };
 
+/// The most processes that one job can hold.
+pub const JOB_PROCESSES: usize = 24;
 /// Private, width-independent job snapshot. Counts precede the PID list.
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -1443,7 +1402,7 @@ pub struct JobSnapshot {
     pub terminated: u32,
     pub faults: u32,
     pub time: [u64; 2],
-    pub pids: [u32; 8],
+    pub pids: [u32; JOB_PROCESSES],
     pub process_memory: u64,
     pub peak_process: u64,
     pub peak_job: u64,

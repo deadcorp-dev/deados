@@ -1091,7 +1091,7 @@ pub unsafe extern "system" fn ReadProcessMemory(
     1
 }
 
-#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+crate::ntdll::native! { 0x3f;
 pub unsafe extern "system" fn NtReadVirtualMemory(
     process: crate::Handle,
     address: *const c_void,
@@ -1101,7 +1101,7 @@ pub unsafe extern "system" fn NtReadVirtualMemory(
 ) -> i32 {
     unsafe {
         crate::ntdll::invoke(
-            deados_abi::READ_PROCESS_MEMORY_SERVICE,
+            SERVICE,
             crate::arch::signed(process),
             address as u64,
             buffer as u64,
@@ -1110,6 +1110,7 @@ pub unsafe extern "system" fn NtReadVirtualMemory(
             0,
         )
     }
+}
 }
 
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
@@ -1124,6 +1125,30 @@ pub unsafe extern "system" fn SetThreadExecutionState(flags: u32) -> u32 {
     previous
 }
 
+crate::ntdll::native! { 0x3a;
+pub unsafe extern "system" fn NtWriteVirtualMemory(
+    process: crate::Handle,
+    address: *mut c_void,
+    buffer: *const c_void,
+    bytes: usize,
+    copied: *mut usize,
+) -> i32 {
+    unsafe {
+        crate::ntdll::invoke(
+            SERVICE,
+            crate::arch::signed(process),
+            address as u64,
+            buffer as u64,
+            bytes as u64,
+            copied as u64,
+            0,
+        )
+    }
+}
+}
+
+/// Unlike the native service, this call needs PROCESS_VM_OPERATION and
+/// also writes to executable pages that are not writable.
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn WriteProcessMemory(
     process: crate::Handle,
@@ -1132,23 +1157,43 @@ pub unsafe extern "system" fn WriteProcessMemory(
     bytes: usize,
     copied: *mut usize,
 ) -> i32 {
-    let args = [
-        source as u64,
-        destination as u64,
-        bytes as u64,
-        copied as u64,
-    ];
+    const PARTIAL_COPY: u32 = 0x8000000d;
+    const ACCESS_VIOLATION: i32 = 0xc0000005u32 as i32;
+    use crate::heap::NtProtectVirtualMemory as protect;
     let status = unsafe {
         crate::ntdll::invoke(
             deados_abi::SELF_PROCESS_SERVICE,
             0,
             crate::arch::signed(process),
-            args.as_ptr() as u64,
+            0,
             0,
             0,
             0,
         )
     };
+    let mut count = 0;
+    let mut status = if status < 0 {
+        status
+    } else {
+        unsafe { NtWriteVirtualMemory(process, destination, source, bytes, &mut count) }
+    };
+    if status as u32 == PARTIAL_COPY && count == 0 {
+        let (mut base, mut size, mut old, mut ignored) = (destination, bytes, 0, 0);
+        status = ACCESS_VIOLATION;
+        if unsafe { protect(process, &mut base, &mut size, 0x40, &mut old) } >= 0 {
+            // PAGE_EXECUTE or PAGE_EXECUTE_READ
+            if matches!(old, 0x10 | 0x20) {
+                status = unsafe {
+                    NtWriteVirtualMemory(process, destination, source, bytes, &mut count)
+                };
+            }
+            unsafe { protect(process, &mut base, &mut size, old, &mut ignored) };
+        }
+    }
+    // A write that never started leaves the caller's count unchanged.
+    if !copied.is_null() && (status >= 0 || status as u32 == PARTIAL_COPY) {
+        unsafe { copied.write_unaligned(count) };
+    }
     if status < 0 {
         unsafe { SetLastError(crate::files::status_error(status)) };
         return 0;

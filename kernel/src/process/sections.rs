@@ -54,6 +54,27 @@ const SECTION_NOT_EXTENDED: u32 = 0xc0000087;
 const INVALID_FILE_FOR_SECTION: u32 = 0xc0000020;
 const ALL_ACCESS: u32 = 0x000f001f;
 
+/// NtCreateSection arguments that NtOpenSection does not have.
+struct SectionCreate {
+    maximum_size: u64,
+    protection: u32,
+    allocation: u32,
+    file: u64,
+}
+/// NtMapViewOfSection arguments.
+struct SectionMap {
+    section: u64,
+    process: u64,
+    base: u64,
+    zero_bits: u64,
+    commit_size: u64,
+    offset: u64,
+    size: u64,
+    inherit: u32,
+    allocation: u32,
+    protection: u32,
+}
+
 const SECTION_MAPPING: GenericMapping = GenericMapping {
     read: 0x20000 | 1 | MAP_READ,
     write: 0x20000 | MAP_WRITE,
@@ -61,6 +82,7 @@ const SECTION_MAPPING: GenericMapping = GenericMapping {
     all: ALL_ACCESS,
 };
 
+const LOW_INTEGRITY: u32 = 0x1000;
 const MEDIUM_INTEGRITY: u32 = 0x2000;
 
 // SECURITY_DESCRIPTOR_RELATIVE uses 32-bit offsets on both architectures.
@@ -107,6 +129,14 @@ impl CapturedDacl {
     pub(super) fn data(&self) -> &[u8] {
         &self.bytes[..self.length]
     }
+}
+/// The access list that a creator asks for.
+pub(super) enum RequestedDacl {
+    /// The descriptor is missing or has no list.
+    Default,
+    /// A null list, which admits everyone.
+    Null,
+    List(CapturedDacl),
 }
 impl Section {
     pub(super) fn add_handle(&mut self) {
@@ -478,7 +508,7 @@ impl World {
         slot: usize,
         address: u64,
         control: u16,
-    ) -> Result<Option<CapturedDacl>, u32> {
+    ) -> Result<RequestedDacl, u32> {
         if control & !0x0c != 0 {
             return Err(UNSUPPORTED);
         }
@@ -492,10 +522,13 @@ impl World {
         if control & 0x0c == 0x0c {
             return Err(UNSUPPORTED);
         }
-        if control & 4 == 0 || fields[3] == 0 {
-            return Ok(None);
+        if control & 4 == 0 {
+            return Ok(RequestedDacl::Default);
         }
-        self.capture_dacl(slot, fields[3]).map(Some)
+        if fields[3] == 0 {
+            return Ok(RequestedDacl::Null);
+        }
+        self.capture_dacl(slot, fields[3]).map(RequestedDacl::List)
     }
 
     fn capture_dacl(&self, slot: usize, acl: u64) -> Result<CapturedDacl, u32> {
@@ -509,17 +542,61 @@ impl World {
         Ok(captured)
     }
 
+    /// Label of an object that the calling thread creates without naming one.
+    /// Below medium integrity it is the creator's own level.
+    pub(crate) fn creator_level(&self, slot: usize) -> u32 {
+        self.effective_token(slot).integrity().min(MEDIUM_INTEGRITY)
+    }
+
+    /// The session's object namespace carries a low label, so a process below
+    /// that level cannot add a name.
+    pub(super) fn check_new_name(&self, slot: usize, name: &[u16; 260]) -> Result<(), u32> {
+        if name[0] != 0 && self.effective_token(slot).integrity() < LOW_INTEGRITY {
+            return Err(DENIED);
+        }
+        Ok(())
+    }
+
+    /// The list of a new object. An object without a name is reachable only
+    /// through its handles and keeps no default. A named one is open to the
+    /// system, its creator's user and the logon session.
+    pub(super) fn new_object_dacl(
+        &self,
+        slot: usize,
+        requested: RequestedDacl,
+        name: &[u16; 260],
+    ) -> Option<CapturedDacl> {
+        match requested {
+            RequestedDacl::List(list) => Some(list),
+            RequestedDacl::Default if name[0] != 0 => {
+                let token = self.effective_token(slot);
+                let mut bytes = [0; 512];
+                let length = deados_kernel::security::write_allow_list(
+                    &mut bytes,
+                    &[
+                        Sid::LOCAL_SYSTEM,
+                        token.user(),
+                        Sid::logon(token.authentication_id),
+                    ]
+                    .map(|sid| (sid, GENERIC_ALL)),
+                );
+                Some(CapturedDacl { bytes, length })
+            }
+            RequestedDacl::Default | RequestedDacl::Null => None,
+        }
+    }
+
     /// Capture section and dispatcher policy before acquiring a name.
     pub(super) fn capture_object_security(
         &self,
         slot: usize,
         address: u64,
-    ) -> Result<(Option<CapturedDacl>, u32), u32> {
+    ) -> Result<(RequestedDacl, u32), u32> {
         const SELF_RELATIVE: u16 = 0x8000;
         const DACL_PRESENT: u16 = 4;
         const SACL_PRESENT: u16 = 0x10;
         if address == 0 {
-            return Ok((None, MEDIUM_INTEGRITY));
+            return Ok((RequestedDacl::Default, self.creator_level(slot)));
         }
         // The common prefix through Control is identical. Both absolute
         // layouts are at least as large as the relative header.
@@ -529,7 +606,7 @@ impl World {
         }
         if sd.control & SELF_RELATIVE == 0 {
             let dacl = self.capture_absolute_dacl(slot, address, sd.control)?;
-            return Ok((dacl, MEDIUM_INTEGRITY));
+            return Ok((dacl, self.creator_level(slot)));
         }
         // Only explicit DACLs with default ownership. No inheritance or
         // audit policy can be silently discarded.
@@ -551,7 +628,7 @@ impl World {
         let acl = component(sd.dacl)?;
         let dacl = self.capture_dacl(slot, acl)?;
         let level = if sd.sacl == 0 {
-            MEDIUM_INTEGRITY
+            self.creator_level(slot)
         } else {
             let at = component(sd.sacl)?;
             if intersects(acl, dacl.length as u64, at, 28) {
@@ -565,7 +642,7 @@ impl World {
             }
             level
         };
-        Ok((Some(dacl), level))
+        Ok((RequestedDacl::List(dacl), level))
     }
 
     /// Counted native UNICODE_STRING under the supported session namespaces.
@@ -1385,20 +1462,21 @@ impl World {
         Some((image.node, view.offset + page - view.base, image.file))
     }
 
-    fn section_create_open(&mut self, slot: usize, packet: u64, open: bool) -> Result<u32, u32> {
-        let (out, attributes, desired, create) = if open {
-            let r: abi::SectionOpen = self.read(slot, packet).map_err(|_| FAULT)?;
-            if r.reserved != 0 {
-                return Err(INVALID);
-            }
-            (r.output, r.attributes, r.desired, None)
-        } else {
-            let r: abi::SectionCreate = self.read(slot, packet).map_err(|_| FAULT)?;
-            if r.reserved != 0 || !matches!(r.allocation, SEC_COMMIT | SEC_IMAGE) {
-                return Err(UNSUPPORTED);
-            }
-            (r.output, r.attributes, r.desired, Some(r))
-        };
+    /// NtOpenSection, or NtCreateSection with the remaining arguments.
+    fn section_create_open(
+        &mut self,
+        slot: usize,
+        [out, desired, attributes]: [u64; 3],
+        create: Option<SectionCreate>,
+    ) -> Result<u32, u32> {
+        let open = create.is_none();
+        let desired = desired as u32;
+        if create
+            .as_ref()
+            .is_some_and(|r| !matches!(r.allocation, SEC_COMMIT | SEC_IMAGE))
+        {
+            return Err(UNSUPPORTED);
+        }
         self.section_output(slot, out, self.section_width(slot))?;
         let (name, open_if, descriptor) = self.section_name(slot, attributes)?;
         if open && descriptor != 0 {
@@ -1408,6 +1486,11 @@ impl World {
         if open && name[0] == 0 {
             return Err(INVALID);
         }
+        let dacl = if open {
+            None
+        } else {
+            self.new_object_dacl(slot, dacl, &name)
+        };
         if name[0] != 0 && self.sync_objects.bodies().any(|s| s.name == name) {
             return Err(TYPE);
         }
@@ -1493,6 +1576,7 @@ impl World {
                 return Err(NOT_FOUND);
             }
             let (maximum, bytes, file, image, rights) = requested.unwrap();
+            self.check_new_name(slot, &name)?;
             // Reject an ungrantable handle before taking file leases or
             // extending a data file.
             deados_kernel::security::check_labeled_access(
@@ -1509,6 +1593,9 @@ impl World {
             .map_err(|_| DENIED)?;
             if image {
                 let (node, length) = self.section_file(slot, file, rights)?;
+                if !loader::permits_signer(self, slot, node) {
+                    return Err(0xc0000428); // STATUS_INVALID_IMAGE_HASH
+                }
                 self.create_image_section(name, token.user(), bytes, node, length)?
             } else {
                 let (node, bytes) = if file == 0 {
@@ -1746,14 +1833,8 @@ impl World {
             .ok_or(0xc000010a)
     }
 
-    fn section_map(&mut self, caller: usize, packet: u64) -> Result<u32, u32> {
-        let r: abi::SectionMap = self.read(caller, packet).map_err(|_| FAULT)?;
-        if r.reserved != 0
-            || r.zero_bits != 0
-            || r.commit_size != 0
-            || r.inherit != 2
-            || r.allocation != 0
-        {
+    fn section_map(&mut self, caller: usize, r: SectionMap) -> Result<u32, u32> {
+        if r.zero_bits != 0 || r.commit_size != 0 || r.inherit != 2 || r.allocation != 0 {
             return Err(UNSUPPORTED);
         }
         let width = self.section_width(caller);
@@ -2885,21 +2966,71 @@ impl World {
         }
     }
 
-    pub(crate) fn section_call(&mut self, slot: usize, op: u64, a: u64, b: u64, _c: u64) -> u32 {
-        let status = match op {
-            0 | 1 => self.section_create_open(slot, a, op == 1),
-            2 => self.section_map(slot, a),
-            3 => self.section_unmap(slot, a, b).map(|_| 0),
+    pub(crate) fn section_call(&mut self, slot: usize, op: u64, a: u64, b: u64) -> u32 {
+        match op {
             4 => self.section_flush(slot, a, b).map(|_| 0),
             5 => self.section_query(slot, a).map(|_| 0),
             _ => Err(INVALID),
         }
+        .unwrap_or_else(|e| e)
+    }
+
+    /// The raw NT services. NTDLL exports them as system call stubs, so the
+    /// unused half of every 32-bit argument is undefined.
+    pub(crate) fn native_section_call(
+        &mut self,
+        slot: usize,
+        frame: &crate::arch::user::Context,
+    ) -> u32 {
+        let first = [frame.arg(0), frame.arg(1), frame.arg(2)];
+        let status = match frame.service() {
+            0x37 => self.section_create_open(slot, first, None),
+            0x4a => self.args(slot, frame, 4).map_err(|_| FAULT).and_then(
+                |[protection, allocation, file]| {
+                    self.section_create_open(
+                        slot,
+                        first,
+                        Some(SectionCreate {
+                            maximum_size: frame.arg(3),
+                            protection: protection as u32,
+                            allocation: allocation as u32,
+                            file,
+                        }),
+                    )
+                },
+            ),
+            0x28 => self.args(slot, frame, 4).map_err(|_| FAULT).and_then(
+                |[commit_size, offset, size, inherit, allocation, protection]| {
+                    self.section_map(
+                        slot,
+                        SectionMap {
+                            section: frame.arg(0),
+                            process: frame.arg(1),
+                            base: frame.arg(2),
+                            zero_bits: frame.arg(3),
+                            commit_size,
+                            offset,
+                            size,
+                            inherit: inherit as u32,
+                            allocation: allocation as u32,
+                            protection: protection as u32,
+                        },
+                    )
+                },
+            ),
+            0x2a => self
+                .section_unmap(slot, frame.arg(0), frame.arg(1))
+                .map(|_| 0),
+            _ => Err(INVALID),
+        }
         .unwrap_or_else(|e| e);
-        if crate::init::trace_loader() && op <= 2 {
+        if crate::init::trace_loader() {
             let _ = writeln!(
                 Serial::emergency(),
-                "deados: section pid={} operation={op} status={status:#x} views={}",
-                self.pids[slot], self.section_views[slot].iter().flatten().count()
+                "deados: section pid={} service={:#x} status={status:#x} views={}",
+                self.pids[slot],
+                frame.service(),
+                self.section_views[slot].iter().flatten().count()
             );
         }
         status

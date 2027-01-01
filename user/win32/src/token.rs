@@ -1,6 +1,6 @@
 //! Primary token queries and restricted derivatives. The kernel checks the process and grants
 //! a retained token handle. Win32 pointer fields point into caller storage.
-use crate::{Handle, SetLastError, arch, snapshot::call};
+use crate::{Handle, SetLastError, arch, ntdll::native, snapshot::call};
 use core::{
     ffi::c_void,
     mem::{offset_of, size_of},
@@ -20,6 +20,104 @@ fn fail(e: u32) -> i32 {
     unsafe { SetLastError(e) };
     0
 }
+fn result(status: i32) -> i32 {
+    if status < 0 {
+        fail(crate::files::status_error(status))
+    } else {
+        1
+    }
+}
+
+native! { 0x133;
+pub unsafe extern "system" fn NtOpenProcessToken(
+    process: Handle,
+    desired: u32,
+    token: *mut Handle,
+) -> i32 {
+    unsafe { crate::ntdll::invoke(SERVICE, arch::signed(process), desired as u64, token as u64, 0, 0, 0) }
+}
+}
+native! { 0x30;
+pub unsafe extern "system" fn NtOpenProcessTokenEx(
+    process: Handle,
+    desired: u32,
+    attributes: u32,
+    token: *mut Handle,
+) -> i32 {
+    unsafe {
+        crate::ntdll::invoke(
+            SERVICE,
+            arch::signed(process),
+            desired as u64,
+            attributes as u64,
+            token as u64,
+            0,
+            0,
+        )
+    }
+}
+}
+native! { 0x24;
+pub unsafe extern "system" fn NtOpenThreadToken(
+    thread: Handle,
+    desired: u32,
+    as_self: u8,
+    token: *mut Handle,
+) -> i32 {
+    unsafe {
+        crate::ntdll::invoke(
+            SERVICE,
+            arch::signed(thread),
+            desired as u64,
+            as_self as u64,
+            token as u64,
+            0,
+            0,
+        )
+    }
+}
+}
+native! { 0x2f;
+pub unsafe extern "system" fn NtOpenThreadTokenEx(
+    thread: Handle,
+    desired: u32,
+    as_self: u8,
+    attributes: u32,
+    token: *mut Handle,
+) -> i32 {
+    unsafe {
+        crate::ntdll::invoke(
+            SERVICE,
+            arch::signed(thread),
+            desired as u64,
+            as_self as u64,
+            attributes as u64,
+            token as u64,
+            0,
+        )
+    }
+}
+}
+native! { 0x0d;
+pub unsafe extern "system" fn NtSetInformationThread(
+    thread: Handle,
+    class: u32,
+    information: *const c_void,
+    length: u32,
+) -> i32 {
+    unsafe {
+        crate::ntdll::invoke(
+            SERVICE,
+            arch::signed(thread),
+            class as u64,
+            information as u64,
+            length as u64,
+            0,
+            0,
+        )
+    }
+}
+}
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn SetThreadToken(thread: *const Handle, token: Handle) -> i32 {
     let h = if thread.is_null() {
@@ -27,10 +125,15 @@ pub unsafe extern "system" fn SetThreadToken(thread: *const Handle, token: Handl
     } else {
         unsafe { thread.read_unaligned() }
     };
-    match call(45, arch::signed(h), token as u64, 0) {
-        Ok(_) => 1,
-        Err(e) => fail(e),
-    }
+    const THREAD_IMPERSONATION_TOKEN: u32 = 5;
+    result(unsafe {
+        NtSetInformationThread(
+            h,
+            THREAD_IMPERSONATION_TOKEN,
+            (&raw const token).cast(),
+            size_of::<Handle>() as u32,
+        )
+    })
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn RevertToSelf() -> i32 {
@@ -43,21 +146,7 @@ pub unsafe extern "system" fn OpenThreadToken(
     as_self: i32,
     token: *mut Handle,
 ) -> i32 {
-    if token.is_null() {
-        return fail(998);
-    }
-    match call(
-        46,
-        arch::signed(thread),
-        desired as u64,
-        u64::from(as_self != 0),
-    ) {
-        Ok(h) => {
-            unsafe { token.write(h as Handle) };
-            1
-        }
-        Err(e) => fail(e),
-    }
+    result(unsafe { NtOpenThreadToken(thread, desired, u8::from(as_self != 0), token) })
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn OpenProcessToken(
@@ -65,16 +154,7 @@ pub unsafe extern "system" fn OpenProcessToken(
     desired: u32,
     token: *mut Handle,
 ) -> i32 {
-    if token.is_null() {
-        return fail(998);
-    }
-    match call(23, arch::signed(process), desired as u64, 0) {
-        Ok(h) => {
-            unsafe { token.write(h as Handle) };
-            1
-        }
-        Err(e) => fail(e),
-    }
+    result(unsafe { NtOpenProcessToken(process, desired, token) })
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn GetTokenInformation(
@@ -304,13 +384,17 @@ pub unsafe extern "system" fn CheckTokenMembership(
 }
 
 pub(crate) fn current_user() -> Result<PrimaryTokenInfo, u32> {
-    let token = call(23, arch::signed(Handle::MAX), 8, 0)?;
+    let mut token = 0;
+    let status = unsafe { NtOpenProcessToken(Handle::MAX, 8, &mut token) };
+    if status < 0 {
+        return Err(crate::files::status_error(status));
+    }
     let mut info = PrimaryTokenInfo {
         sid: [0; 68],
         session: 0,
     };
-    let result = call(24, u64::from(token), (&raw mut info) as u64, 0);
-    unsafe { crate::CloseHandle(token as Handle) };
+    let result = call(24, token as u64, (&raw mut info) as u64, 0);
+    unsafe { crate::CloseHandle(token) };
     match result? {
         8..=68 => Ok(info),
         _ => Err(1337),

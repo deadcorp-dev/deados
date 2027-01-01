@@ -3,7 +3,7 @@ from pathlib import Path
 import hashlib
 import json
 import struct
-from runtime import PROVIDER_ORDINALS
+from runtime import PROVIDER_ORDINALS, native_services, service_stub
 
 
 class Image:
@@ -151,14 +151,22 @@ def verify(root):
             raise ValueError(f'{library}: DLL export contract changed')
         if library == 'ntdll.dll':
             native = {name for name in names if not name.startswith('Deados')}
+            services = native_services(root)
             imports = image.imports()
-            if set(imports) != {'deados_runtime.dll'} or set(imports['deados_runtime.dll']) != native:
+            if set(imports) != {'deados_runtime.dll'} or set(imports['deados_runtime.dll']) != native - set(services):
                 raise ValueError('NTDLL native imports do not match its public exports')
+            called = runtime.imports()
+            if set(called) != {'ntdll.dll'} or not set(called['ntdll.dll']) <= set(services) <= native:
+                raise ValueError('Runtime imports anything but the native services of NTDLL')
+            for name, number in services.items():
+                if image.data[image.offset(actual[name], 16):][:16] != service_stub(number):
+                    raise ValueError(f'{library}!{name}: expected a system call stub')
             if len({actual[name] for name in native}) != len(native):
                 raise ValueError('NTDLL has duplicate native entry points')
         for name in names:
             if library == 'ntdll.dll' and name in native:
-                if not image.executable(actual[name]) or not isinstance(common.get(name), int):
+                implemented = name in common if name not in services else name not in common
+                if not image.executable(actual[name]) or not implemented:
                     raise ValueError(f'{library}!{name}: expected callable native entry')
             elif library == 'msvcrt.dll':
                 if not isinstance(actual[name], int):

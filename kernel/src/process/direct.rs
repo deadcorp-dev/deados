@@ -775,7 +775,7 @@ impl World {
 
     fn other_window_dc(&self, owner: u32, dc: u32) -> bool {
         self.retained_frame().is_some_and(|c| {
-            matches!(self.gui.window_from_dc(owner, dc), Ok(Some(w)) if w != 0 && (owner, w) != (c.owner, c.window))
+            matches!(self.gui.window_from_dc(owner, dc), Ok(Some(w)) if w != 0 && w != c.window)
         })
     }
 

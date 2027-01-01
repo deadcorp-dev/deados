@@ -1,11 +1,28 @@
 use super::{Error, ObjectStore, Reference};
-use crate::security::{Descriptor, GenericMapping, Token, check_labeled_access};
+use crate::security::{Descriptor, GenericMapping, Label, Token, check_labeled_access};
 pub trait Secured {
     fn descriptor(&self) -> Descriptor<'_>;
     fn mapping(&self) -> GenericMapping;
     fn valid_access(&self) -> u32;
     fn write_level(&self)->u32{0x2000}
+    fn no_read_up(&self) -> bool {
+        false
+    }
 }
+/// Bits of an access mask that no object type defines.
+const RESERVED_ACCESS: u32 = 0x0ce0_0000;
+
+/// Rights that a duplicate asks for. As in Windows, rights that the object's
+/// type does not define are left out and reserved bits are refused.
+pub fn duplicate_access<T: Secured>(object: &T, desired: u32) -> Result<u32, Error> {
+    let mapping = object.mapping();
+    let desired = mapping.map(desired);
+    if desired & RESERVED_ACCESS != 0 {
+        return Err(Error::AccessDenied);
+    }
+    Ok(desired & (mapping.all | object.valid_access() | 0x0100_0000))
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Handle(u32);
 impl Handle {
@@ -117,7 +134,10 @@ impl<const N: usize> HandleTable<N> {
             desired,
             object.mapping(),
             object.valid_access(),
-            object.write_level(),
+            Label {
+                level: object.write_level(),
+                no_read_up: object.no_read_up(),
+            },
         )
         .map_err(Error::Security)?;
         let reference = objects.retain(reference)?;
@@ -139,15 +159,26 @@ impl<const N: usize> HandleTable<N> {
         objects: &mut ObjectStore<T, O>,
         reference: &Reference,
     ) -> Result<Handle, Error> {
-        let index = self.vacant()?;
         let access = objects.inspect(reference)?.valid_access();
-        let retained = objects.retain(reference)?;
+        self.publish(objects, reference, access, HandleFlags::default())
+    }
+    /// Install a handle whose access the caller already holds, as when a
+    /// process duplicates the pseudo handle to itself.
+    pub fn publish<T, const O: usize>(
+        &mut self,
+        objects: &mut ObjectStore<T, O>,
+        reference: &Reference,
+        access: u32,
+        flags: HandleFlags,
+    ) -> Result<Handle, Error> {
+        let index = self.vacant()?;
+        let reference = objects.retain(reference)?;
         self.insert_vacant(
             index,
             Entry {
-                reference: retained,
+                reference,
                 access,
-                flags: HandleFlags::default(),
+                flags,
             },
         );
         Ok(Handle((index as u32 + 1) * 4))
@@ -304,6 +335,16 @@ impl<const N: usize> HandleTable<N> {
     pub fn is_empty(&self) -> bool {
         self.len == 0
     }
+    /// The open handles in ascending order, from a given one on.
+    pub fn handles_from(&self, first: Handle) -> impl Iterator<Item = Handle> + '_ {
+        let start = (first.raw() / 4).saturating_sub(1) as usize;
+        self.entries
+            .iter()
+            .enumerate()
+            .skip(start)
+            .filter(|(_, entry)| entry.is_some())
+            .map(|(slot, _)| Handle((slot as u32 + 1) * 4))
+    }
     pub fn first(&self) -> Option<Handle> {
         if self.len == 0 {
             return None;
@@ -363,6 +404,15 @@ mod tests {
         assert_eq!(objects.statistics().references, 0);
     }
 
+    #[test]
+    fn duplicate_access_drops_undefined_rights_and_refuses_reserved_bits() {
+        let object = Event(0);
+        assert_eq!(duplicate_access(&object, 0x10_0003), Ok(3));
+        assert_eq!(duplicate_access(&object, 0x8000), Ok(0));
+        for bit in [0x40_0000, 0x80_0000, 0x400_0000, 0x800_0000] {
+            assert_eq!(duplicate_access(&object, bit | 1), Err(Error::AccessDenied));
+        }
+    }
     #[test]
     fn independent_handles_retain_one_body_and_cannot_escalate_grants() {
         let mut objects = ObjectStore::<Event, 2>::new().unwrap();

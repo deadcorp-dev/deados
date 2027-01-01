@@ -1466,6 +1466,18 @@
     "CreateHalftonePalette"
   ],
   "ntdll.dll": [
+    "NtOpenProcess",
+    "NtOpenThread",
+    "NtOpenProcessToken",
+    "NtOpenProcessTokenEx",
+    "NtOpenThreadToken",
+    "NtOpenThreadTokenEx",
+    "NtSetInformationThread",
+    "NtSignalAndWaitForSingleObject",
+    "NtWriteVirtualMemory",
+    "RtlCreateHeap",
+    "RtlDestroyHeap",
+    "_strnicmp",
     "NtQueryInformationThread",
     "RtlGetUnloadEventTraceEx",
     "NtOpenDirectoryObject",

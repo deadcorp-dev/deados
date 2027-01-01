@@ -25,7 +25,7 @@ pub(super) struct DeviceContext {
     pub(super) id: u32,
     pub owner: u32,
     // The HDC belongs to its caller, even when the target belongs to
-    // the caller's parent process. Only the target owns the surface.
+    // another process. Only the target owns the surface.
     pub(super) window_owner: u32,
     pub window: u32,
     pub menu: bool,
@@ -129,34 +129,20 @@ impl Session<'_> {
         self.reap_deleted_fonts();
         Ok(())
     }
-    pub fn acquire_dc(&mut self, owner: u32, window: u32) -> Result<u32, Error> {
-        let w = self.windows[self.index(owner, window)?].unwrap();
-        if !w.own_dc {
-            return self.allocate_dc(owner, window, false);
-        }
-        if let Some(dc) = self.private_dc(owner, window) {
+    /// Any process on the desktop may draw in a window, as a browser's
+    /// graphics process does. Another process than the window's always gets
+    /// a new common DC, without the selections of a private one.
+    pub fn acquire_dc(&mut self, caller: u32, window: u32) -> Result<u32, Error> {
+        let w = self.windows.iter().flatten().find(|w| w.id == window);
+        let (window_owner, own_dc) = w.map(|w| (w.owner, w.own_dc)).ok_or(Error::Handle)?;
+        let private = own_dc && window_owner == caller;
+        if private && let Some(dc) = self.private_dc(caller, window) {
             return Ok(dc);
-        }
-        let id = self.allocate_dc(owner, window, false)?;
-        let index = self.dc_index(owner, id)?;
-        self.contexts[index].as_mut().unwrap().private = true;
-        Ok(id)
-    }
-    /// The caller has verified the process relationship and desktop access.
-    /// Allocate a new common DC without lending another process's selections.
-    pub fn acquire_child_dc(
-        &mut self,
-        caller: u32,
-        parent: u32,
-        window: u32,
-    ) -> Result<u32, Error> {
-        let w = self.windows[self.index(parent, window)?].unwrap();
-        if !w.child || w.own_dc {
-            return Err(Error::Owner);
         }
         let id = self.allocate_dc(caller, window, false)?;
         let index = self.dc_index(caller, id)?;
-        self.contexts[index].as_mut().unwrap().window_owner = parent;
+        let dc = self.contexts[index].as_mut().unwrap();
+        (dc.window_owner, dc.private) = (window_owner, private);
         Ok(id)
     }
     pub fn private_dc(&self, owner: u32, window: u32) -> Option<u32> {
@@ -390,8 +376,8 @@ impl Session<'_> {
     }
     pub(super) fn mark_dc_dirty(&mut self, owner: u32, dc: u32) -> Result<(), Error> {
         let index = self.dc_index(owner, dc)?;
-        let window = self.contexts[index].unwrap().window;
-        let slot = self.index(owner, window)?;
+        let context = self.contexts[index].unwrap();
+        let slot = self.index(context.window_owner, context.window)?;
         self.windows[slot].as_mut().unwrap().unpainted = false;
         self.damage_window(self.windows[slot].unwrap());
         self.contexts[index].as_mut().unwrap().dirty = true;

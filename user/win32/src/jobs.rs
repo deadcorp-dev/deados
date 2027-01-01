@@ -21,6 +21,12 @@ struct Extended {
     io: [u64; 6],
     memory: [usize; 4],
 }
+/// JOBOBJECT_ASSOCIATE_COMPLETION_PORT.
+#[repr(C)]
+struct Association {
+    key: usize,
+    port: Handle,
+}
 #[repr(C)]
 struct Accounting {
     total: [u64; 2],
@@ -37,7 +43,7 @@ const _: () = {
     assert!(offset_of!(Limits, active) == if wide { 40 } else { 28 });
     assert!(size_of::<Accounting>() == 48);
     assert!(offset_of!(Accounting, processes) == 36);
-    assert!(size_of::<JobSnapshot>() == 96);
+    assert!(size_of::<JobSnapshot>() == 160);
     assert!(offset_of!(Extended, memory) == if wide { 112 } else { 96 });
 };
 fn fail(error: u32) -> i32 {
@@ -120,6 +126,16 @@ pub unsafe extern "system" fn SetInformationJobObject(
         }
         let ui = unsafe { data.cast::<u32>().read_unaligned() };
         return service(6, job, u64::from(ui), 0).is_some() as i32;
+    }
+    if class == 7 {
+        if len as usize != size_of::<Association>() {
+            return fail(24);
+        }
+        if data.is_null() {
+            return fail(998);
+        }
+        let v = unsafe { data.cast::<Association>().read_unaligned() };
+        return service(9, job, v.port as u64, v.key as u64).is_some() as i32;
     }
     if !matches!(class, 2 | 9) || data.is_null() {
         return fail(87);

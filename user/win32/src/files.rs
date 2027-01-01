@@ -53,7 +53,7 @@ pub unsafe extern "system" fn NtQueryDirectoryFileEx(
         )
     }
 }
-#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+ntdll::native! { 0x55;
 pub unsafe extern "system" fn NtCreateFile(
     output: *mut Handle,
     access: u32,
@@ -69,7 +69,7 @@ pub unsafe extern "system" fn NtCreateFile(
 ) -> i32 {
     unsafe {
         ntdll::invoke11(
-            0x55,
+            SERVICE,
             output as u64,
             access as u64,
             attributes as u64,
@@ -86,7 +86,8 @@ pub unsafe extern "system" fn NtCreateFile(
         )
     }
 }
-#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+}
+ntdll::native! { 0x33;
 pub unsafe extern "system" fn NtOpenFile(
     output: *mut Handle,
     access: u32,
@@ -97,7 +98,7 @@ pub unsafe extern "system" fn NtOpenFile(
 ) -> i32 {
     unsafe {
         ntdll::invoke(
-            0x33,
+            SERVICE,
             output as u64,
             access as u64,
             attributes as u64,
@@ -106,6 +107,7 @@ pub unsafe extern "system" fn NtOpenFile(
             options as u64,
         )
     }
+}
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn NtReadFile(
@@ -199,7 +201,7 @@ pub unsafe extern "system" fn NtQueryInformationFile(
         )
     }
 }
-#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+ntdll::native! { 0x27;
 pub unsafe extern "system" fn NtSetInformationFile(
     handle: Handle,
     io: *mut IoStatusBlock,
@@ -209,7 +211,7 @@ pub unsafe extern "system" fn NtSetInformationFile(
 ) -> i32 {
     unsafe {
         ntdll::invoke(
-            0x27,
+            SERVICE,
             handle as u64,
             io as u64,
             input as u64,
@@ -219,28 +221,26 @@ pub unsafe extern "system" fn NtSetInformationFile(
         )
     }
 }
-#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+}
+ntdll::native! { 0x3d;
 pub unsafe extern "system" fn NtQueryAttributesFile(
     attributes: *const deados_bindings::ntdll::ObjectAttributes,
     output: *mut c_void,
 ) -> i32 {
-    unsafe { query_attributes(0x3d, attributes, output) }
+    unsafe { ntdll::invoke(SERVICE, attributes as u64, output as u64, 0, 0, 0, 0) }
 }
-#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+}
+ntdll::native! { 0x151;
 pub unsafe extern "system" fn NtQueryFullAttributesFile(
     attributes: *const deados_bindings::ntdll::ObjectAttributes,
     output: *mut c_void,
 ) -> i32 {
-    unsafe { query_attributes(0x151, attributes, output) }
+    unsafe { ntdll::invoke(SERVICE, attributes as u64, output as u64, 0, 0, 0, 0) }
+}
 }
 
-unsafe fn query_attributes(
-    service: u64,
-    attributes: *const deados_bindings::ntdll::ObjectAttributes,
-    output: *mut c_void,
-) -> i32 {
-    unsafe { ntdll::invoke(service, attributes as u64, output as u64, 0, 0, 0, 0) }
-}
+type AttributeQuery =
+    unsafe extern "system" fn(*const deados_bindings::ntdll::ObjectAttributes, *mut c_void) -> i32;
 pub fn status_error(status: i32) -> u32 {
     match status as u32 {
         0 => 0,
@@ -272,7 +272,15 @@ pub fn status_error(status: i32) -> u32 {
         0xc00000b2 => 535,
         0xc00000b3 => 536,
         0xc000014b => 109,
-        0xc0000010 => 1,
+        0xc0000002 | 0xc0000010 => 1,
+        0xc0000003 | 0xc000000b | 0xc0000030 => 87,
+        0xc000007c => 1008,
+        0xc00000a5 => 1346,
+        0xc00000a8 => 1349,
+        0xc0000059 => 1306,
+        0xc000010b => 1367,
+        0x80000002 => 998,
+        0xc0000428 => 577,
         0xc0000011 => 38,
         0xc0000120 => 995,
         0xc0000241 => 1236,
@@ -1019,7 +1027,8 @@ pub unsafe extern "system" fn SetFilePointer(
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn GetFileAttributesW(name: *const u16) -> u32 {
     let mut output = [0u64; 5];
-    let status = unsafe { query_path_attributes(0x3d, name, output.as_mut_ptr().cast()) };
+    let status =
+        unsafe { query_path_attributes(NtQueryAttributesFile, name, output.as_mut_ptr().cast()) };
     if status < 0 {
         failure(status);
         u32::MAX
@@ -1039,16 +1048,24 @@ pub unsafe extern "system" fn GetFileAttributesA(name: *const u8) -> u32 {
     }
 }
 
-unsafe fn query_path_attributes(service: u64, name: *const u16, output: *mut c_void) -> i32 {
+unsafe fn query_path_attributes(
+    query: AttributeQuery,
+    name: *const u16,
+    output: *mut c_void,
+) -> i32 {
     let mut buffer = [0; 512];
     let length = match unsafe { path(name, &mut buffer) } {
         Ok(length) => length,
         Err(status) => return status,
     };
-    unsafe { query_native_path_attributes(service, &buffer[..length], output) }
+    unsafe { query_native_path_attributes(query, &buffer[..length], output) }
 }
 
-unsafe fn query_native_path_attributes(service: u64, name: &[u16], output: *mut c_void) -> i32 {
+unsafe fn query_native_path_attributes(
+    query: AttributeQuery,
+    name: &[u16],
+    output: *mut c_void,
+) -> i32 {
     use deados_bindings::ntdll::{ObjectAttributes, UnicodeString};
     let length = (name.len() * 2) as u16;
     let unicode = UnicodeString { length, maximum_length: length, buffer: name.as_ptr() };
@@ -1060,12 +1077,14 @@ unsafe fn query_native_path_attributes(service: u64, name: &[u16], output: *mut 
         security_descriptor: ptr::null(),
         security_quality_of_service: ptr::null(),
     };
-    unsafe { query_attributes(service, &attributes, output) }
+    unsafe { query(&attributes, output) }
 }
 
 pub(crate) fn native_path_attributes(name: &[u16]) -> Result<u32, u32> {
     let mut output = [0u64; 5];
-    let status = unsafe { query_native_path_attributes(0x3d, name, output.as_mut_ptr().cast()) };
+    let status = unsafe {
+        query_native_path_attributes(NtQueryAttributesFile, name, output.as_mut_ptr().cast())
+    };
     if status < 0 {
         Err(status_error(status))
     } else {
@@ -1091,7 +1110,9 @@ pub unsafe extern "system" fn GetFileAttributesExW(
         return failure(0xc000000du32 as i32);
     }
     let mut packet = [0u64; 7];
-    let status = unsafe { query_path_attributes(0x151, name, packet.as_mut_ptr().cast()) };
+    let status = unsafe {
+        query_path_attributes(NtQueryFullAttributesFile, name, packet.as_mut_ptr().cast())
+    };
     if status < 0 {
         return failure(status);
     }

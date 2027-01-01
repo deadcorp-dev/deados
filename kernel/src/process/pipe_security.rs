@@ -15,8 +15,26 @@ pub(super) struct PipeAcl {
     len: usize,
 }
 impl PipeAcl {
+    /// The list of a pipe whose creator gives none. Without a descriptor
+    /// everyone may also read.
+    fn default(owner: Sid, readable: bool) -> Self {
+        let mut bytes = [0; 512];
+        let entries = [
+            (Sid::LOCAL_SYSTEM, GENERIC_ALL),
+            (Sid::ADMINISTRATORS, GENERIC_ALL),
+            (owner, GENERIC_ALL),
+            (Sid::WORLD, GENERIC_READ),
+            (Sid::single(5, 7), GENERIC_READ), // ANONYMOUS LOGON
+        ];
+        let len = deados_kernel::security::write_allow_list(
+            &mut bytes,
+            if readable { &entries } else { &entries[..3] },
+        );
+        Self { bytes, len }
+    }
     pub(super) fn check(
-        &self,
+        policy: Option<&Self>,
+        level: u32,
         world: &World,
         slot: usize,
         owner: Sid,
@@ -24,14 +42,15 @@ impl PipeAcl {
     ) -> Result<(), u32> {
         let descriptor = Descriptor {
             owner,
-            dacl: Some(&self.bytes[..self.len]),
+            dacl: policy.map(|acl| &acl.bytes[..acl.len]),
         };
-        deados_kernel::security::check_access(
+        deados_kernel::security::check_labeled_access(
             world.effective_token(slot),
             descriptor,
             access,
             FILE_RIGHTS,
             FILE_RIGHTS.all,
+            level,
         )
         .map(|_| ())
         .map_err(|_| DENIED)
@@ -41,9 +60,10 @@ impl PipeAcl {
         slot: usize,
         address: u64,
         owner: Sid,
-    ) -> Result<Option<Self>, u32> {
+    ) -> Result<(Option<Self>, u32), u32> {
+        let mut level = world.creator_level(slot);
         if address == 0 {
-            return Ok(None);
+            return Ok((Some(Self::default(owner, true)), level));
         }
         let sd: [u32; 5] = world.read(slot, address).map_err(|_| FAULT)?;
         // Revision 1, self-relative, optional DACL and SACL. Default ownership.
@@ -63,9 +83,13 @@ impl PipeAcl {
             if acl != [0x1c0002, 1, 0x140011, 0, 0x101, 0x10000000, 0] {
                 return Err(UNSUPPORTED);
             }
+            level = 0;
         }
-        if sd[0] & 0x40000 == 0 || sd[4] == 0 {
-            return Ok(None);
+        if sd[0] & 0x40000 == 0 {
+            return Ok((Some(Self::default(owner, false)), level));
+        }
+        if sd[4] == 0 {
+            return Ok((None, level));
         }
         let acl = part(sd[4])?;
         let header: [u16; 4] = world.read(slot, acl).map_err(|_| FAULT)?;
@@ -80,7 +104,7 @@ impl PipeAcl {
         world
             .capture_user(slot, acl, &mut value.bytes[..len])
             .map_err(|_| FAULT)?;
-        value.check(world, slot, owner, 0)?;
-        Ok(Some(value))
+        Self::check(Some(&value), level, world, slot, owner, 0)?;
+        Ok((Some(value), level))
     }
 }

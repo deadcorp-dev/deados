@@ -2,6 +2,7 @@
 //! handles. Closing the final handle can schedule exits. Process teardown
 //! runs only after the active handle-table transaction has completed.
 use super::*;
+use super::sections::{CapturedDacl, RequestedDacl};
 const INVALID: u32 = 0xc000000d;
 const DENIED: u32 = 0xc0000022;
 const BAD: u32 = 0xc0000008;
@@ -11,24 +12,53 @@ const PROCESS_MEMORY: u32 = 0x100;
 const DIE_ON_EXCEPTION: u32 = 0x400;
 const KILL: u32 = 0x2000;
 const ALL: u32 = 0x1f003f;
+// JOB_OBJECT_MSG_* completion codes.
+const ACTIVE_PROCESS_LIMIT: u32 = 3;
+const ACTIVE_PROCESS_ZERO: u32 = 4;
+const NEW_PROCESS: u32 = 6;
+const EXIT_PROCESS: u32 = 7;
+const ABNORMAL_EXIT_PROCESS: u32 = 8;
+
+/// The exit codes that JOB_OBJECT_MSG_ABNORMAL_EXIT_PROCESS documents.
+fn abnormal(status: i32) -> bool {
+    matches!(
+        status as u32,
+        0x80000001..=0x80000004
+            | 0xc0000005
+            | 0xc0000006
+            | 0xc000001d
+            | 0xc0000025
+            | 0xc0000026
+            | 0xc000008c..=0xc0000096
+            | 0xc00000fd
+            | 0xc000013a
+    )
+}
 // A job snapshot must always hold the full membership. The system-wide
-// process limit is independent of this ABI boundary.
+// process limit is independent of this ABI boundary, and one job can hold it.
+const _: () = assert!(abi::JOB_PROCESSES >= SLOTS);
 fn full(info: &abi::JobSnapshot) -> bool {
     info.active as usize >= info.pids.len()
 }
 
 pub(super) struct Job {
     owner: Sid,
+    dacl: Option<CapturedDacl>,
+    level: u32,
     name: [u16; 260],
     info: abi::JobSnapshot,
     ui: u32,
     pub(super) namespace: u64,
+    port: Option<(Reference, u64)>,
 }
 impl Secured for Job {
+    fn write_level(&self) -> u32 {
+        self.level
+    }
     fn descriptor(&self) -> Descriptor<'_> {
         Descriptor {
             owner: self.owner,
-            dacl: None,
+            dacl: self.dacl.as_ref().map(CapturedDacl::data),
         }
     }
     fn mapping(&self) -> GenericMapping {
@@ -72,6 +102,9 @@ impl World {
         }
         let caller = self.process_refs[slot].as_ref().unwrap();
         let token = self.effective_token(slot).clone();
+        let level = self.creator_level(slot);
+        let nameable = self.check_new_name(slot, &name);
+        let dacl = self.new_object_dacl(slot, RequestedDacl::Default, &name);
         let process = self.processes.inspect_mut(caller).unwrap();
         let existing = self
             .jobs
@@ -82,21 +115,28 @@ impl World {
         let reopened = u32::from(existing.is_some());
         let reference = match existing {
             Some(reference) => reference,
-            None => self
-                .jobs
-                .create(Job {
-                    owner: token.user(),
-                    name,
-                    info: Default::default(),
-                    ui: 0,
-                    namespace: {
-                        use core::sync::atomic::{AtomicU64, Ordering};
-                        static NEXT: AtomicU64 = AtomicU64::new(1);
-                        NEXT.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+            None => {
+                nameable?;
+                self.jobs
+                    .create(Job {
+                        owner: token.user(),
+                        dacl,
+                        level,
+                        name,
+                        info: Default::default(),
+                        ui: 0,
+                        port: None,
+                        namespace: {
+                            use core::sync::atomic::{AtomicU64, Ordering};
+                            static NEXT: AtomicU64 = AtomicU64::new(1);
+                            NEXT.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                                n.checked_add(1)
+                            })
                             .map_err(|_| MEMORY)?
-                    },
-                })
-                .map_err(|_| MEMORY)?,
+                        },
+                    })
+                    .map_err(|_| MEMORY)?
+            }
         };
         let result = process
             .handles_mut()
@@ -141,6 +181,69 @@ impl World {
             .is_some_and(|target| self.memberships[slot] == self.memberships[target])
     }
 
+    /// Queue a notification at the port of a job. As documented, delivery is
+    /// not guaranteed: a full port drops the message.
+    fn job_message(&mut self, job: &Reference, message: u32, pid: u32) {
+        if let Some((port, key)) = &self.jobs.inspect(job).unwrap().port {
+            let port = self.ports.inspect_mut(port).expect("job completion port");
+            let _ = port.push([message.into(), *key, pid.into(), 0]);
+        }
+    }
+
+    /// Release what a destroyed job still owns.
+    pub(super) fn final_job(&mut self, job: Job) {
+        self.global_atoms.retire(job.namespace);
+        if let Some((port, _)) = job.port {
+            self.ports.release(port).ok().expect("job completion port");
+        }
+    }
+
+    fn associate_job(&mut self, slot: usize, job: u32, port: u64, key: u64) -> Result<(), u32> {
+        let caller = self
+            .processes
+            .inspect(self.process_refs[slot].as_ref().unwrap())
+            .unwrap();
+        let book = caller.handles();
+        let reference = book.reference(Handle::from_raw(job), 2).map_err(|_| BAD)?;
+        let associated = self
+            .jobs
+            .inspect(reference)
+            .map_err(|_| BAD)?
+            .port
+            .is_some();
+        let port = if port == 0 {
+            None
+        } else {
+            self.ports
+                .inspect(self.io_reference(slot, port, 2)?)
+                .map_err(|_| BAD)?;
+            if associated {
+                return Err(INVALID);
+            }
+            let port = book
+                .reference(Handle::from_raw(port as u32), 2)
+                .map_err(|_| BAD)?;
+            Some((self.ports.retain(port).map_err(|_| MEMORY)?, key))
+        };
+        let previous =
+            core::mem::replace(&mut self.jobs.inspect_mut(reference).unwrap().port, port);
+        if let Some((previous, _)) = previous {
+            self.ports
+                .release(previous)
+                .ok()
+                .expect("job completion port");
+        }
+        // A new port also learns about the processes already in the job.
+        let job = self.jobs.retain(reference).map_err(|_| MEMORY)?;
+        for member in 0..SLOTS {
+            if self.memberships[member].as_ref() == Some(&job) {
+                self.job_message(&job, NEW_PROCESS, self.pids[member]);
+            }
+        }
+        let _ = self.jobs.release(job).ok().expect("associated job");
+        Ok(())
+    }
+
     pub(super) fn prepare_job(&mut self, parent: usize, handle: u32) -> Result<Reference, u32> {
         if self.memberships[parent].is_some() {
             return Err(50);
@@ -157,6 +260,9 @@ impl World {
             return Err(5);
         }
         if job.info.flags & ACTIVE != 0 && job.info.active >= job.info.limit {
+            let job = self.jobs.retain(reference).map_err(|_| 8u32)?;
+            self.job_message(&job, ACTIVE_PROCESS_LIMIT, 0);
+            let _ = self.jobs.release(job).ok().expect("refused job membership");
             return Err(1816);
         }
         if full(&job.info) {
@@ -165,17 +271,21 @@ impl World {
         self.jobs.retain(reference).map_err(|_| 8u32)
     }
 
-    pub(super) fn check_job_capacity(&self, parent: usize) -> Result<(), u32> {
-        if let Some(r) = &self.memberships[parent] {
-            let info = &self.jobs.inspect(r).unwrap().info;
-            if info.flags & ACTIVE != 0 && info.active >= info.limit {
-                return Err(1816);
-            }
-            if full(info) {
-                return Err(8);
-            }
-        }
-        Ok(())
+    pub(super) fn check_job_capacity(&mut self, parent: usize) -> Result<(), u32> {
+        let Some(job) = self.memberships[parent].take() else {
+            return Ok(());
+        };
+        let info = &self.jobs.inspect(&job).unwrap().info;
+        let result = if info.flags & ACTIVE != 0 && info.active >= info.limit {
+            self.job_message(&job, ACTIVE_PROCESS_LIMIT, 0);
+            Err(1816)
+        } else if full(info) {
+            Err(8)
+        } else {
+            Ok(())
+        };
+        self.memberships[parent] = Some(job);
+        result
     }
     pub(super) fn inherit_job(&mut self, parent: usize, child: usize) {
         if let Some(r) = &self.memberships[parent] {
@@ -187,6 +297,7 @@ impl World {
         let info = &mut self.jobs.inspect_mut(&reference).unwrap().info;
         info.active += 1;
         info.total = info.total.saturating_add(1);
+        self.job_message(&reference, NEW_PROCESS, self.pids[slot]);
         self.memberships[slot] = Some(reference);
         self.update_job_memory(slot);
     }
@@ -217,8 +328,9 @@ impl World {
         }
         info.peak_job = info.peak_job.max(total);
     }
-    pub(super) fn leave_job(&mut self, slot: usize) {
-        self.job_exit[slot] = None;
+    pub(super) fn leave_job(&mut self, slot: usize, status: i32) {
+        // Windows does not report the exits that TerminateJobObject causes.
+        let terminated = self.job_exit[slot].take().is_some();
         if let Some(r) = self.memberships[slot].take() {
             let info = &mut self.jobs.inspect_mut(&r).unwrap().info;
             let process = self
@@ -227,22 +339,41 @@ impl World {
                 .unwrap();
             accumulate(info, &process.accounting);
             info.active -= 1;
+            let last = info.active == 0;
+            if !terminated {
+                let message = if abnormal(status) {
+                    ABNORMAL_EXIT_PROCESS
+                } else {
+                    EXIT_PROCESS
+                };
+                self.job_message(&r, message, self.pids[slot]);
+            }
+            if last {
+                self.job_message(&r, ACTIVE_PROCESS_ZERO, 0);
+            }
             if let Some(job) = self.jobs.release(r).ok().expect("retire job membership") {
-                self.global_atoms.retire(job.namespace);
+                self.final_job(job);
             }
         }
     }
-    pub(super) fn job_last_close(&self, r: &Reference) -> [bool; SLOTS] {
-        let info = &self.jobs.inspect(r).unwrap().info;
-        let last = info.flags & KILL != 0 && self.jobs.references(r).unwrap() == info.active + 1;
-        core::array::from_fn(|i| last && self.memberships[i].as_ref() == Some(r))
+    /// Closing the last handle ends the association with a port and returns
+    /// the members that the job then terminates.
+    pub(super) fn job_last_close(&mut self, r: &Reference) -> [bool; SLOTS] {
+        let references = self.jobs.references(r).unwrap();
+        let job = self.jobs.inspect_mut(r).unwrap();
+        let last = references == job.info.active + 1;
+        let kill = last && job.info.flags & KILL != 0;
+        if last && let Some((port, _)) = job.port.take() {
+            self.ports.release(port).ok().expect("job completion port");
+        }
+        core::array::from_fn(|i| kill && self.memberships[i].as_ref() == Some(r))
     }
     pub(crate) fn drain_job_exits(&mut self) {
         while let Some(i) = self.job_exit.iter().position(Option::is_some) {
-            let status = self.job_exit[i].take().unwrap();
             if self.threads[i].is_some() {
-                self.exit(i, status)
+                self.exit(i, self.job_exit[i].unwrap())
             }
+            self.job_exit[i] = None;
         }
     }
     pub(crate) fn job_service(
@@ -283,7 +414,7 @@ impl World {
         let required = match op {
             1 => 1,
             2 | 7 => 4,
-            3 | 5 | 6 => 2,
+            3 | 5 | 6 | 9 => 2,
             4 => 8,
             _ => return Err(INVALID),
         };
@@ -303,6 +434,7 @@ impl World {
         };
         let info = self.jobs.inspect(r).map_err(|_| BAD)?.info;
         match op {
+            9 => self.associate_job(slot, h as u32, arg, extra)?,
             1 => {
                 let process = self.process_reference(slot, arg, 1)?;
                 self.process_reference(slot, arg, 0x100)?;
@@ -320,6 +452,9 @@ impl World {
                     self.jobs.inspect_mut(r).unwrap().info.terminated =
                         info.terminated.saturating_add(1);
                     self.job_exit[target] = Some(0);
+                    let job = self.jobs.retain(r).map_err(|_| MEMORY)?;
+                    self.job_message(&job, ACTIVE_PROCESS_LIMIT, 0);
+                    let _ = self.jobs.release(job).ok().expect("refused job membership");
                     return Err(0xc0000044);
                 }
                 if full(&info) {

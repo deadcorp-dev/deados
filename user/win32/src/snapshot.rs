@@ -1,7 +1,7 @@
 //! Toolhelp process snapshots are retained kernel objects, closed by CloseHandle.
 mod legacy;
 use crate::{Handle, SetLastError, abi};
-use deados_bindings::ProcessEntry;
+use deados_bindings::{ProcessEntry, ntdll::ObjectAttributes};
 
 pub(crate) fn call(op: u64, a: u64, b: u64, c: u64) -> Result<u32, u32> {
     let value = unsafe { crate::arch::service(abi::PROCESS_SNAPSHOT_SERVICE, &[op, a, b, c]) };
@@ -74,18 +74,76 @@ pub unsafe extern "system" fn Process32NextW(snapshot: Handle, entry: *mut Proce
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn OpenProcess(access: u32, inherit: i32, pid: u32) -> Handle {
-    match call(
-        3,
-        u64::from(access),
-        u64::from(pid),
-        u64::from(inherit != 0),
-    ) {
-        Ok(handle) => handle as Handle,
-        Err(error) => {
-            unsafe { SetLastError(error) };
-            0
-        }
+    unsafe { open_client(NtOpenProcess, access, inherit, [pid as usize, 0]) }
+}
+
+/// CLIENT_ID: UniqueProcess, then UniqueThread.
+type ClientId = [usize; 2];
+type ClientOpen =
+    unsafe extern "system" fn(*mut Handle, u32, *const ObjectAttributes, *const ClientId) -> i32;
+crate::ntdll::native! { 0x26;
+pub unsafe extern "system" fn NtOpenProcess(
+    process: *mut Handle,
+    access: u32,
+    attributes: *const ObjectAttributes,
+    client: *const ClientId,
+) -> i32 {
+    unsafe {
+        crate::ntdll::invoke(
+            SERVICE,
+            process as u64,
+            access as u64,
+            attributes as u64,
+            client as u64,
+            0,
+            0,
+        )
     }
+}
+}
+crate::ntdll::native! { 0x139;
+pub unsafe extern "system" fn NtOpenThread(
+    thread: *mut Handle,
+    access: u32,
+    attributes: *const ObjectAttributes,
+    client: *const ClientId,
+) -> i32 {
+    unsafe {
+        crate::ntdll::invoke(
+            SERVICE,
+            thread as u64,
+            access as u64,
+            attributes as u64,
+            client as u64,
+            0,
+            0,
+        )
+    }
+}
+}
+
+pub(crate) unsafe fn open_client(
+    open: ClientOpen,
+    access: u32,
+    inherit: i32,
+    client: ClientId,
+) -> Handle {
+    const OBJ_INHERIT: u32 = 2;
+    let attributes = ObjectAttributes {
+        length: size_of::<ObjectAttributes>() as u32,
+        root_directory: core::ptr::null_mut(),
+        object_name: core::ptr::null(),
+        attributes: if inherit != 0 { OBJ_INHERIT } else { 0 },
+        security_descriptor: core::ptr::null(),
+        security_quality_of_service: core::ptr::null(),
+    };
+    let mut handle = 0;
+    let status = unsafe { open(&mut handle, access, &attributes, &client) };
+    if status < 0 {
+        unsafe { SetLastError(crate::files::status_error(status)) };
+        return 0;
+    }
+    handle
 }
 
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]

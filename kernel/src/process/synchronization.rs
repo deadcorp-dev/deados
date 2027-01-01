@@ -1,7 +1,7 @@
 //! Dispatcher objects and counted wait requests. The calling processor holds
 //! the World, so readiness and acquisition are a single serialized step.
 use super::*;
-use super::sections::CapturedDacl;
+use super::sections::{CapturedDacl, RequestedDacl};
 use deados_kernel::executive::dispatcher::{self, Kind, State};
 use deados_kernel::memory::Access;
 use deados_kernel::objects::Error as ObjectError;
@@ -204,7 +204,7 @@ impl World {
             return Err(INVALID);
         }
         let (dacl, write_level) = self.capture_object_security(slot, descriptor)?;
-        if let Some(acl) = &dacl {
+        if let RequestedDacl::List(acl) = &dacl {
             deados_kernel::security::validate_dacl(acl.data()).map_err(|_| 0xc0000077u32)?;
         }
         if !self
@@ -217,6 +217,11 @@ impl World {
             return Err(ACCESS_VIOLATION);
         }
         let name = self.sync_name(slot, request.name)?;
+        let dacl = if open {
+            None
+        } else {
+            self.new_object_dacl(slot, dacl, &name)
+        };
         if name[0] != 0 && self.section_objects.bodies().any(|s| s.name == name) {
             return Err(TYPE_MISMATCH);
         }
@@ -268,6 +273,7 @@ impl World {
             }
             None if open => return Err(NOT_FOUND),
             None => {
+                self.check_new_name(slot, &name)?;
                 let state = initial.expect("create state");
                 (
                     self.sync_objects

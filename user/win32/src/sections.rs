@@ -22,7 +22,7 @@ fn failed(status: i32) {
         SetLastError(crate::files::status_error(status));
     }
 }
-#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+ntdll::native! { 0x4a;
 pub unsafe extern "system" fn NtCreateSection(
     section: *mut Handle,
     desired: u32,
@@ -32,33 +32,32 @@ pub unsafe extern "system" fn NtCreateSection(
     allocation: u32,
     file: Handle,
 ) -> i32 {
-    let request = abi::SectionCreate {
-        output: section as u64,
-        desired,
-        protection,
-        attributes: attributes as u64,
-        maximum_size: maximum_size as u64,
-        allocation,
-        reserved: 0,
-        file: file as u64,
-    };
-    unsafe { call(0, (&raw const request) as u64, 0) }
+    unsafe {
+        crate::arch::service(
+            SERVICE,
+            &[
+                section as u64,
+                desired as u64,
+                attributes as u64,
+                maximum_size as u64,
+                protection as u64,
+                allocation as u64,
+                file as u64,
+            ],
+        ) as i32
+    }
 }
-#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+}
+ntdll::native! { 0x37;
 pub unsafe extern "system" fn NtOpenSection(
     section: *mut Handle,
     desired: u32,
     attributes: *const ObjectAttributes,
 ) -> i32 {
-    let request = abi::SectionOpen {
-        output: section as u64,
-        attributes: attributes as u64,
-        desired,
-        reserved: 0,
-    };
-    unsafe { call(1, (&raw const request) as u64, 0) }
+    unsafe { ntdll::invoke(SERVICE, section as u64, desired as u64, attributes as u64, 0, 0, 0) }
 }
-#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+}
+ntdll::native! { 0x28;
 pub unsafe extern "system" fn NtMapViewOfSection(
     section: Handle,
     process: Handle,
@@ -71,24 +70,29 @@ pub unsafe extern "system" fn NtMapViewOfSection(
     allocation: u32,
     protection: u32,
 ) -> i32 {
-    let request = abi::SectionMap {
-        section: section as u64,
-        process: crate::arch::signed(process),
-        base: base as u64,
-        zero_bits: zero_bits as u64,
-        commit_size: commit_size as u64,
-        offset: offset as u64,
-        size: view_size as u64,
-        inherit,
-        allocation,
-        protection,
-        reserved: 0,
-    };
-    unsafe { call(2, (&raw const request) as u64, 0) }
+    unsafe {
+        crate::arch::service(
+            SERVICE,
+            &[
+                section as u64,
+                crate::arch::signed(process),
+                base as u64,
+                zero_bits as u64,
+                commit_size as u64,
+                offset as u64,
+                view_size as u64,
+                inherit as u64,
+                allocation as u64,
+                protection as u64,
+            ],
+        ) as i32
+    }
 }
-#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+}
+ntdll::native! { 0x2a;
 pub unsafe extern "system" fn NtUnmapViewOfSection(process: Handle, base: *const c_void) -> i32 {
-    unsafe { call(3, crate::arch::signed(process), base as u64) }
+    unsafe { ntdll::invoke(SERVICE, crate::arch::signed(process), base as u64, 0, 0, 0, 0) }
+}
 }
 
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]

@@ -261,7 +261,10 @@ impl World {
             0x04 => frame.arg(2) == 0 || self.resident(slot, frame.arg(2), 8),
             _ => true,
         };
-        resident.then_some(frame)
+        // The common path raises the exception of a strict handle check.
+        let strict = self.task(slot).strict_handles;
+        (resident && !(strict && self.names_stray_handle(slot, frame.service(), &frame)))
+            .then_some(frame)
     }
 
     /// The range is readable without paging, section or image I/O.

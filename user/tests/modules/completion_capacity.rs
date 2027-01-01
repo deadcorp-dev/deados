@@ -5,10 +5,19 @@
 use core::ffi::c_void;
 
 type Handle = usize;
-#[link(name = "kernel32", kind = "raw-dylib")]
+#[cfg_attr(
+    target_arch = "x86",
+    link(
+        name = "kernel32",
+        kind = "raw-dylib",
+        import_name_type = "undecorated"
+    )
+)]
+#[cfg_attr(not(target_arch = "x86"), link(name = "kernel32", kind = "raw-dylib"))]
 unsafe extern "system" {
     fn ExitProcess(code: u32) -> !;
     fn CloseHandle(h: Handle) -> i32;
+    fn CreateEventW(security: Handle, manual: i32, state: i32, name: Handle) -> Handle;
     fn DuplicateHandle(
         source: Handle,
         h: Handle,
@@ -30,7 +39,15 @@ unsafe extern "system" {
     fn GetLastError() -> u32;
 }
 
-#[link(name = "kernel32", kind = "raw-dylib")]
+#[cfg_attr(
+    target_arch = "x86",
+    link(
+        name = "kernel32",
+        kind = "raw-dylib",
+        import_name_type = "undecorated"
+    )
+)]
+#[cfg_attr(not(target_arch = "x86"), link(name = "kernel32", kind = "raw-dylib"))]
 unsafe extern "system" {
     fn CreateNamedPipeW(
         name: *const u16,
@@ -55,7 +72,11 @@ unsafe extern "system" {
     fn ReadFile(h: Handle, buffer: *mut u8, n: u32, read: *mut u32, ov: Handle) -> i32;
 }
 
-#[link(name = "ntdll", kind = "raw-dylib")]
+#[cfg_attr(
+    target_arch = "x86",
+    link(name = "ntdll", kind = "raw-dylib", import_name_type = "undecorated")
+)]
+#[cfg_attr(not(target_arch = "x86"), link(name = "ntdll", kind = "raw-dylib"))]
 unsafe extern "system" {
     fn NtQueryObject(h: Handle, class: u32, out: *mut c_void, size: u32, used: *mut u32) -> u32;
 }
@@ -126,17 +147,104 @@ fn endpoint_counts(server: Handle, client: Handle) {
     }
 }
 
-fn pipes() {
-    // Only connect after creating our own first instance of this local name.
+#[repr(C)]
+struct Overlapped {
+    status: usize,
+    bytes: usize,
+    offset: [u32; 2],
+    event: Handle,
+}
+impl Overlapped {
+    const fn new(event: Handle) -> Self {
+        Self {
+            status: 0,
+            bytes: 0,
+            offset: [0; 2],
+            event,
+        }
+    }
+}
+// Outside the stack, which this probe cannot grow by more than a page at once.
+static mut READS: [Overlapped; 80] = [const { Overlapped::new(0) }; 80];
+static mut DATA: [u8; 80] = [0; 80];
+
+fn pipe_name() -> [u16; 64] {
     let mut name = [0u16; 64];
     for (out, &b) in name.iter_mut().zip(br"\\.\pipe\DeadOS-Test-Queue-Capacity") {
         *out = u16::from(b);
     }
+    name
+}
+
+/// Keep a read pending on both ends of 40 pipes, as a browser does for its
+/// child processes, then complete the reads in reverse order.
+fn requests() {
+    let name = pipe_name();
+    let mut ends = [0usize; 80];
     unsafe {
-        let mut pairs = [(0usize, 0usize); 40];
+        let (reads, data) = (
+            (&raw mut READS).cast::<Overlapped>(),
+            (&raw mut DATA).cast::<u8>(),
+        );
+        let event = CreateEventW(0, 1, 0, 0);
+        check(event != 0, 1302);
+        let port = CreateIoCompletionPort(usize::MAX, 0, 0, 1);
+        check(port != 0, 1300);
+        for i in 0..ends.len() {
+            ends[i] = if i % 2 == 0 {
+                let first = if i == 0 { 0x80000 } else { 0 };
+                CreateNamedPipeW(name.as_ptr(), 0x40000003 | first, 0, 40, 4096, 4096, 0, 0)
+            } else {
+                CreateFileW(name.as_ptr(), 0xc0000000, 0, 0, 3, 0x40000000, 0)
+            };
+            check(ends[i] != usize::MAX, 1300 + i as u32);
+            check(
+                CreateIoCompletionPort(ends[i], port, i, 0) == port,
+                1400 + i as u32,
+            );
+        }
+        for i in 0..ends.len() {
+            let done = ReadFile(
+                ends[i],
+                data.add(i),
+                1,
+                core::ptr::null_mut(),
+                reads.add(i) as Handle,
+            );
+            check(done == 0 && GetLastError() == 997, 1500 + i as u32);
+        }
+        for i in (0..ends.len()).rev() {
+            // Bit zero of the event suppresses the packet of the write.
+            let mut write = Overlapped::new(event | 1);
+            let (value, ov) = (i as u8 + 1, (&raw mut write) as Handle);
+            check(
+                WriteFile(ends[i ^ 1], &value, 1, core::ptr::null_mut(), ov) != 0,
+                1600 + i as u32,
+            );
+            let (mut n, mut key, mut ov) = (0u32, 0usize, 0usize);
+            check(
+                GetQueuedCompletionStatus(port, &mut n, &mut key, &mut ov, 1000) != 0
+                    && (n, key) == (1, i)
+                    && ov == reads.add(i) as Handle
+                    && data.add(i).read_volatile() == value,
+                1700 + i as u32,
+            );
+        }
+        for &h in &ends {
+            check(CloseHandle(h) != 0, 1800);
+        }
+        check(CloseHandle(port) != 0 && CloseHandle(event) != 0, 1801);
+    }
+}
+
+fn pipes() {
+    // Only connect after creating our own first instance of this local name.
+    let name = pipe_name();
+    unsafe {
+        let mut pairs = [(0usize, 0usize); 80];
         for (i, pair) in pairs.iter_mut().enumerate() {
             let first = if i == 0 { 0x80000 } else { 0 };
-            let server = CreateNamedPipeW(name.as_ptr(), 3 | first, 0, 40, 4096, 4096, 0, 0);
+            let server = CreateNamedPipeW(name.as_ptr(), 3 | first, 0, 80, 4096, 4096, 0, 0);
             check(server != usize::MAX, 700 + i as u32);
             let client = CreateFileW(name.as_ptr(), 0xc0000000, 0, 0, 3, 0, 0);
             check(client != usize::MAX, 800 + i as u32);
@@ -174,6 +282,7 @@ pub extern "system" fn start() -> ! {
     unsafe {
         // Reuse the pool after the last handle to every port is closed.
         for _ in 0..3 {
+            requests();
             pipes();
             let mut ports = [0usize; 64];
             for (i, slot) in ports.iter_mut().enumerate() {
@@ -209,6 +318,7 @@ pub extern "system" fn start() -> ! {
         ExitProcess(0)
     }
 }
+#[cfg(target_arch = "x86_64")]
 #[unsafe(no_mangle)]
 unsafe extern "C" fn memset(p: *mut c_void, v: i32, n: usize) -> *mut c_void {
     for i in 0..n {

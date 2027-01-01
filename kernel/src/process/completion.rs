@@ -13,12 +13,16 @@ const CANCELLED: u32 = 0xc0000120;
 const CAPACITY: usize = 128;
 pub(super) struct Port {
     owner: Sid,
+    level: u32,
     packets: [[u64; 4]; CAPACITY],
     head: usize,
     len: usize,
     reserved: usize,
 }
 impl Secured for Port {
+    fn write_level(&self) -> u32 {
+        self.level
+    }
     fn descriptor(&self) -> Descriptor<'_> {
         Descriptor {
             owner: self.owner,
@@ -41,7 +45,7 @@ impl Port {
     pub(super) fn queued(&self) -> bool {
         self.len != 0
     }
-    fn push(&mut self, packet: [u64; 4]) -> Result<(), u32> {
+    pub(super) fn push(&mut self, packet: [u64; 4]) -> Result<(), u32> {
         if self.len + self.reserved >= CAPACITY {
             return Err(FULL);
         }
@@ -71,15 +75,17 @@ pub(super) struct Operation {
 }
 pub(super) struct Manager {
     watches: [changes::Watch; 16],
-    files: [Option<Binding>; 128],
-    pub(super) pending: [Option<Operation>; 64],
+    files: [Option<Binding>; 256],
+    // A full table fails reads and writes, which breaks the protocol of a
+    // program that keeps one read pending on each of its pipes.
+    pub(super) pending: [Option<Operation>; 256],
 }
 impl Manager {
     pub(super) const fn new() -> Self {
         Self {
             watches: [const { changes::Watch::new() }; 16],
-            files: [const { None }; 128],
-            pending: [const { None }; 64],
+            files: [const { None }; 256],
+            pending: [const { None }; 256],
         }
     }
     fn socket_id(&self, slot: usize, socket: u64) -> Option<u64> {
@@ -404,6 +410,7 @@ impl World {
         }
     }
     fn open_port(&mut self, slot: usize) -> Result<u32, u32> {
+        let level = self.creator_level(slot);
         let token = self.effective_token(slot).clone();
         let process = self
             .processes
@@ -411,6 +418,7 @@ impl World {
             .unwrap();
         let port = Port {
             owner: token.user(),
+            level,
             packets: [[0; 4]; CAPACITY],
             head: 0,
             len: 0,

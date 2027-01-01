@@ -10,11 +10,15 @@ const MEMORY: u32 = 0xc0000017;
 
 pub(super) struct Request {
     owner: Sid,
+    level: u32,
     _reason: [u16; 128],
     counts: [u32; 4],
     pub(super) state: deados_kernel::power::ExecutionState,
 }
 impl Secured for Request {
+    fn write_level(&self) -> u32 {
+        self.level
+    }
     fn descriptor(&self) -> Descriptor<'_> {
         Descriptor {
             owner: self.owner,
@@ -86,6 +90,7 @@ impl World {
             let token = self.effective_token(slot).clone();
             let request = Request {
                 owner: token.user(),
+                level: self.creator_level(slot),
                 _reason: reason,
                 counts: [0; 4],
                 state: Default::default(),

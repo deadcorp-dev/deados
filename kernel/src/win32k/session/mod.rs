@@ -1335,6 +1335,8 @@ mod tests {
     fn client_dc_keeps_caller_selections_and_retires_with_either_process() {
         session(|gui| {
             let root = window(gui, 1, 0);
+            let slot = gui.index(1, root).unwrap();
+            gui.windows[slot].as_mut().unwrap().own_dc = true;
             let child = gui
                 .create(
                     1,
@@ -1348,11 +1350,28 @@ mod tests {
                     &[],
                 )
                 .unwrap();
-            assert_eq!(gui.acquire_dc(2, child), Err(Error::Owner));
-            assert_eq!(gui.acquire_child_dc(2, 1, root), Err(Error::Owner));
-            assert_eq!(gui.acquire_child_dc(2, 3, child), Err(Error::Owner));
+            assert_eq!(gui.acquire_dc(2, child + 100), Err(Error::Handle));
+            gui.show(1, root, 5).unwrap();
+            gui.present(
+                &mut RecordingScanout::new(),
+                &mut Cursor::new(320, 240).unwrap(),
+            );
+            // Another process neither borrows nor replaces a private DC.
+            let private = gui.acquire_dc(1, root).unwrap();
+            let common = gui.acquire_dc(2, root).unwrap();
+            assert_ne!(gui.acquire_dc(2, root), Ok(common));
+            assert_eq!(gui.acquire_dc(1, root), Ok(private));
+            assert_eq!(gui.pixel(2, common, (1, 1), Some(0x112233)), Ok(0x112233));
+            assert_eq!(gui.pixel(1, private, (1, 1), None), Ok(0x112233));
+            // Only the window's own process can publish its paint directly.
+            assert_eq!(gui.acquire_paint_dc(1, root), Ok(private));
+            assert!(gui.paint_client(1, private).is_some());
+            assert!(gui.paint_client(2, common).is_none());
+            assert_eq!(gui.finish_dc(1, private, true), Ok((true, true)));
+            assert_eq!(gui.release_dc(2, common), Ok(true));
+            assert_eq!(gui.acquire_dc(1, root), Ok(private));
             let own = gui.acquire_dc(1, child).unwrap();
-            let dc = gui.acquire_child_dc(2, 1, child).unwrap();
+            let dc = gui.acquire_dc(2, child).unwrap();
             assert_eq!(gui.window_from_dc(2, dc), Ok(Some(child)));
             assert_eq!(gui.release_dc(1, dc), Err(Error::Owner));
             assert_eq!(gui.text_color(2, dc, 0x123456), Ok(0));
@@ -1361,10 +1380,17 @@ mod tests {
             assert_eq!(gui.publish_blit(2, dc), Ok(true));
             assert_eq!(gui.pixel(1, own, (0, 0), None), Ok(0x332211));
             assert_eq!(gui.pixel(2, dc, (20, 0), Some(0)), Err(Error::Geometry));
+            let corner = Rect {
+                left: 2,
+                top: 2,
+                right: 6,
+                bottom: 6,
+            };
+            assert_eq!(gui.focus_rect(2, dc, corner), Ok(()));
             gui.remove_owner(2);
             assert_eq!(gui.window_from_dc(2, dc), Err(Error::Handle));
             assert_eq!(gui.window_from_dc(1, own), Ok(Some(child)));
-            let other = gui.acquire_child_dc(3, 1, child).unwrap();
+            let other = gui.acquire_dc(3, child).unwrap();
             gui.destroy(1, root).unwrap();
             assert_eq!(gui.release_dc(3, other), Err(Error::Handle));
             assert!(gui.contexts.iter().all(Option::is_none));

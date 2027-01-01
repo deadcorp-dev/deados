@@ -99,6 +99,31 @@ impl OsVersionInfo {
         }
     }
 }
+/// A service that NTDLL itself implements on x64. Its export there is a
+/// system call stub that scripts/runtime.py generates from this declaration,
+/// because native clients read, copy and replace those instructions. Shared
+/// code calls the export, so a replacement also sees the Win32 calls. The
+/// body is the i386 transport.
+macro_rules! native {
+    ($number:literal;
+        pub unsafe extern "system" fn $name:ident($($argument:ident: $kind:ty),* $(,)?) -> i32 $body:block
+    ) => {
+        #[cfg(target_arch = "x86_64")]
+        #[link(name = "ntdll", kind = "raw-dylib")]
+        unsafe extern "system" {
+            #[allow(dead_code)]
+            pub fn $name($($argument: $kind),*) -> i32;
+        }
+        #[cfg(target_arch = "x86")]
+        #[cfg_attr(feature = "exports", unsafe(no_mangle))]
+        pub unsafe extern "system" fn $name($($argument: $kind),*) -> i32 {
+            const SERVICE: u64 = $number;
+            $body
+        }
+    };
+}
+pub(crate) use native;
+
 pub(super) unsafe fn invoke(number: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> i32 {
     unsafe { service(number, &[a, b, c, d, e, f]) as i32 }
 }
@@ -169,7 +194,7 @@ pub unsafe extern "system" fn NtQueryInformationProcess(
     unsafe {
         invoke(
             0x19,
-            process as u64,
+            crate::arch::signed(process),
             class as u64,
             output as u64,
             length as u64,

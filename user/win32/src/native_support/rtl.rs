@@ -1,4 +1,5 @@
 //! Native entry points for the shared process heap and dispatcher.
+use crate::heap::catalog::{HeapCreate, HeapDestroy};
 use crate::*;
 use core::{ffi::c_void, ptr};
 use deados_bindings::{ConditionVariable, InitCallback, InitOnce, SrwLock};
@@ -16,6 +17,50 @@ pub unsafe extern "system" fn RtlSetLastWin32Error(error: u32) {
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn RtlQueryPerformanceCounter(out: *mut i64) -> u32 {
     unsafe { QueryPerformanceCounter(out) as u32 }
+}
+
+/// Caller-supplied storage, locks and tuning parameters are not supported.
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn RtlCreateHeap(
+    flags: u32,
+    base: *mut c_void,
+    reserve: usize,
+    commit: usize,
+    lock: *mut c_void,
+    parameters: *const c_void,
+) -> Handle {
+    const HEAP_GROWABLE: u32 = 2;
+    if !base.is_null() || !lock.is_null() || !parameters.is_null() {
+        return 0;
+    }
+    let maximum = if flags & HEAP_GROWABLE != 0 {
+        0
+    } else {
+        reserve.max(commit).max(1)
+    };
+    unsafe { HeapCreate(flags & !HEAP_GROWABLE, commit, maximum) }
+}
+
+/// Returns NULL on success and the heap otherwise.
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn RtlDestroyHeap(heap: Handle) -> Handle {
+    if unsafe { HeapDestroy(heap) } != 0 {
+        0
+    } else {
+        heap
+    }
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "C" fn _strnicmp(a: *const u8, b: *const u8, count: usize) -> i32 {
+    for index in 0..count {
+        let [a, b] =
+            unsafe { [*a.add(index), *b.add(index)] }.map(|unit| unit.to_ascii_lowercase());
+        if a == 0 || a != b {
+            return i32::from(a) - i32::from(b);
+        }
+    }
+    0
 }
 
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]

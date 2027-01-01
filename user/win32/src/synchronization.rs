@@ -62,8 +62,8 @@ unsafe fn create(
         }
     }
 }
-unsafe fn modify(operation: u64, handle: Handle, amount: i32, previous: *mut i32) -> i32 {
-    let status = unsafe {
+unsafe fn native_modify(operation: u64, handle: Handle, amount: i32, previous: *mut i32) -> i32 {
+    unsafe {
         invoke(
             abi::SYNC_SERVICE,
             operation,
@@ -73,7 +73,10 @@ unsafe fn modify(operation: u64, handle: Handle, amount: i32, previous: *mut i32
             0,
             0,
         )
-    };
+    }
+}
+unsafe fn modify(operation: u64, handle: Handle, amount: i32, previous: *mut i32) -> i32 {
+    let status = unsafe { native_modify(operation, handle, amount, previous) };
     if status < 0 {
         unsafe {
             SetLastError(status_error(status));
@@ -762,6 +765,22 @@ pub unsafe extern "system" fn SignalObjectAndWait(
             return u32::MAX;
         }
         crate::WaitForSingleObjectEx(target, timeout, alertable)
+    }
+}
+
+#[cfg_attr(feature = "exports", unsafe(no_mangle))]
+pub unsafe extern "system" fn NtSignalAndWaitForSingleObject(
+    signal: Handle,
+    target: Handle,
+    alertable: u8,
+    timeout: *const i64,
+) -> i32 {
+    unsafe {
+        let status = native_modify(abi::SYNC_SIGNAL, signal, 1, ptr::null_mut());
+        if status < 0 {
+            return status;
+        }
+        crate::ntdll::NtWaitForSingleObject(target, alertable, timeout)
     }
 }
 

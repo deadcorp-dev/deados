@@ -1833,16 +1833,18 @@ impl<const N: usize> SpaceEditor<'_, '_, '_, '_, N> {
         Ok(true)
     }
 
-    /// Detach a non-executable image page before a data protection change.
-    /// Keep its original access until the entire range can be protected.
-    pub fn detach_image_data(
+    /// Give an immutable image page its own frame before a protection
+    /// change. Keep its original access until the entire range can be
+    /// protected.
+    pub fn detach_image(
         &mut self,
         page: u64,
         writer: &mut impl PageInitializer,
     ) -> Result<(), SpaceError> {
         let index = self.pages.find_index(page).ok_or(SpaceError::NotCommitted)?;
         let mapping = self.pages[index].as_ref().unwrap();
-        if mapping.protection != Protection::Read {
+        let protection = mapping.protection;
+        if protection.writable() || protection == Protection::WriteCopy {
             return Err(SpaceError::Initialization);
         }
         self.validate_mapping(mapping)?;
@@ -1851,11 +1853,11 @@ impl<const N: usize> SpaceEditor<'_, '_, '_, '_, N> {
                 let frame = self.memory.allocate().map_err(SpaceError::Physical)?;
                 let result = writer.copy_shared(frame.address(), shared).and_then(|()| {
                     self.tables
-                        .replace_readonly(page, shared.address(), frame.address())
+                        .replace_image(page, shared.address(), frame.address(), protection)
                         .map_err(SpaceError::Paging)
                 });
                 if let Err(error) = result {
-                    self.memory.release(frame).expect("unpublished image data");
+                    self.memory.release(frame).expect("unpublished image page");
                     return Err(error);
                 }
                 Backing::Pageable(frame)
@@ -1867,10 +1869,12 @@ impl<const N: usize> SpaceEditor<'_, '_, '_, '_, N> {
         let mapping = self.pages[index].as_mut().unwrap();
         match core::mem::replace(&mut mapping.frame, replacement) {
             Backing::ImageShared(shared, _) => {
-                self.memory.release_shared(shared).expect("detached image data");
+                self.memory
+                    .release_shared(shared)
+                    .expect("detached image page");
             }
             Backing::ImagePrivate(frame, _) => mapping.frame = Backing::Pageable(frame),
-            _ => unreachable!("checked immutable data"),
+            _ => unreachable!("checked immutable image"),
         }
         Ok(())
     }
@@ -2577,19 +2581,14 @@ impl<const N: usize> AddressSpace<N> {
             .and_then(|result| result)
             .map_err(SpaceError::Paging)
     }
-    /// Preflight changes to writable image data, including previously
-    /// sealed private pages. Read-only data loans require detachment.
-    /// Reject executable leaves and section views. Caller checks the image reservation.
-    pub fn validate_image_data(&self, base: u64, bytes: u64) -> Result<(), SpaceError> {
+    /// Preflight a protection change inside a loaded image. Every page must
+    /// be committed and belong to the loader, not to a section view.
+    /// Caller checks the image reservation.
+    pub fn validate_image_range(&self, base: u64, bytes: u64) -> Result<(), SpaceError> {
         let end = base.checked_add(bytes).ok_or(SpaceError::Initialization)?;
         for page in (base..end).step_by(4096) {
             let m = self.pages.find(page).ok_or(SpaceError::NotCommitted)?;
-            if m.frame.is_view()
-                || !matches!(
-                    m.protection,
-                    Protection::Read | Protection::ReadWrite | Protection::WriteCopy
-                )
-            {
+            if m.frame.is_view() {
                 return Err(SpaceError::Initialization);
             }
         }
@@ -4546,7 +4545,7 @@ mod tests {
             assert_eq!(writer.copied,1);
             // Sealing a private image page must not change its backing or
             // the other process's copy-on-write alias, with or without paging.
-            a.validate_image_data(base, 4096).unwrap();
+            a.validate_image_range(base, 4096).unwrap();
             a.edit(&mut a_words, 0x800000, &mut memory, &mut cpu, |e| {
                 assert_eq!(e.protect_range(base, 4096, Protection::Read)?, Protection::ReadWrite);
                 Ok(())
@@ -4758,7 +4757,7 @@ mod tests {
         let mut writer = Writer { initialized: 0 };
         let mut a = SpaceBuilder::<4>::new(&mut a_tables, 0x800000, kernel, &mut memory).unwrap();
         a.image_with(&image, &mut writer, with).unwrap();
-        let a = a.seal();
+        let mut a = a.seal();
         let mut b = SpaceBuilder::<4>::new(&mut b_tables, 0x800000, kernel, &mut memory).unwrap().seal();
         b.edit(&mut b_tables, 0x800000, &mut memory, &mut Cpu { refuse: false }, |edit| {
             edit.image_with(&image, &mut writer, with)
@@ -4768,23 +4767,32 @@ mod tests {
         assert_eq!(b.private_page_count(), 0);
         assert_eq!(a.translate(entry, Access::Execute), Some(code.address()));
         assert_eq!(b.translate(entry, Access::Execute), Some(code.address()));
-        assert_eq!(b.validate_image_data(entry, 4096), Err(SpaceError::Initialization));
+        b.validate_image_range(entry, 4096).unwrap();
         assert!(!b.permits(entry, 1, Access::Write));
         assert_eq!(memory.shared_reference_count(&code), Some(3));
         assert_eq!(b.edit(&mut b_tables, 0x800000, &mut memory, &mut Cpu { refuse: false }, |edit|
             edit.protect_range(entry, 4096, Protection::ReadWrite)), Err(SpaceError::Initialization));
         // The data page can be detached without making the loan writable.
         let data = image.base();
-        b.validate_image_data(data, 4096).unwrap();
+        b.validate_image_range(data, 4096).unwrap();
         let before = memory.statistics().free_pages;
-        b.edit(&mut b_tables, 0x800000, &mut memory, &mut Cpu { refuse: false }, |edit| {
-            assert!(edit.detach_image_data(entry, &mut writer).is_err());
-            // Writer defaults to rejecting copies.
-            edit.detach_image_data(data, &mut writer)
-        }).unwrap_err();
+        b.edit(
+            &mut b_tables,
+            0x800000,
+            &mut memory,
+            &mut Cpu { refuse: false },
+            |edit| {
+                // Writer defaults to rejecting copies.
+                assert!(edit.detach_image(entry, &mut writer).is_err());
+                edit.detach_image(data, &mut writer)
+            },
+        )
+        .unwrap_err();
         assert_eq!(memory.statistics().free_pages, before);
         assert_eq!(b.translate(data, Access::Read), Some(header.address()));
         assert_eq!(memory.shared_reference_count(&header), Some(3));
+        assert_eq!(b.translate(entry, Access::Execute), Some(code.address()));
+        assert_eq!(memory.shared_reference_count(&code), Some(3));
         struct CopyData(u64);
         impl PageInitializer for CopyData {
             fn initialize(&mut self, _: u64, _: &[u8]) -> Result<(), SpaceError> {
@@ -4796,9 +4804,14 @@ mod tests {
                 Ok(())
             }
         }
-        b.edit(&mut b_tables, 0x800000, &mut memory, &mut Cpu { refuse: false }, |edit| {
-            edit.detach_image_data(data, &mut CopyData(header.address()))
-        }).unwrap();
+        b.edit(
+            &mut b_tables,
+            0x800000,
+            &mut memory,
+            &mut Cpu { refuse: false },
+            |edit| edit.detach_image(data, &mut CopyData(header.address())),
+        )
+        .unwrap();
         assert!(!b.permits(data, 1, Access::Write));
         assert_eq!(memory.shared_reference_count(&header), Some(2));
         for (next, old) in [(Protection::ReadWrite, Protection::Read),
@@ -4810,6 +4823,42 @@ mod tests {
             assert_ne!(b.translate(data, Access::Read), Some(header.address()));
             assert_eq!(a.translate(data, Access::Read), Some(header.address()));
             assert!(!a.permits(data, 1, Access::Write));
+        }
+        // Detached code keeps running until its protection changes, and the
+        // other address space keeps the original frame.
+        a.edit(
+            &mut a_tables,
+            0x800000,
+            &mut memory,
+            &mut Cpu { refuse: false },
+            |edit| edit.detach_image(entry, &mut CopyData(code.address())),
+        )
+        .unwrap();
+        let detached = a.translate(entry, Access::Execute).unwrap();
+        assert_ne!(detached, code.address());
+        assert!(!a.permits(entry, 1, Access::Write));
+        assert_eq!(memory.shared_reference_count(&code), Some(2));
+        for (next, old) in [
+            (Protection::ReadWrite, Protection::ExecuteRead),
+            (Protection::ExecuteRead, Protection::ReadWrite),
+        ] {
+            let previous = a
+                .edit(
+                    &mut a_tables,
+                    0x800000,
+                    &mut memory,
+                    &mut Cpu { refuse: false },
+                    |edit| edit.protect_range(entry, 4096, next),
+                )
+                .unwrap();
+            assert_eq!(previous, old);
+            assert_eq!(
+                a.permits(entry, 1, Access::Write),
+                next == Protection::ReadWrite
+            );
+            assert_eq!(a.translate(entry, Access::Read), Some(detached));
+            assert_eq!(b.translate(entry, Access::Execute), Some(code.address()));
+            assert!(!b.permits(entry, 1, Access::Write));
         }
         a.retire(&mut memory, &mut Cpu { refuse: false }).unwrap();
         assert_eq!(memory.shared_reference_count(&code), Some(2));

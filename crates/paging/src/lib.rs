@@ -1080,9 +1080,18 @@ impl<'a, T, F: Format> TableBuilder<'a, T, F> {
         self.replace_frame(address, expected, physical, Protection::WriteCopy, Protection::ReadWrite)
     }
 
-    /// Detach a read-only data loan without publishing writable access.
-    pub fn replace_readonly(&mut self, address: u64, expected: u64, physical: u64) -> Result<(), Error> {
-        self.replace_frame(address, expected, physical, Protection::Read, Protection::Read)
+    /// Detach an immutable image loan without publishing writable access.
+    pub fn replace_image(
+        &mut self,
+        address: u64,
+        expected: u64,
+        physical: u64,
+        protection: Protection,
+    ) -> Result<(), Error> {
+        if protection.writable() || protection == Protection::WriteCopy {
+            return Err(Error::Address);
+        }
+        self.replace_frame(address, expected, physical, protection, protection)
     }
 
     fn replace_frame(

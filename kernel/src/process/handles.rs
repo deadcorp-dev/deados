@@ -3,7 +3,7 @@ use super::{HANDLES, World};
 use deados_abi::HandleDuplicate;
 use deados_kernel::{
     memory::UserLayout,
-    objects::{Error, Handle, HandleFlags, HandleTable, ObjectStore, Secured},
+    objects::{Error, Handle, HandleFlags, HandleTable, ObjectStore, Secured, duplicate_access},
 };
 
 const BAD_HANDLE: u32 = 0xc0000008;
@@ -56,10 +56,7 @@ fn duplicate_object<T: Secured, const N: usize>(
         let object = store
             .inspect(source.reference(handle, 0).map_err(object_error)?)
             .map_err(object_error)?;
-        let desired = object
-            .mapping()
-            .map(request.desired_access & !MAXIMUM_ALLOWED);
-        desired
+        duplicate_access(object, request.desired_access & !MAXIMUM_ALLOWED).map_err(object_error)?
             | if request.desired_access & MAXIMUM_ALLOWED != 0 {
                 granted
             } else {
@@ -213,22 +210,29 @@ impl World {
         target: usize,
         request: &HandleDuplicate,
     ) -> Result<Handle, u32> {
+        // A pseudo handle carries full access whatever the caller's token is.
+        fn access<T: Secured>(object: &T, request: &HandleDuplicate) -> Result<u32, u32> {
+            if request.options & SAME_ACCESS != 0 || request.desired_access & MAXIMUM_ALLOWED != 0 {
+                return Ok(object.valid_access());
+            }
+            let access = duplicate_access(object, request.desired_access).map_err(object_error)?;
+            if access & !object.valid_access() != 0 {
+                return Err(ACCESS_DENIED);
+            }
+            Ok(access)
+        }
         let own = self.process_refs[caller].as_ref().unwrap();
         let target = self.process_refs[target].as_ref().unwrap();
-        let token = self.effective_token(caller).clone();
         let flags = HandleFlags {
             inherit: request.inherit != 0,
             protect_close: false,
         };
         let mut book = core::mem::take(self.processes.inspect_mut(target).unwrap().handles_mut());
         let result = if request.source == u64::MAX {
-            let valid = self.processes.inspect(own).unwrap().valid_access();
-            let access = if request.options & SAME_ACCESS != 0 {
-                valid
-            } else {
-                request.desired_access
-            };
-            book.open(&mut self.processes, own, &token, access, flags)
+            access(self.processes.inspect(own).unwrap(), request).and_then(|access| {
+                book.publish(&mut self.processes, own, access, flags)
+                    .map_err(object_error)
+            })
         } else {
             let tid = self.scheduler.current().unwrap();
             let thread = self
@@ -237,26 +241,15 @@ impl World {
                 .flatten()
                 .find(|thread| thread.tid == tid)
                 .expect("current thread owns a thread object");
-            let valid = self
-                .thread_objects
-                .inspect(&thread.reference)
-                .unwrap()
-                .valid_access();
-            let access = if request.options & SAME_ACCESS != 0 {
-                valid
-            } else {
-                request.desired_access
-            };
-            book.open(
-                self.thread_objects,
-                &thread.reference,
-                &token,
-                access,
-                flags,
+            access(self.thread_objects.inspect(&thread.reference).unwrap(), request).and_then(
+                |access| {
+                    book.publish(self.thread_objects, &thread.reference, access, flags)
+                        .map_err(object_error)
+                },
             )
         };
         *self.processes.inspect_mut(target).unwrap().handles_mut() = book;
-        result.map_err(object_error)
+        result
     }
 
     fn write_duplicate(&mut self, slot: usize, output: u64, value: u32) -> Result<(), u32> {
@@ -331,6 +324,50 @@ impl World {
             closed?;
         }
         Ok(())
+    }
+
+    /// Write the handle values of a process as an array of ULONGs, as many as
+    /// fit, and return the written bytes.
+    pub(crate) fn query_handle_table(
+        &mut self,
+        slot: usize,
+        process: u64,
+        output: u64,
+        length: usize,
+    ) -> Result<u32, u32> {
+        const PROCESS_QUERY_INFORMATION: u32 = 0x400;
+        if length < 4 {
+            return Err(0xc0000004);
+        }
+        if output & 3 != 0 {
+            return Err(0x80000002);
+        }
+        self.process_reference(slot, process, PROCESS_DUP_HANDLE)?;
+        let mut next = Handle::from_raw(4);
+        let mut written = 0;
+        loop {
+            let mut chunk = [0u32; 64];
+            let wanted = chunk.len().min(length / 4 - written);
+            let mut count = 0;
+            let target = self.process_reference(slot, process, PROCESS_QUERY_INFORMATION)?;
+            let book = self.processes.inspect(target).unwrap().handles();
+            for handle in book.handles_from(next).take(wanted) {
+                chunk[count] = handle.raw();
+                next = Handle::from_raw(handle.raw() + 4);
+                count += 1;
+            }
+            let address = output + written as u64 * 4;
+            let copied = if count == chunk.len() {
+                self.write(slot, address, &chunk)
+            } else {
+                (0..count).try_for_each(|i| self.write(slot, address + i as u64 * 4, &chunk[i]))
+            };
+            copied.map_err(|()| BAD_ADDRESS)?;
+            written += count;
+            if count < chunk.len() {
+                return Ok(written as u32 * 4);
+            }
+        }
     }
 
     pub(crate) fn query_object(&mut self, slot: usize, raw: u64, output: u64) -> Result<(), u32> {

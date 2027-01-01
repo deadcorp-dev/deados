@@ -14,6 +14,7 @@ const CAPACITY: usize = 4096;
 pub(crate) struct Endpoint {
     channel: Option<usize>,
     writer: bool,
+    level: u32,
 }
 impl Endpoint {
     pub(crate) fn is_null_device(&self) -> bool {
@@ -21,6 +22,9 @@ impl Endpoint {
     }
 }
 impl Secured for Endpoint {
+    fn write_level(&self) -> u32 {
+        self.level
+    }
     fn descriptor(&self) -> Descriptor<'_> {
         Descriptor {
             owner: Sid::LOCAL_SYSTEM,
@@ -167,6 +171,7 @@ fn create(world: &mut World, slot: usize, inherit: bool) -> Result<u64, u32> {
         .ok_or(8u32)?;
     world.streams.buffers[channel].used = 0;
     let token = world.effective_token(slot).clone();
+    let level = world.creator_level(slot);
     let process = world
         .processes
         .inspect_mut(world.process_refs[slot].as_ref().unwrap())
@@ -177,6 +182,7 @@ fn create(world: &mut World, slot: usize, inherit: bool) -> Result<u64, u32> {
         let endpoint = Endpoint {
             channel: Some(channel),
             writer,
+            level,
         };
         let reference = objects.create(endpoint).map_err(|_| 8u32)?;
         let result = book.open(
@@ -214,6 +220,7 @@ fn open_null(world: &mut World, slot: usize, inherit: bool, access: u32) -> Resu
         .create(Endpoint {
             channel: None,
             writer: false,
+            level: 0,
         })
         .map_err(|_| 8u32)?;
     let opened = process.handles_mut().open(

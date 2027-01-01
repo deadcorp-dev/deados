@@ -48,24 +48,16 @@ shared desktop interfaces.
   or return no object. A successful DLL load conveys no trust decision.
 There is no satellite resource merge.
 
-WriteProcessMemory accepts writable regions of the calling process with
-VM operation and write rights. With both rights the creator can also
-supply up to 4096 bytes per request to a child created suspended. The
-range must be writable and non-executable, wholly within the main image,
-the process environment block page or a private startup buffer. With VM
-operation access, VirtualAllocEx admits one such buffer at a time, up to
-64 KiB, with a system-selected address, MEM_COMMIT with or without
-MEM_RESERVE and PAGE_READWRITE. One separate MEM_RESERVE range up to
-64 KiB with PAGE_NOACCESS may coexist with that buffer. The creator
-can commit non-executable zero-filled pages inside this separate
-range and repeat an identical commitment. Committing executable pages
-in another process remains unsupported.
-The reservation never accepts writes or protection changes from another
-process during startup. VirtualFreeEx accepts MEM_RELEASE for either
-entire range. Startup operations require a single initial thread and
-end on the first resume that makes the thread runnable. The child owns
-any remaining reservation. The creator cannot grant the startup buffer
-execute permission while the child is in this state.
+The rights of a process handle alone decide which process a memory call
+may change, whether or not the target has started to run.
+NtWriteVirtualMemory needs PROCESS_VM_WRITE and obeys the target's page
+permissions. WriteProcessMemory also needs PROCESS_VM_OPERATION and
+writes to executable pages that are not writable by changing their
+protection for the duration of the copy. A copy that meets an
+inaccessible page reports the bytes before it. VirtualAllocEx,
+VirtualFreeEx and VirtualProtectEx need PROCESS_VM_OPERATION and apply
+the limits of the local calls to the target, including for executable
+pages. A kernel address fails with error 998, where Windows reports 87.
 
 CreateRemoteThread and CreateRemoteThreadEx accept only the calling process.
 The latter supports an empty list or a single GROUP_AFFINITY attribute.
@@ -608,10 +600,12 @@ The lock budget is 256 pages per process. Discard accepts unlocked, aligned
 read-write private pages and clears their contents while retaining commitment.
 Memory priority hints on new private commitments use a reduced second chance
 for priorities 1 through 3. The lower of process and thread priority applies.
-Dynamic code prohibition is one way and rejects executable private allocations
-and transitions. Shutdown levels order process retirement. There is no retry
-dialog. DeadOS reports an unknown Windows edition and unknown battery and AC
-telemetry. `GetFirmwareType` reports the active BIOS or UEFI boot path.
+Dynamic code prohibition is one way. It rejects executable allocations and
+protection changes that the restricted process makes, in any process. An
+unrestricted process can still make them in a restricted one. Shutdown
+levels order process retirement. There is no retry dialog. DeadOS reports
+an unknown Windows edition and unknown battery and AC telemetry.
+`GetFirmwareType` reports the active BIOS or UEFI boot path.
 Firmware reads expose captured ACPI FACP, APIC, HPET and MCFG tables
 up to 4096 bytes each. Simple power requests retain at most 127 UTF-16 units.
 System and execution requests inhibit system idle, display requests inhibit
@@ -619,10 +613,20 @@ display idle. Away mode and localized resource reasons are unsupported.
 
 Jobs support one membership per process. Children inherit membership.
 IsProcessInJob queries a live process against a specific job or any job.
-The session supports up to 16 jobs. Basic accounting, process IDs, active
-process limits and termination on last handle close are implemented.
+The session supports up to 32 jobs with 24 processes each. Basic
+accounting, process IDs, active process limits and termination on last
+handle close are implemented.
 Lowering an active process limit to zero leaves current members running
-and blocks further admissions.
+and blocks further admissions. A job can report to one completion port.
+It posts new processes, normal and abnormal exits, the last exit and a
+refused process, and drops messages that a full port cannot hold. Exits
+caused by TerminateJobObject are not posted. Processes that are already
+members are announced on association. Closing the last handle to the job
+ends the association. Windows posts more messages than DeadOS when it
+refuses a new child over the limit. Limit violation messages and the
+notification limits remain unsupported. A named job gets the same default
+DACL as a [named mapping](#shared-sections-and-mapped-views).
+CreateJobObject refuses a security descriptor.
 The extended limits support suppression of the unhandled fault dialog
 and process memory limits at least as large as the address-space mapping
 ceiling. Tighter limits, job-wide memory limits, nested jobs, breakaway
@@ -641,8 +645,21 @@ on both native and compatibility address spaces. Neither address space
 uses user shadow stacks. A 16-byte creation policy may explicitly request
 CET_USER_SHADOW_STACKS_ALWAYS_OFF in its second word. The four-byte
 ProcessUserShadowStackPolicy query reports zero flags. Enabling shadow
-stacks or strict mode is unsupported. The dynamic code policy can be set
-separately on a running process.
+stacks or strict mode is unsupported. Other creation mitigations are
+neither reported as available nor accepted.
+
+SetProcessMitigationPolicy supports the dynamic code, strict handle check
+and signature policies on a running process. None can be turned off again.
+The signature policy maps executable images only from the boot volume's
+System32 and SysWOW64, whose files are read-only, and refuses others with
+error 577. DeadOS does not evaluate Authenticode signatures, so neither
+Microsoft nor Store signatures are told apart. Strict handle checks accept
+both flags together. A call that names a handle which is not open then
+raises STATUS_INVALID_HANDLE at its return address. CloseHandle and the
+source of a duplicate only fail, as on Windows. The check covers file,
+memory, section, token, synchronization, wait, process, thread, job and
+completion port services. GUI, registry, socket and device services only
+fail the call.
 
 PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY supports zero and
 PROCESS_CREATION_CHILD_PROCESS_RESTRICTED. The kernel applies the
@@ -1430,7 +1447,12 @@ loads. Selected core contracts use KERNEL32 or installed forwarder DLLs.
 The supported version contracts use VERSION. The registry and security
 base contracts use ADVAPI32. CRT contracts, including the multibyte
 contract, require an available ucrtbase.dll, which the OS does not ship.
-Missing hosts and absent exports fail resolution. The first user-mode
+Missing hosts and absent exports fail resolution. Forwarder DLLs for API
+set contracts in the system directory load even when the caller's token
+cannot open system files, because Windows resolves these names without
+opening a file. Other DLLs need file access. An unqualified name then
+fails with ERROR_ACCESS_DENIED, where Windows reports
+ERROR_MOD_NOT_FOUND. The first user-mode
 entry is the owned NTDLL `DeadosProcessStart` bootstrap, which initializes DLLs
 in dependency order before calling the executable's actual PE entry. This is
 an internal DeadOS loader contract, not an implementation of a differently
@@ -1438,9 +1460,15 @@ shaped Windows entry-point signature. It applies to every admitted NT/Win32
 process, independently of its executable name.
 
 AMD64 NTDLL exposes public functions at executable RVAs in its own PE
-image. Linker-generated thunks import the same implementations from
-deados_runtime.dll. Private DeadOS entry points and the I386 NTDLL
-continue to use PE forwarders.
+image. Services declared with `ntdll::native!` are 16-byte system call
+stubs there: mov r10, rcx; mov eax, number; syscall; ret. They use the
+service numbers of Windows 11 24H2. Programs may read, copy or replace
+these instructions, and the shared providers call the same exports. Each
+argument has the documented type and the kernel ignores the unused half
+of a 32-bit argument. Linker-generated thunks import the other functions
+from deados_runtime.dll. Private DeadOS entry points and the I386 NTDLL
+continue to use PE forwarders. Windows stubs also test a shared flag and
+offer INT 2Eh, which these stubs omit.
 
 The runtime publishes process-local PEB loader lists for the executable
 and DLLs. The load and memory lists follow catalogue order. The initialization
@@ -1745,7 +1773,7 @@ build 26100. DeadOS discards eligible contents immediately and preserves
 commitment, protection and reserved holes. A later fault initializes the
 page from zeros. Applications cannot rely on zero filling on Windows.
 Locked pages, mapped views, overlapping native output fields within the
-reset range and MEM_RESET_UNDO are unsupported.
+reset range, MEM_RESET_UNDO and resets in another process are unsupported.
 
 ReadProcessMemory accepts the current process or a process handle with
 PROCESS_VM_READ. It checks the source range before copying and uses the
@@ -1765,6 +1793,13 @@ pages remain hardware-readable; the requested protection is retained for
 queries. NOACCESS stays committed but has a nonpresent owned hardware leaf.
 The same stopped-root retirement used for unmapping prevents stale AP
 translations after a protection change.
+
+They also change committed pages of a loaded image, including code. Each
+affected page first gets its own frame, so other processes keep the
+original contents. A later change can restore execution. Image pages
+accept PAGE_WRITECOPY and PAGE_EXECUTE_WRITECOPY, but a query reports
+PAGE_READWRITE or PAGE_EXECUTE_READWRITE at once. Windows does so only
+after the first write.
 
 VirtualQuery/VirtualQueryEx and NtQueryVirtualMemory (MemoryBasicInformation)
 return the real free/reserved/committed runs, initial reservation protection,
@@ -1816,12 +1851,17 @@ optional DACL. Self-relative descriptors require an explicit non-null
 DACL and use 32-bit byte offsets on both architectures. They may include
 one 28-byte SACL containing a non-inheriting no-write-up label at
 untrusted, low, medium, high or system integrity, at most the caller's
-integrity. Unlabeled mappings retain the medium write threshold.
+integrity. Without a label the threshold is the creator's integrity, at
+most medium. A caller below low integrity cannot add a name to the object
+namespace.
 The kernel captures and validates up to 512 bytes of ordinary allow and
 deny entries. The initial handle gets its creation grant. Later opens,
 including another create of the same name, check the stored integrity
-threshold and DACL. A present empty ACL denies later mapping access.
-Defaulted DACL inheritance and other SACL policies remain unsupported.
+threshold and DACL. A present empty ACL denies later mapping access. A
+null DACL admits everyone. Without a DACL, a named mapping grants full
+access to SYSTEM, the creator's user and the logon session. An unnamed one
+keeps no list, and its handles carry the access. Other SACL policies
+remain unsupported.
 
 A named section uses the single desktop session's Local namespace
 (unprefixed names are aliases) or the Global namespace; incompatible named
@@ -2449,9 +2489,9 @@ and [VirtualQuery](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi
 Loader rollback, unload and exit return untouched charges, frame loans,
 private PFNs and used slots. Predictive read-ahead is still limited
 to ordinary private VM reservations. Relocation/IAT target pages
-remain eager in loader-bound images, BSS pages remain private on first
-touch, and image VirtualProtect is not implemented. Raw SEC_IMAGE views
-use the original source layout without applying loader patches.
+remain eager in loader-bound images and BSS pages remain private on first
+touch. Raw SEC_IMAGE views use the original source layout without applying
+loader patches. They do not support VirtualProtect.
 The native bootstrap verification path retains its eager mapper.
 
 A clean materialized image leaf retains its original source provenance.
@@ -2600,6 +2640,10 @@ releases allocated strings. Comparisons use counted UTF-16 units with
 optional single-unit uppercasing. NtDuplicateObject uses the same handle
 transfer as DuplicateHandle with OBJ_INHERIT as the supported explicit
 attribute. NtReadVirtualMemory returns the process memory service status.
+NtOpenProcess and NtOpenThread open by CLIENT_ID. NtSetInformationThread
+supports only the impersonation token. NtQueryInformationProcess returns
+the handle values of a process (class 58) for handles with query and
+duplicate rights.
 RtlDosPathNameToNtPathName_U_WithStatus returns a heap-owned name and an
 optional pointer into that name. Relative directory references and NT
 object directory enumeration are unsupported. PathCchCanonicalize uses
@@ -2615,6 +2659,8 @@ HeapCreate, HeapAlloc and HeapReAlloc support HEAP_GENERATE_EXCEPTIONS.
 On allocation failure the provider releases its heap guard before raising
 STATUS_NO_MEMORY. Executable heaps remain unsupported. The provider
 retains internal serialization even when a caller supplies HEAP_NO_SERIALIZE.
+RtlCreateHeap and RtlDestroyHeap use the same heaps. Caller-supplied
+storage, locks and tuning parameters are unsupported.
 HeapLock is recursive per thread and per heap. A contended heap lock spins
 briefly, then waits until its owner releases it. HeapDestroy rejects the
 default heap and releases all segments of a private heap.
@@ -2688,7 +2734,7 @@ GetOverlappedResultEx supports zero, finite and infinite waits on the
 existing file and pipe completions. A zero timeout reports incomplete
 I/O immediately. An expired finite wait reports WAIT_TIMEOUT.
 
-Local named pipes support up to 48 instances per desktop session with
+Local named pipes support up to 96 instances per desktop session with
 same-user access, byte or message mode, synchronous or overlapped I/O,
 transaction replies and handle-specific read modes. The namespace folds
 ASCII case. NtQueryObject reports File and counts handles to each pipe
@@ -2702,11 +2748,16 @@ mode such a write stores what fits. Messages larger than 64 KiB fail.
 A server may supply a self-relative security
 descriptor with default ownership and an ordinary DACL up to 512 bytes.
 The kernel captures this policy for client and additional instance opens.
-Only an absent SACL or a single untrusted label with no policy bits is
-supported. Other mandatory policies, remote paths, impersonation and
-remote collection limits are unavailable.
+Without a descriptor, SYSTEM, Administrators and the creator's user get
+full access and Everyone and Anonymous Logon can read. A descriptor
+without a DACL omits the last two, and a null DACL admits everyone.
+Without a label, writing needs the creator's integrity, at most medium.
+A caller below low integrity cannot add a pipe name. Only an absent SACL
+or a single untrusted label with no policy bits is supported. Other
+mandatory policies, remote paths, impersonation and remote collection
+limits are unavailable.
 
-There are 128 completion ports with 128 packets apiece and 64 outstanding
+There are 128 completion ports with 128 packets apiece and 256 outstanding
 requests per session. A duplicated file end shares its association, key
 and notification flags. A request retains its event until completion or
 cancellation. Bit zero of the event handle suppresses port delivery.
@@ -2816,11 +2867,15 @@ Audible output depends on device and VM settings.
 
 DuplicateHandle creates an independently owned handle to the same object,
 including across live process tables with PROCESS_DUP_HANDLE access. Real
-handles can retain or reduce their access grant. File duplicates share the
-open description and cursor. Current-process and current-thread pseudo
-handles can become real handles. Close-source requests close eligible source
-handles even when the destination is invalid. GetHandleInformation and
-SetHandleInformation expose the inherit and protect-from-close flags.
+handles can retain or reduce their access grant. Requested rights that the
+object's type does not define are left out, and reserved bits are refused.
+Windows can also widen the access of a duplicate after checking the
+object's DACL, which is unsupported. File duplicates share the open
+description and cursor. Current-process and current-thread pseudo handles
+can become real handles with any valid access. Close-source requests close
+eligible source handles even when the destination is invalid.
+GetHandleInformation and SetHandleInformation expose the inherit and
+protect-from-close flags.
 The file service captures OBJECT_ATTRIBUTES and UNICODE_STRING and returns
 file handles and IO_STATUS_BLOCK in the caller's pointer width.
 
@@ -3122,7 +3177,7 @@ trees, custom thread security attributes and fully synchronized CRT
 state remain unsupported.
 DllMain thread notifications and loader serialization follow the module
 loading contract. Initial stack commitments or reservation sizes are supported
-within the bounded stack and mapping capacities (12 live processes, 512
+within the bounded stack and mapping capacities (24 live processes, 512
 total live threads, including one process and thread for the compositor).
 Worker code should use the implemented native/Win32
 memory, file and process/thread contracts; this is not a general thread-safe
@@ -3161,10 +3216,11 @@ loader initialization. Exiting threads discard their queue. Cross-process
 APCs and absolute NT wait times remain outside this profile.
 Synchronization objects accept non-inheritable attributes with no descriptor
 or the same absolute and self-relative policies as shared sections.
-Explicit ordinary DACLs up to 512 bytes are captured at creation. Later
+Explicit ordinary DACLs up to 512 bytes are captured at creation. Objects
+without one get the same default DACL and label as shared sections. Later
 opens and creates by name check the retained integrity threshold and ACL.
-An empty ACL grants no event modification or wait access. Handle inheritance,
-owner overrides and defaulted ACL policies remain unsupported.
+An empty ACL grants no event modification or wait access. Handle inheritance
+and owner overrides remain unsupported.
 
 Waitable timers share the dispatcher store and named-object namespace. They
 support manual and synchronization reset, relative or absolute UTC due times,
@@ -3795,13 +3851,13 @@ Neither provides direct desktop raster access or an associated ICM profile.
 A worker can acquire a client DC on another thread's window in the
 same process, upload packed pixels and release that DC. The caller must
 serialize access and release a common DC on the acquiring thread.
-GetDC also allows a rendering subprocess to draw on a child window
-owned by its direct parent process. This subset requires the default
-interactive desktop, the same user, logon, session and integrity, and
-unfiltered primary tokens. Impersonation, job UI restrictions that
-exclude the target, and private window DCs disallow that path.
-The new common DC and its selections belong to the caller. It retires
-on release, caller exit or target window destruction.
+GetDC also serves windows of other processes on the caller's desktop,
+including top-level and CS_OWNDC windows. As on Windows, the caller's
+token and integrity do not matter. A job with JOB_OBJECT_UILIMIT_HANDLES
+still refuses windows outside the job. The caller always receives a new
+common DC. The DC and its selections belong to the caller. It retires
+on release, caller exit or target window destruction. GetWindowDC and
+DCX_CACHE fail for windows of other processes.
 CS_OWNDC retains one private client DC across GetDC, ReleaseDC and
 paint calls until the HWND is destroyed. Temporary update clips intersect
 the application clip during painting. Releasing a borrowed private DC
@@ -8176,6 +8232,8 @@ caller's own process with query, duplicate and assign-primary rights.
 The child receives a copy of the subject and default DACL. The creator
 receives full initial process and thread handles. Subsequent opens check
 the new descriptors. Cross-account launches remain unsupported.
+A child on the interactive desktop needs at least low integrity. Lower
+tokens fail with ERROR_ACCESS_DENIED there.
 
 The creating thread's effective token must allow the executable open.
 DeadOS captures and binds static dependencies with the image before
@@ -8192,16 +8250,26 @@ Filtered tokens permit privilege removal with TOKEN_ADJUST_PRIVILEGES
 and no previous-state buffer. AdjustTokenPrivileges reports
 ERROR_NOT_ALL_ASSIGNED when a requested privilege was already absent.
 SetTokenInformation supports clearing or replacing the default DACL on
-these tokens with TOKEN_ADJUST_DEFAULT. Ordinary access lists up to
+filtered tokens with TOKEN_ADJUST_DEFAULT. Ordinary access lists up to
 1,024 bytes are copied into kernel storage. An ordinary allow or deny
 entry for OWNER RIGHTS (S-1-3-4) with no ACE flags replaces the implicit
 READ_CONTROL and WRITE_DAC grant to the owner. The access check still
 requires a separate restricting grant on restricted tokens. The desktop
-token starts with no default DACL. TokenIntegrityLevel reports a mandatory label, and
-derived handles with TOKEN_ADJUST_DEFAULT can lower it. The shared
+token's default DACL grants full access to its user and Administrators.
+New processes, their threads and their tokens take their DACL from it. A filtered
+token keeps this list, so a process whose token disables or restricts
+those SIDs cannot open its creator.
+
+TokenIntegrityLevel reports a mandatory label. TOKEN_ADJUST_DEFAULT
+allows lowering it on derived tokens and on the caller's own live token.
+The process, its threads and its token keep their original label, so
+other processes at the new level do not gain access. The shared
 discretionary check limits lower-integrity callers on unlabeled objects
-to read and execute rights. This is a subset of mandatory integrity
-control. Changes to live primary tokens remain unsupported.
+to read and execute rights. Processes and threads also refuse reads from
+below. A lower caller keeps only terminate, limited query and synchronize
+rights on a process that grants them. This is a subset of mandatory
+integrity control. Other changes to live primary tokens, AppContainer and
+the restricting-SID checks of the object namespace remain unsupported.
 CheckTokenMembership with a null token tests the effective user and
 enabled groups, subject to implicit thread token query access. Explicit primary token handles fail with
 ERROR_NO_IMPERSONATION_TOKEN. DuplicateTokenEx with default security
@@ -8220,9 +8288,9 @@ client impersonation over a pipe remain unsupported.
 KERNEL32 owns process-only Toolhelp snapshots (TH32CS_SNAPPROCESS), with
 kernel-retained records, independent enumeration cursors, CloseHandle and
 process-exit cleanup. OpenProcess opens the real live process object with the
-requested rights and the existing access check; inherited handles remain
-unsupported. GetSystemTimes sums the BSP and online AP user, kernel and idle
-intervals in 100-ns units (kernel includes idle). AP user slices and kernel
+requested rights and the existing access check. GetSystemTimes sums the BSP
+and online AP user, kernel and idle intervals in 100-ns units (kernel
+includes idle). AP user slices and kernel
 staging work are accounted separately. Processor counters are totals, not wall time.
 GlobalMemoryStatusEx reports physical RAM and free pages from the allocator;
 commit availability is bounded by admitted RAM and disk commitments and the caller's

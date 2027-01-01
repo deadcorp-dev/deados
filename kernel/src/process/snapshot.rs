@@ -249,26 +249,21 @@ impl World {
         Ok(1)
     }
 
-    fn open_process_by_id(
+    pub(super) fn open_process_by_id(
         &mut self,
         caller: usize,
-        access: u64,
+        access: u32,
         pid: u64,
-        inherit: u64,
+        flags: HandleFlags,
     ) -> Result<u32, u32> {
-        if pid == 0 || pid > u32::MAX as u64 || access > u32::MAX as u64 {
-            return Err(87);
-        }
-        if inherit != 0 {
-            return Err(50);
-        }
+        const INVALID_CID: u32 = 0xc000000b;
         let target = self
             .pids
             .iter()
-            .position(|p| u64::from(*p) == pid)
-            .ok_or(87u32)?;
+            .position(|p| pid != 0 && u64::from(*p) == pid)
+            .ok_or(INVALID_CID)?;
         if self.threads[target].is_none() {
-            return Err(87);
+            return Err(INVALID_CID);
         }
         // The session compositor holds private cross-process snapshots.
         // Foreign handles may query, synchronize or terminate only.
@@ -276,24 +271,18 @@ impl World {
             && self.compositor.channel.owns(self.pids[target])
             && access & !(0x100000 | 0x1000 | 0x400 | 1) != 0
         {
-            return Err(5);
+            return Err(0xc0000022);
         }
         let subject = self.process_refs[caller].as_ref().unwrap();
         let token = self.effective_token(caller).clone();
-        let reference = self.process_refs[target].as_ref().ok_or(87u32)?;
+        let reference = self.process_refs[target].as_ref().ok_or(INVALID_CID)?;
         let mut book = core::mem::take(self.processes.inspect_mut(subject).unwrap().handles_mut());
         let result = book
-            .open(
-                &mut self.processes,
-                reference,
-                &token,
-                access as u32,
-                HandleFlags::default(),
-            )
+            .open(&mut self.processes, reference, &token, access, flags)
             .map(|h| h.raw())
             .map_err(|e| match e {
-                deados_kernel::objects::Error::Capacity => 8u32,
-                _ => 5u32,
+                deados_kernel::objects::Error::Capacity => 0xc000009a,
+                _ => 0xc0000022,
             });
         *self.processes.inspect_mut(subject).unwrap().handles_mut() = book;
         result
@@ -523,7 +512,6 @@ impl World {
                         .map(|_| sid.bytes().len() as u32).map_err(|_| 998u32)
                 }
             }
-            23 => self.open_primary(caller, a, b),
             24 => self.primary_info(caller, a, b),
             33 => self.token_membership(caller, a, b),
             35 => self.filter_primary(caller, a, b),
@@ -534,15 +522,12 @@ impl World {
             40 => self.lower_integrity(caller,a,b),
             41 => self.duplicate_token(caller,a,b,c),
             42 => self.token_kind(caller,a),
-            45 => self.set_thread_token(caller,a,b),
-            46 => self.open_thread_token(caller,a,b,c),
             47 => self.token_statistics(caller,a,b),
             50 => super::tokens::next_luid().and_then(|id| {
                 self.write(caller, a, &id).map(|_| 0).map_err(|_| 998u32)
             }),
             25..=32 | 34 | 43 | 44 => self.user_object(caller, operation, a, b),
             8..=15 | 17..=19 => self.query_catalog(caller, operation, a, b, c),
-            3 => self.open_process_by_id(caller, a, b, c),
             4 | 5 => self.query_accounting(caller, a, b, operation == 5),
             _ => Err(50),
         };

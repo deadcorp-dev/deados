@@ -251,6 +251,8 @@ impl World {
         if request.flags & 4 != 0 {
             self.scheduler.suspend(tid).expect("new suspended thread");
         }
+        // A thread has the label of its process.
+        let level = self.processes.inspect(reference).unwrap().level();
         // The scheduler and the thread object independently retain the process.
         let retained = match self.processes.retain(reference) {
             Ok(reference) => reference,
@@ -263,7 +265,7 @@ impl World {
             id: tid,
             process: retained,
             owner: token.user(),
-            level:token.integrity(),
+            level,
             dacl,
             exit: None,
             priority: 0,
@@ -497,9 +499,6 @@ impl World {
                 {
                     let runtime = self.task_mut(child);
                     runtime.startup_suspended = false;
-                    // The reservation remains owned by the child.
-                    runtime.startup_data = None;
-                    runtime.startup_reservation = None;
                     self.check_startup_imports(child);
                 }
             }

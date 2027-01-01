@@ -20,6 +20,7 @@ mod data_modules;
 #[path = "libraries.rs"]
 mod libraries;
 pub(super) use data_modules::{DATA_MODULES, DataModule};
+pub(super) use libraries::permits_signer;
 #[path = "module_lifecycle.rs"]
 mod lifecycle;
 pub(crate) use lifecycle::Transaction;
