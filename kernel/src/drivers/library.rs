@@ -13,6 +13,7 @@ pub mod ide_protocol;
 pub mod hda_protocol;
 pub mod intel_display_protocol;
 pub mod intel_gigabit_protocol;
+pub mod rtl8139_protocol;
 pub mod cdc_ecm;
 pub mod bluetooth;
 pub mod uvc;

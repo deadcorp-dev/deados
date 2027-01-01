@@ -9,10 +9,11 @@ use core::{
     ptr,
     sync::atomic::{Ordering, fence},
 };
-use deados_kernel::{net::FRAME_BYTES, memory::PhysicalMemory};
+use deados_kernel::{
+    drivers::rtl8139_protocol::{RX_BYTES, ReceiveRing},
+    net::FRAME_BYTES, memory::PhysicalMemory,
+};
 
-const RING: usize = 32768;
-const RX_BYTES: usize = RING + 16 + 2048;
 const TX_BYTES: usize = 1536;
 const TX_SLOTS: usize = 4;
 // Permanently reserved as part of the kernel image, below 4 GiB and
@@ -39,7 +40,7 @@ pub(crate) struct Rtl8139 {
     adapter: Adapter,
     dma: DmaBuffer<Dma>,
     original_command: u16,
-    rx_offset: usize,
+    rx: ReceiveRing,
     next_tx: usize,
     pub(crate) mac: [u8; 6],
     pub(crate) received: u64,
@@ -56,7 +57,7 @@ impl Rtl8139 {
             adapter,
             dma,
             original_command,
-            rx_offset: 0,
+            rx: ReceiveRing::default(),
             next_tx: 0,
             mac: [0; 6],
             received: 0,
@@ -125,8 +126,13 @@ impl Rtl8139 {
                 (tx_bus + (index * TX_BYTES) as u64) as u32,
             );
         }
-        self.rx_offset = 0;
+        // Bus mastering is off, so nothing else writes the buffer.
+        self.clear(0..RX_BYTES);
+        self.rx = ReceiveRing::default();
         self.next_tx = 0;
+        // The receiver starts last. A frame accepted while bus mastering is
+        // off would count as received without reaching the buffer.
+        self.adapter.pci.set_command(self.original_command | 0x405);
         self.w16(0x38, 0xfff0);
         self.w16(0x3e, 0xffff);
         self.w8(0x37, 0x0c);
@@ -134,11 +140,20 @@ impl Rtl8139 {
         // FIFO threshold, unlimited Rx DMA burst; directed + broadcast only.
         self.w32(0x44, (2 << 11) | (1 << 7) | (7 << 8) | (5 << 13) | 0x0a);
         self.w32(0x40, 7 << 8);
-        self.adapter.pci.set_command(self.original_command | 0x405);
         if self.adapter.pci.command() & 5 != 5 || self.r8(0x37) & 0x0c != 0x0c {
             return Err(0xc0000185);
         }
         Ok(())
+    }
+    fn rx_word(&self, offset: usize) -> *mut u32 {
+        assert!(offset % 4 == 0 && offset < RX_BYTES);
+        unsafe { (&raw mut (*self.dma.as_ptr()).rx).cast::<u8>().add(offset).cast() }
+    }
+    // The caller owns these bytes: the device may not write them.
+    fn clear(&self, bytes: core::ops::Range<usize>) {
+        for offset in bytes.step_by(4) {
+            unsafe { ptr::write_volatile(self.rx_word(offset), 0) };
+        }
     }
     pub(crate) fn link(&self) -> bool {
         self.r8(0x58) & 4 == 0
@@ -172,6 +187,12 @@ impl Rtl8139 {
     }
 
     pub(crate) fn receive(&mut self, output: &mut [u8; FRAME_BYTES]) -> Result<Option<usize>, u32> {
+        // The pump polls up to a thousand times a second, and in a VM every
+        // register read is an exit. An empty ring shows in memory.
+        let offset = self.rx.offset();
+        if !self.rx.needs_registers(unsafe { ptr::read_volatile(self.rx_word(offset)) }) {
+            return Ok(None);
+        }
         let interrupt = self.r16(0x3e);
         if interrupt & 0x8050 != 0 {
             // Overflow or PCI error: reset with bus mastering off. Never trust
@@ -192,7 +213,7 @@ impl Rtl8139 {
         let mut header = [0u8; 4];
         unsafe {
             for (i, byte) in header.iter_mut().enumerate() {
-                *byte = ptr::read_volatile(base.add(self.rx_offset + i));
+                *byte = ptr::read_volatile(base.add(offset + i));
             }
         }
         let status = u16::from_le_bytes([header[0], header[1]]);
@@ -210,20 +231,21 @@ impl Rtl8139 {
         if valid {
             fence(Ordering::Acquire);
             unsafe {
-                // rx_offset is four-byte aligned and less than RING. Valid
+                // The offset is four-byte aligned and less than RING. Valid
                 // lengths cannot extend beyond the allocated linear spill.
                 for (i, byte) in output[..length].iter_mut().enumerate() {
-                    *byte = ptr::read_volatile(base.add(self.rx_offset + 4 + i));
+                    *byte = ptr::read_volatile(base.add(offset + 4 + i));
                 }
             }
             self.received = self.received.saturating_add(1);
         } else {
             self.dropped = self.dropped.saturating_add(1);
         }
-        self.rx_offset = (self.rx_offset + 4 + size + 3) & !3;
-        self.rx_offset %= RING;
+        // The packet's bytes stay ours until CAPR moves past them.
+        let (used, pointer) = self.rx.release(size);
+        self.clear(used);
         fence(Ordering::SeqCst);
-        self.w16(0x38, (self.rx_offset as u16).wrapping_sub(16));
+        self.w16(0x38, pointer);
         self.w16(0x3e, interrupt);
         Ok(valid.then_some(length))
     }

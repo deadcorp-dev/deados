@@ -1503,6 +1503,46 @@ passed with and without `trace-vm`, `scripts/verify_sleep.py` with S0 and S3,
 `scripts/verify_chrome.py` with its local page check, and the Setup check on
 the IDE channel. A paging disk was not tested.
 
+### Fewer adapter polls
+
+The RTL8139 driver read two registers on every poll to learn that nothing had
+arrived. It now looks for the next packet's header in the receive ring in
+memory, as described under
+[Initial networking](../HARDWARE.md#initial-networking). Realtek's programming
+guide says that the adapter writes this header after the packet. QEMU writes
+it first, so a header only makes the driver read the registers as before.
+
+QEMU logged every access to the adapter in one Steam start per kernel:
+
+| Accesses to the adapter | Before | After |
+| --- | --- | --- |
+| Receive polls | 30,300 | 450 |
+| Link status, every 50 ms | 1,000 | 900 |
+
+The start did not become measurably faster. It took 34 to 39 seconds in six
+runs of the older kernel and 36 seconds in two runs of the new one, with about
+750,000 port accesses in total. An idle guest on two virtual CPUs makes 260
+port accesses a second instead of 480 to 500. Polls of the keyboard controller
+are now the largest part, about 115 a second.
+
+A test program exchanged data with a server on the host while raw Ethernet
+frames of random sizes filled the ring about 120 times. It ran on one, two and
+four virtual CPUs:
+
+- All TCP data and all ICMP echo replies were correct, and speed and round
+  trip times matched the older kernel's.
+- After bursts of 300 frames, more than the ring holds, both kernels lost one
+  echo and then answered again.
+- The connection came back after the link was down for 1.5 seconds.
+
+The bursts exposed a fault in the first version. After an overflow the driver
+enabled the receiver before bus mastering, so a frame could count as received
+without reaching memory. The older kernel noticed on its next poll. The first
+version needed up to half a second. Bus mastering now comes first.
+
+The provider, process, compositor, sleep and Chrome checks of the previous
+section passed again. Physical RTL8139 adapters were not tested.
+
 ## Interface references
 
 - [GetDC](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getdc),

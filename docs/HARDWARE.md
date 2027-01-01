@@ -2600,6 +2600,11 @@ shared PCI inventory against its SYSTEM-hive service configuration. The
 Rust miniport owns its 32 KiB receive ring and four DMA transmit slots
 allocated through the common pinned DMA pool;
 interrupts remain masked, and the scheduler polls a bounded number of frames.
+An idle poll reads memory instead of the adapter's registers. The adapter
+writes a header in front of each received packet, and the driver keeps the
+rest of the ring zeroed, so a zero header means that nothing has arrived. The
+registers still decide whether a packet is complete, and every 64th idle poll
+reads them to find errors.
 Shutdown disables bus mastering before the device is stopped. The driver is
 optional; machines without a supported adapter still boot.
 
