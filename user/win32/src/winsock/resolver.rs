@@ -77,7 +77,7 @@ pub(super) fn ipv4(name: &[u8], numeric: bool) -> Result<u32> {
         return Err(status as u32);
     }
     loop {
-        unsafe { Sleep(10) };
+        transport::wait_query(token as u32);
         let result = unsafe { crate::arch::service(deados_abi::DNS_SERVICE, &[1, token]) };
         if result & deados_abi::DNS_ADDRESS != 0 {
             return Ok(result as u32);

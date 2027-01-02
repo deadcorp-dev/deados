@@ -1,5 +1,6 @@
 //! Local and adapter-backed IPv4 sockets. Socket handles never alias kernel handles.
 //! Blocking calls release the lock and recheck handles after every wakeup.
+//! While they wait, the kernel watches the streams that they need.
 use crate::*;
 mod address;
 mod catalog;
@@ -35,6 +36,7 @@ static mut READY: ConditionVariable = ConditionVariable { ptr: 0 };
 static mut NET: Net = Net {
     users: 0,
     monitoring: false,
+    activity: 0,
     next: FIRST_SOCKET,
     port: 49152,
     sockets: Vec::new(),
@@ -47,6 +49,8 @@ static mut NET: Net = Net {
 struct Net {
     users: u32,
     monitoring: bool,
+    // The kernel signals this event for the monitor. Zero until it needs one.
+    activity: Handle,
     next: usize,
     port: u16,
     sockets: Vec<Endpoint>,
@@ -328,7 +332,7 @@ fn fail<T>(error: u32, value: T) -> T {
     value
 }
 fn call<T: Copy>(bad: T, f: impl FnMut(&mut Net) -> Result<T>) -> T {
-    wait(bad, Some(0), false, f)
+    wait(bad, Some(0), false, |_, _| {}, f)
 }
 // Only operations already waiting when the probe budget expired see
 // WSAENETRESET. A new request sees a disconnected stream.
@@ -339,16 +343,19 @@ fn initial_result<T>(result: Result<T>) -> Result<T> {
     }
 }
 
+/// Repeat `f` while it returns AGAIN. `streams` names what it waits for.
 fn wait<T: Copy>(
     bad: T,
     timeout: Option<u32>,
     poll: bool,
+    streams: impl Fn(&Net, &mut transport::Waits),
     mut f: impl FnMut(&mut Net) -> Result<T>,
 ) -> T {
     unsafe {
         AcquireSRWLockExclusive(&raw mut LOCK);
         let start = GetTickCount64();
         let mut waiting = false;
+        let mut useless = 0;
         let result = loop {
             if NET.users == 0 {
                 break Err(NOT_STARTED);
@@ -370,19 +377,11 @@ fn wait<T: Copy>(
             }
             waiting = true;
             // A remote process or the NIC can make progress without a local wake.
-            let delay = if (&*(&raw const NET))
-                .sockets
-                .iter()
-                .any(|e| e.stream.is_some())
-            {
-                left.min(10)
-            } else {
-                left
-            };
-            if SleepConditionVariableSRW(&raw mut READY, &raw mut LOCK, delay, 0) == 0
-                && GetLastError() != 1460
-            {
-                break Err(10004);
+            let mut waits = transport::Waits::new();
+            streams(&*(&raw const NET), &mut waits);
+            match waits.rest(left, useless > 1) {
+                Ok(ready) => useless = if ready { useless + 1 } else { 0 },
+                Err(error) => break Err(error),
             }
         };
         ReleaseSRWLockExclusive(&raw mut LOCK);
@@ -560,7 +559,8 @@ pub unsafe extern "system" fn connect(id: usize, addr: *const SockAddrIn, len: i
     } else {
         18000
     };
-    wait(-1, Some(limit), false, |n| {
+    let streams = |n: &Net, w: &mut transport::Waits| w.add(n, id, transport::CONNECTED);
+    wait(-1, Some(limit), false, streams, |n| {
         let a = unsafe { address(addr, len)? };
         let s = n.get(id)?;
         if connecting {
@@ -634,7 +634,8 @@ pub unsafe extern "system" fn connect(id: usize, addr: *const SockAddrIn, len: i
 }
 #[cfg_attr(feature = "exports", unsafe(no_mangle))]
 pub unsafe extern "system" fn accept(id: usize, addr: *mut SockAddrIn, len: *mut i32) -> usize {
-    wait(BAD, timeout(id, false), false, |n| {
+    let streams = |n: &Net, w: &mut transport::Waits| w.add(n, id, transport::READ);
+    wait(BAD, timeout(id, false), false, streams, |n| {
         let l = n.get(id)?;
         if l.backlog == 0 {
             return Err(INVALID);
@@ -698,7 +699,8 @@ pub unsafe extern "system" fn sendto(
     addr: *const SockAddrIn,
     size: i32,
 ) -> i32 {
-    wait(-1, timeout(id, true), false, |n| unsafe {
+    let streams = |n: &Net, w: &mut transport::Waits| w.add(n, id, transport::WRITE);
+    wait(-1, timeout(id, true), false, streams, |n| unsafe {
         sendto_once(n, id, data, len, flags, addr, size)
     })
 }
@@ -797,7 +799,8 @@ pub unsafe extern "system" fn recvfrom(
     addr: *mut SockAddrIn,
     size: *mut i32,
 ) -> i32 {
-    wait(-1, timeout(id, false), false, |n| unsafe {
+    let streams = |n: &Net, w: &mut transport::Waits| w.add(n, id, transport::READ);
+    wait(-1, timeout(id, false), false, streams, |n| unsafe {
         recvfrom_once(n, id, data, len, flags, addr, size)
     })
 }
@@ -835,6 +838,10 @@ unsafe fn recvfrom_once(
         };
         let result = stream.call(op, data as u64, len as u64);
         s.selection.rearm(events::READ);
+        if s.selection.selected() && result != Err(AGAIN) {
+            // Report what is left. The kernel reports only what is new.
+            s.refresh(stream);
+        }
         return result.map(|n| n as i32);
     }
     let Some(p) = s.queue.front_mut() else {
@@ -1029,7 +1036,17 @@ pub unsafe extern "system" fn select(
     };
     let sets = [read, write, except];
     let start = unsafe { GetTickCount64() };
-    wait(-1, ms, true, |n| {
+    // The third set has no stream condition. The monitor signals its errors.
+    let streams = |n: &Net, w: &mut transport::Waits| {
+        for (&set, ready) in sets.iter().zip([transport::READ, transport::WRITABLE]) {
+            if let Some(set) = unsafe { set.as_ref() } {
+                for &id in &set.sockets[..set.count.min(64) as usize] {
+                    w.add(n, id, ready);
+                }
+            }
+        }
+    };
+    wait(-1, ms, true, streams, |n| {
         let mut total = 0;
         let mut any = false;
         let mut keep = [0u64; 3];
@@ -1400,7 +1417,16 @@ pub unsafe extern "system" fn WSAPoll(fds: *mut PollFd, count: u32, timeout: i32
     }
     let ms = u32::try_from(timeout).ok();
     let start = unsafe { GetTickCount64() };
-    wait(-1, ms, true, |net| {
+    let streams = |net: &Net, w: &mut transport::Waits| {
+        for item in unsafe { slice::from_raw_parts(fds, count as usize) } {
+            for (event, ready) in [(0x100, transport::READ), (0x10, transport::WRITABLE)] {
+                if item.events & event != 0 {
+                    w.add(net, item.socket, ready);
+                }
+            }
+        }
+    };
+    wait(-1, ms, true, streams, |net| {
         let mut valid = false;
         let mut ready = 0;
         for i in 0..count as usize {

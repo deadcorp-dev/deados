@@ -30,6 +30,9 @@ fn tcp_service(world: &mut World, slot: usize, frame: &Context) -> Result<u64, u
             .map_err(|_| 10014u32)?;
         return Ok(count as u64);
     }
+    if frame.arg(0) == abi::TCP_WATCH {
+        return world.watch_sockets(slot, frame.arg(2)).map(|()| 0).map_err(|()| 6);
+    }
     let owner = world.pids[slot];
     let now = world.clock.milliseconds();
     let token = frame.arg(1) as u32;
@@ -72,6 +75,10 @@ fn tcp_service(world: &mut World, slot: usize, frame: &Context) -> Result<u64, u
     let index = world.devices.networks.iter().position(|slot| {
         slot.as_ref().is_some_and(|(_, net)| net.ip.client.owns_stream(owner, token))
     }).or_else(|| world.devices.preferred_network()).ok_or(10051u32)?;
+    if matches!(operation, abi::TCP_OPEN | abi::TCP_SEND | abi::TCP_SHUTDOWN | abi::TCP_CLOSE) {
+        // Send the result before this processor halts.
+        world.last_network_service = None;
+    }
     let (_, port) = world.devices.networks[index].as_mut().unwrap();
     let stack = &mut port.ip.client;
     match frame.arg(0) {
@@ -122,7 +129,9 @@ fn tcp_service(world: &mut World, slot: usize, frame: &Context) -> Result<u64, u
             }
             if operation == abi::TCP_RECV {
                 let (_, port) = world.devices.networks[index].as_mut().unwrap();
-                port.ip.client.consume(owner, token, done)?;
+                if port.ip.client.consume(owner, token, done)? {
+                    world.last_network_service = None;
+                }
             }
             Ok(done as u64)
         }
@@ -630,6 +639,13 @@ fn service_call(world: &mut World, mut frame: Context) {
                 world.lab_read(slot, frame.arg(0), frame.arg(1), frame.arg(2), frame.arg(3));
             world.set_result(value.unwrap_or(u64::MAX));
         }
+        abi::TCP_SERVICE if frame.arg(0) == abi::TCP_WAIT => {
+            if let Some(result) =
+                world.wait_streams(slot, frame.arg(1), frame.arg(2), frame.arg(3))
+            {
+                world.set_result(result);
+            }
+        }
         abi::TCP_SERVICE => {
             let result = tcp_service(world, slot, &frame);
             world.set_result(result.unwrap_or_else(|error| abi::TCP_ERROR | u64::from(error)));
@@ -647,6 +663,9 @@ fn service_call(world: &mut World, mut frame: Context) {
                 let index = world.devices.networks.iter().position(|slot| {
                     slot.as_ref().is_some_and(|(_, net)| net.ip.client.owns_lookup(owner, token))
                 }).or_else(|| world.devices.preferred_network()).ok_or(11001u32)?;
+                if frame.arg(0) == 0 {
+                    world.last_network_service = None;
+                }
                 let (_, network) = world.devices.networks[index].as_mut().unwrap();
                 match frame.arg(0) {
                     0 => network.ip.client.lookup(now, owner, token, &name[..frame.arg(3) as usize]).map(|_| 0),

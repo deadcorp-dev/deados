@@ -676,6 +676,40 @@ pub const TCP_KEEPALIVE: u64 = 13;
 pub const TCP_SNAPSHOT: u64 = 14;
 /// Nonzero after the stream token sends short segments at once (TCP_NODELAY).
 pub const TCP_NODELAY: u64 = 15;
+/// Signal an event, whose handle follows an unused token, when a stream of the
+/// calling process changes. The kernel keeps one event for each process, and
+/// signals it at once in case something changed before. It can also signal
+/// without a reason.
+pub const TCP_WATCH: u64 = 16;
+/// Block until one of the entries of a TcpWait holds. Its address is followed
+/// by the number of entries and the size of the word that it names. Return 0
+/// after a change or wake of that word, 1 if an entry holds and 0x102 after
+/// the timeout.
+pub const TCP_WAIT: u64 = 17;
+pub const TCP_WAIT_LIMIT: usize = 64;
+/// An entry has the token in its low half and one or more of these conditions.
+pub const TCP_WAIT_READ: u64 = 1 << 32;
+pub const TCP_WAIT_WRITE: u64 = 1 << 33;
+pub const TCP_WAIT_CONNECTED: u64 = 1 << 34;
+/// The stream failed, its loopback peer is gone, or the token is not valid.
+pub const TCP_WAIT_ERROR: u64 = 1 << 35;
+/// The token belongs to a DNS query, which has ended.
+pub const TCP_WAIT_DNS: u64 = 1 << 36;
+/// The token belongs to a loopback stream.
+pub const TCP_WAIT_LOCAL: u64 = 1 << 37;
+
+#[derive(Clone, Copy, Debug)]
+#[repr(C)]
+pub struct TcpWait {
+    /// A word of user memory, or 0. ADDRESS_WAKE_SERVICE ends the wait, and it
+    /// does not begin unless the word still has the value `seen`.
+    pub address: u64,
+    pub seen: u64,
+    /// Milliseconds, or u64::MAX.
+    pub timeout: u64,
+    pub entries: [u64; TCP_WAIT_LIMIT],
+}
+const _: () = assert!(core::mem::size_of::<TcpWait>() == 24 + 8 * TCP_WAIT_LIMIT);
 pub const TCP_LOCAL_LIMIT: usize = 256;
 pub const TCP_ADAPTER_LIMIT: usize = 8;
 pub const TCP_ENDPOINTS: usize = TCP_LOCAL_LIMIT + NETWORK_LIMIT * TCP_ADAPTER_LIMIT;

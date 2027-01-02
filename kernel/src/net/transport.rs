@@ -62,6 +62,8 @@ struct Lookup {
     answer: Option<Answer>,
     retry: u64,
     deadline: u64,
+    // The owner knows that there is an answer or that none came in time.
+    reported: bool,
 }
 
 impl Lookup {
@@ -147,6 +149,10 @@ pub(super) struct Transport {
     next: usize,
     // Without storage there are only lookups.
     loan: Option<Loan>,
+    /// When the latest frame of a stream or lookup was sent or received.
+    active: u64,
+    // Streams or lookups ended without a word to their owners.
+    lost: bool,
 }
 
 impl Transport {
@@ -156,6 +162,8 @@ impl Transport {
             streams: [const { None }; STREAMS],
             next: 0,
             loan: None,
+            active: 0,
+            lost: false,
         }
     }
 
@@ -165,6 +173,7 @@ impl Transport {
 
     /// End every stream and lookup, for example with the lease.
     pub(super) fn clear(&mut self) {
+        self.lost |= self.lookup.is_some() || self.streams.iter().any(Option::is_some);
         self.lookup = None;
         self.streams = [const { None }; STREAMS];
     }
@@ -178,6 +187,18 @@ impl Transport {
     }
 
     pub(super) fn poll(
+        &mut self,
+        now: u64,
+        mac: Mac,
+        config: Config,
+        out: &mut [u8; FRAME_BYTES],
+    ) -> Option<usize> {
+        let size = self.next_frame(now, mac, config, out)?;
+        self.active = now;
+        Some(size)
+    }
+
+    fn next_frame(
         &mut self,
         now: u64,
         mac: Mac,
@@ -218,15 +239,23 @@ impl Transport {
     }
 
     pub(super) fn receive(&mut self, now: u64, config: Config, ip: &Ipv4<'_>) {
+        let mut ours = false;
         if ip.protocol == 6 {
             for (s, rings) in self.streams() {
-                s.receive(now, config, ip, rings);
+                if s.matches(config, ip) {
+                    s.receive(now, ip.payload, rings);
+                    ours = true;
+                }
             }
         }
         if ip.protocol == 17
             && let Some(q) = &mut self.lookup
         {
             q.receive(config, ip);
+            ours |= q.answer.is_some();
+        }
+        if ours {
+            self.active = now;
         }
     }
 
@@ -252,6 +281,35 @@ impl Client {
     /// Accept stream storage. Connections need it.
     pub fn lend(&mut self, loan: Loan) {
         self.transport.loan = Some(loan);
+    }
+
+    /// Name each process that waits for something which has happened to one of
+    /// its streams or lookups since the last call. None stands for all of them.
+    pub fn changes(&mut self, now: u64, mut wake: impl FnMut(Option<u32>)) {
+        if core::mem::take(&mut self.transport.lost) {
+            wake(None);
+        }
+        for s in self.transport.streams.iter_mut().flatten() {
+            if let Some(owner) = s.take_change() {
+                wake(Some(owner));
+            }
+        }
+        if let Some(q) = &mut self.transport.lookup
+            && !q.reported
+            && (q.answer.is_some() || now >= q.deadline)
+        {
+            q.reported = true;
+            wake(Some(q.owner));
+        }
+    }
+
+    /// How many milliseconds an idle processor may let pass before it looks for
+    /// frames again. An answer is soon found after a short wait, and one that
+    /// takes long is delayed by no more than an eighth of its time.
+    pub fn patience(&self, now: u64) -> Option<u64> {
+        let transport = &self.transport;
+        (transport.lookup.is_some() || transport.streams.iter().any(Option::is_some))
+            .then(|| (now.saturating_sub(transport.active) / 8).max(1))
     }
 
     pub fn release(&mut self, owner: u32) {
@@ -291,6 +349,7 @@ impl Client {
             answer: None,
             retry: 0,
             deadline: now.saturating_add(5000),
+            reported: false,
         });
         Ok(())
     }
@@ -300,6 +359,15 @@ impl Client {
             .lookup
             .as_ref()
             .is_some_and(|q| q.owner == owner && q.token == token)
+    }
+
+    /// Whether `lookup_result` has a result.
+    pub fn lookup_ready(&self, now: u64, owner: u32, token: u32) -> bool {
+        self.transport
+            .lookup
+            .as_ref()
+            .filter(|q| q.owner == owner && q.token == token)
+            .is_none_or(|q| q.answer.is_some() || now >= q.deadline)
     }
 
     pub fn lookup_result(&mut self, now: u64, owner: u32, token: u32) -> Result<Option<Ip>, u32> {

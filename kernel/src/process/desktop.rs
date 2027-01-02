@@ -177,6 +177,7 @@ pub(crate) enum Pending {
         deadline: Option<u64>,
         sequence: u64,
     },
+    Streams(synchronization::StreamWait),
 }
 #[derive(Debug)]
 enum Deferred {
@@ -334,6 +335,14 @@ impl World {
         if !idle || !(480..=abi::AUDIO_FRAMES as u64).contains(&capacity) {
             return Err(());
         }
+        let event = self.event_to_signal(slot, raw)?;
+        self.clear_audio_event(owner, input);
+        self.audio_events[usize::from(input)] = Some(AudioEvent { owner, event, capacity: capacity as u32, next: 0 });
+        Ok(())
+    }
+
+    /// Retain an event that the process may signal.
+    fn event_to_signal(&mut self, slot: usize, raw: u64) -> Result<Reference, ()> {
         let process = self.processes.inspect(self.process_refs[slot].as_ref().unwrap()).unwrap();
         let handle = Handle::from_raw(u32::try_from(raw).map_err(|_| ())?);
         let reference = process.handles().reference(handle, 2).map_err(|_| ())?;
@@ -341,10 +350,46 @@ impl World {
         if state.kind() != deados_kernel::executive::dispatcher::Kind::Event {
             return Err(());
         }
-        let event = self.sync_objects.retain(reference).map_err(|_| ())?;
-        self.clear_audio_event(owner, input);
-        self.audio_events[usize::from(input)] = Some(AudioEvent { owner, event, capacity: capacity as u32, next: 0 });
+        self.sync_objects.retain(reference).map_err(|_| ())
+    }
+
+    /// Signal this event when a stream of the process changes.
+    pub(crate) fn watch_sockets(&mut self, slot: usize, raw: u64) -> Result<(), ()> {
+        let event = self.event_to_signal(slot, raw)?;
+        self.sync_objects.inspect_mut(&event).unwrap().state.set_event(true).unwrap();
+        self.unwatch_sockets(slot);
+        self.socket_events[slot] = Some(event);
         Ok(())
+    }
+
+    fn unwatch_sockets(&mut self, slot: usize) {
+        if let Some(event) = self.socket_events[slot].take() {
+            self.sync_objects.release(event).ok().expect("socket event reference");
+        }
+    }
+
+    /// Wake the programs whose streams or DNS queries changed. The caller
+    /// completes their waits afterward, in the device pass.
+    pub(crate) fn wake_socket_owners(&mut self, now: u64) {
+        let Self { socket_events, socket_changes, sync_objects, pids, devices, loopback, .. } = self;
+        let mut wake = |owner: Option<u32>| {
+            for (slot, (event, &pid)) in socket_events.iter().zip(pids.iter()).enumerate() {
+                if owner.is_some_and(|owner| owner != pid) {
+                    continue;
+                }
+                *socket_changes |= 1 << slot;
+                if let Some(event) = event {
+                    sync_objects.inspect_mut(event).unwrap().state.set_event(true).unwrap();
+                }
+            }
+        };
+        loopback.changes(|owner| wake(Some(owner)));
+        for (_, network) in devices.networks.iter_mut().flatten() {
+            network.ip.client.changes(now, &mut wake);
+        }
+        if core::mem::take(&mut devices.network_lost) {
+            wake(None);
+        }
     }
 
     pub(crate) fn clear_audio_event(&mut self, owner: u32, input: bool) {
@@ -386,10 +431,14 @@ pub(crate) struct World {
     pub(crate) radio: &'static mut Radio,
     pub(crate) stereo: Option<&'static mut Playback>,
     audio_events: [Option<AudioEvent>; 2],
+    socket_events: [Option<Reference>; SLOTS],
+    // A bit for each process whose stream waits must be checked.
+    socket_changes: u32,
     last_input_poll: Option<u64>,
     last_audio_service: Option<u64>,
     recording: bool,
-    last_network_service: Option<u64>,
+    // None asks for a pass at the next kernel entry.
+    pub(crate) last_network_service: Option<u64>,
     last_cache_service: Option<u64>,
     // Performance count at the end of the newest device pass.
     last_pump: u64,
@@ -690,6 +739,8 @@ pub(crate) unsafe fn run(
         radio: unsafe { &mut *(&raw mut RADIO) },
         stereo: Some(unsafe { &mut *(&raw mut STEREO) }),
         audio_events: [None, None],
+        socket_events: [const { None }; SLOTS],
+        socket_changes: 0,
         last_input_poll: None,
         last_audio_service: None,
         recording: false,
@@ -3116,6 +3167,7 @@ impl World {
         }
         self.clear_audio_event(self.pids[slot], false);
         self.clear_audio_event(self.pids[slot], true);
+        self.unwatch_sockets(slot);
         self.stations.exit(slot);
         self.console_detach(slot);
         self.loopback.release(self.pids[slot]);
@@ -3460,6 +3512,7 @@ impl World {
             }
             self.last_network_service = Some(now);
         }
+        self.wake_socket_owners(now);
         // An empty controller read can require a VM exit. Retry on the next
         // millisecond, or immediately if the previous batch was full.
         let now = self.clock.milliseconds();
@@ -3623,6 +3676,7 @@ impl World {
         // task contexts so cancellation cannot strand a reservation.
         let mut reader = None;
         let mut reading = false;
+        let socket_changes = core::mem::take(&mut self.socket_changes);
         for index in 0..THREAD_SLOTS {
             let Some(thread) = self.live_threads[index].as_ref() else {
                 continue;
@@ -3700,6 +3754,13 @@ impl World {
                 }
                 Some(Pending::Address { deadline, .. })
                     if deadline.is_some_and(|end| self.clock.milliseconds() >= end) => 0x102,
+                Some(Pending::Streams(wait)) => {
+                    let changed = socket_changes & 1 << slot != 0;
+                    let Some(status) = self.poll_streams(slot, wait, changed) else {
+                        continue;
+                    };
+                    status
+                }
                 _ => continue,
             };
             self.end_wait(tid, status);
@@ -3927,24 +3988,39 @@ impl World {
     /// Select the BSP's next user context, halting until there is one.
     pub(crate) fn next(held: &mut Held) -> (u64, *const Context, u64) {
         let mut poll = Default::default();
+        // The shorter period that is in effect. Each change takes three port
+        // writes, so it lasts until a thread runs.
+        let mut shortened = None;
         loop {
             let world = held.world();
-            if let Some(selected) = world.select_next() {
+            let selected = world.select_next();
+            if selected.is_some() && shortened.is_some() {
+                arch::timer_period(world.timer_period());
+            }
+            if let Some(selected) = selected {
                 return selected;
             }
             // The polled GPU has no completion IRQ. Only shorten a halt
             // while a frame loan is outstanding, never a user quantum.
+            // Network adapters are polled as well.
             let requested = world.timer_period();
+            let now = world.clock.milliseconds();
+            let network = world.devices.networks.iter().flatten()
+                .filter_map(|(_, network)| network.ip.client.patience(now))
+                .min()
+                .filter(|&ms| ms < requested.into())
+                .map(|ms| ms as u32);
             let wake = world.display.gpu.as_mut()
-                .and_then(|gpu| gpu.idle_period(&mut poll, requested));
-            if let Some(ms) = wake {
-                arch::timer_period(ms);
+                .and_then(|gpu| gpu.idle_period(&mut poll, requested))
+                .into_iter()
+                .chain(network)
+                .min();
+            if wake != shortened {
+                arch::timer_period(wake.unwrap_or(requested));
+                shortened = wake;
             }
             held.idle();
             let world = held.world();
-            if wake.is_some() {
-                arch::timer_period(world.timer_period());
-            }
             world.reap_users();
             world.preempt_users();
             world.account_cpu(1);

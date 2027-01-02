@@ -206,6 +206,13 @@ fn recv(c: &mut Client, owner: u32, token: u32, out: &mut [u8], peek: bool) -> R
     Ok(n)
 }
 
+/// Who has to look at the connections again.
+fn changes(c: &mut Client, now: u64) -> std::vec::Vec<Option<u32>> {
+    let mut owners = std::vec::Vec::new();
+    c.changes(now, |owner| owners.push(owner));
+    owners
+}
+
 fn configured() -> Client {
     let mut client = Client::new(MAC, 3);
     lend(&mut client);
@@ -240,7 +247,10 @@ fn adapter_ownership_is_local_to_a_process_token_and_lease() {
     }
     assert!(!first.owns_lookup(7, 43));
     assert!(!first.owns_stream(7, 42));
+    assert_eq!(changes(&mut first, 1), []);
     first.set_link(1, false);
+    assert_eq!(changes(&mut first, 1), [None]);
+    assert_eq!(changes(&mut first, 1), []);
     assert!(!first.owns_lookup(7, 42));
     assert!(!first.owns_stream(7, 43));
 }
@@ -284,13 +294,28 @@ fn dns_route_checksum_ownership_and_link_loss() {
     frame[size - 1] ^= 1;
     c.receive(3, &frame[..size], &mut out);
     assert_eq!(c.lookup_result(4, 7, 42), Ok(None));
+    assert!(!c.lookup_ready(4, 7, 42));
+    assert_eq!(changes(&mut c, 4), []);
     frame[size - 1] ^= 1;
     c.receive(5, &frame[..size], &mut out);
+    assert_eq!(changes(&mut c, 5), [Some(7)]);
+    assert_eq!(changes(&mut c, 5), []);
+    assert!(c.lookup_ready(5, 7, 42));
+    // There is nothing to wait for.
+    assert!(c.lookup_ready(5, 8, 42) && c.lookup_ready(5, 7, 43));
     assert_eq!(c.lookup_result(6, 8, 42), Err(11002));
     assert_eq!(c.lookup_result(6, 7, 42), Ok(Some([10, 0, 2, 2])));
     c.lookup(7, 7, 42, b"dev.example").unwrap();
     c.set_link(8, false);
     assert_eq!(c.lookup_result(9, 7, 42), Err(11002));
+    // No answer at all.
+    let mut c = configured();
+    c.lookup(0, 7, 42, b"dev.example").unwrap();
+    assert_eq!(changes(&mut c, 4999), []);
+    assert!(!c.lookup_ready(4999, 7, 42));
+    assert_eq!(changes(&mut c, 5000), [Some(7)]);
+    assert!(c.lookup_ready(5000, 7, 42));
+    assert_eq!(c.lookup_result(5000, 7, 42), Err(11002));
 }
 
 fn stream_reply(client: &mut Client, now: u64, local: u16, flags: u8, seq: u32, ack: u32, bytes: &[u8]) {
@@ -379,12 +404,30 @@ fn tcp_keepalive_probes_only_idle_streams_and_expires_after_ten_misses() {
         assert_eq!(&out[38..42], &0u32.to_be_bytes());
         assert_eq!(c.stream_status(5, 9), Ok((0, false, true)));
     }
+    changes(&mut c, due + 45_669);
     assert_eq!(c.poll(due + 45_670, &mut out), None);
     assert_eq!(c.stream_status(5, 9), Err(10052));
+    assert_eq!(changes(&mut c, due + 45_670), [Some(5)]);
     assert_eq!(recv(&mut c, 5, 9, &mut [0], false), Err(10052));
     c.close_stream(due + 45_671, 5, 9).unwrap();
     assert!(!c.port_in_use(local));
     assert_eq!(c.stream_status(5, 9), Err(10057));
+}
+
+#[test]
+fn a_refused_connection_wakes_its_owner() {
+    let mut c = configured();
+    let mut out = [0; FRAME_BYTES];
+    let (_, local) = c.connect(0, 5, 9, ROUTER, 443, u32::MAX).unwrap();
+    assert_eq!(c.poll(0, &mut out), Some(42));
+    let n = arp(&mut out, SERVER_MAC, MAC, ROUTER, MAC, ADDRESS, 2);
+    c.receive(1, &out[..n].to_vec(), &mut out);
+    assert_eq!(c.poll(2, &mut out), Some(58));
+    assert_eq!(c.stream_status(5, 9), Err(10035));
+    assert_eq!(changes(&mut c, 2), []);
+    stream_reply(&mut c, 3, local, 20, 0, 0, b"");
+    assert_eq!(c.stream_status(5, 9), Err(10061));
+    assert_eq!(changes(&mut c, 3), [Some(5)]);
 }
 
 #[test]

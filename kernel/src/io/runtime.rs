@@ -41,6 +41,8 @@ pub(crate) struct Devices {
     pub(crate) storage: DeviceId,
     // USB miniports borrow their controller. Only PCI NICs own a PnP ID.
     pub(crate) networks: [Option<(Option<DeviceId>, Network)>; deados_abi::NETWORK_LIMIT],
+    /// A network left the table with its streams and lookups.
+    pub(crate) network_lost: bool,
     pub(crate) wlan: deados_abi::WlanInventoryV2,
     // Snapshot survives a failed start and teardown of the MMIO owner.
     pub(crate) wlan_lab: deados_abi::WlanLabReportV4,
@@ -245,6 +247,7 @@ impl Devices {
         }
         if let Some(port) = port {
             *port = None;
+            self.network_lost = true;
         }
         self.wlan_ip = None;
         self.wlan_owner = None;
@@ -496,6 +499,7 @@ impl Devices {
             let Some((_, network)) = slot else { continue };
             if let Err(error) = network.pump(now, seed) {
                 let (id, mut network) = slot.take().unwrap();
+                self.network_lost = true;
                 // Detach already unlinked the old queues. A replacement
                 // can be running on the same address by this point.
                 if network.removed() {

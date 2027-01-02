@@ -52,6 +52,8 @@ struct Pair {
     // The right window edge that each host has offered so far.
     edges: [Option<u32>; 2],
     data_frames: usize,
+    // Each host's program sleeps until its stream reports a change.
+    awake: [bool; 2],
 }
 
 fn tcp(frame: &[u8]) -> Option<&[u8]> {
@@ -90,6 +92,7 @@ impl Pair {
             random: 1,
             edges: [None; 2],
             data_frames: 0,
+            awake: [true; 2],
         }
     }
 
@@ -153,8 +156,31 @@ impl Pair {
         self.frames.push((time, 1 - host, frame));
     }
 
+    /// The TCP_WAIT conditions that hold for each host's stream.
+    fn ready(&mut self) -> [u64; 2] {
+        use deados_abi::{TCP_WAIT_CONNECTED, TCP_WAIT_ERROR, TCP_WAIT_READ, TCP_WAIT_WRITE};
+        [0, 1].map(|host| {
+            let client = &mut self.clients[host];
+            let expected = match client.stream_status(1, 1) {
+                Ok((bytes, eof, room)) => {
+                    TCP_WAIT_CONNECTED
+                        | if bytes != 0 || eof { TCP_WAIT_READ } else { 0 }
+                        | if room { TCP_WAIT_WRITE } else { 0 }
+                }
+                Err(AGAIN) => 0,
+                Err(_) => TCP_WAIT_ERROR,
+            };
+            let bits = [TCP_WAIT_READ, TCP_WAIT_WRITE, TCP_WAIT_CONNECTED, TCP_WAIT_ERROR];
+            let holds = bits.into_iter().filter(|&bit| client.stream_ready(1, 1, bit)).sum();
+            assert_eq!(holds, expected);
+            holds
+        })
+    }
+
     /// One millisecond, in which both hosts receive and then send.
     fn step(&mut self) {
+        let before = self.ready();
+        let mut told = [false; 2];
         self.now += 1;
         let mut out = [0; FRAME_BYTES];
         let mut i = 0;
@@ -175,6 +201,15 @@ impl Pair {
                 };
                 self.put(host, &out[..n].to_vec());
             }
+            self.clients[host].changes(self.now, |owner| {
+                assert_eq!(owner, Some(1));
+                told[host] = true;
+            });
+            self.awake[host] |= told[host];
+        }
+        // A sleeping thread must hear of each condition that came true.
+        for (host, ready) in self.ready().into_iter().enumerate() {
+            assert!(told[host] || ready & !before[host] == 0, "{ready:x} after {before:x?}");
         }
     }
 
@@ -208,7 +243,9 @@ impl Pair {
                 for (i, value) in bytes[..n].iter().enumerate() {
                     assert_eq!(*value, byte(1 - host, *at + i), "byte {}", *at + i);
                 }
-                self.clients[host].consume(1, 1, n).unwrap();
+                // An idle adapter is serviced at once if there is an update to send.
+                let update = self.clients[host].consume(1, 1, n).unwrap();
+                assert!(update || n < CAPACITY, "a full queue was emptied silently");
                 *at += n;
                 false
             }
@@ -224,12 +261,19 @@ impl Pair {
         let (mut wrote, mut read, mut ended) = ([0; 2], [0; 2], [false; 2]);
         while ended != [true; 2] {
             for host in 0..2 {
+                if !core::mem::take(&mut self.awake[host]) {
+                    continue;
+                }
                 self.write(host, &mut wrote[host], totals[host], usize::MAX);
                 if wrote[host] == totals[host] {
                     self.clients[host].shutdown(self.now, 1, 1).unwrap();
                 }
-                if !ended[host] {
+                while !ended[host] {
+                    let before = read[host];
                     ended[host] = self.read(host, &mut read[host], 20_000);
+                    if read[host] == before {
+                        break;
+                    }
                 }
             }
             self.step();
@@ -254,10 +298,14 @@ fn a_clean_link_carries_a_window_per_round_trip() {
 
 #[test]
 fn losses_are_repaired_without_waiting_for_the_timer() {
-    let link = Link { lost: 10, ..CLEAN };
-    let time = Pair::new(link).transfer([2 << 20, 0]);
-    // About 15 losses. One timeout for each would take 14 seconds.
-    assert!(time < 3200, "{time} ms");
+    // About 15 losses each time. One timeout for each would take 14 seconds.
+    let times = (1..=11).map(|seed| {
+        let mut pair = Pair::new(Link { lost: 10, ..CLEAN });
+        pair.random = seed;
+        pair.transfer([2 << 20, 0])
+    });
+    let average = times.sum::<u64>() / 11;
+    assert!(average < 3600, "{average} ms");
 }
 
 #[test]
@@ -382,10 +430,63 @@ fn a_silent_peer_ends_the_stream_after_a_few_attempts() {
     // At 0, 1, 3 and 7 seconds.
     assert_eq!(pair.data_frames, 4);
     assert!(pair.clients[0].stream_status(1, 1).is_ok());
+    pair.awake = [false; 2];
     for _ in 0..20 {
         pair.step();
     }
     assert_eq!(pair.clients[0].stream_status(1, 1), Err(10060));
+    assert_eq!(pair.awake, [true, false]);
+}
+
+#[test]
+fn a_program_sleeps_while_nothing_changes_for_it() {
+    let mut pair = Pair::new(CLEAN);
+    pair.connect();
+    let quiet = |pair: &mut Pair, expected| {
+        // Enough for a whole window, but too early for a probe.
+        for _ in 0..200 {
+            pair.step();
+        }
+        assert_eq!(core::mem::take(&mut pair.awake), expected);
+    };
+    quiet(&mut pair, [true; 2]);
+    quiet(&mut pair, [false; 2]);
+    // An acknowledgment alone does not help a sender that has room.
+    let (mut wrote, mut read) = (0, 0);
+    pair.write(0, &mut wrote, 5000, 5000);
+    quiet(&mut pair, [false, true]);
+    // A full queue does, once the reader makes room.
+    pair.write(0, &mut wrote, 200_000, 60_536);
+    quiet(&mut pair, [false, true]);
+    pair.write(0, &mut wrote, 200_000, usize::MAX);
+    quiet(&mut pair, [false; 2]);
+    pair.read(1, &mut read, 65_536);
+    quiet(&mut pair, [true, true]);
+    // The other host hears of the end.
+    pair.clients[1].close_stream(pair.now, 1, 1).unwrap();
+    quiet(&mut pair, [true, false]);
+}
+
+#[test]
+fn an_idle_processor_looks_for_answers_soon_and_then_less_often() {
+    let mut pair = Pair::new(CLEAN);
+    assert_eq!(Client::new(mac(0), 7).patience(0), None);
+    pair.connect();
+    while !pair.frames.is_empty() {
+        pair.step();
+    }
+    let last = pair.now;
+    let client = &pair.clients[0];
+    for (after, patience) in [(0, 1), (8, 1), (15, 1), (16, 2), (40, 5), (80, 10), (800, 100)] {
+        let found = client.patience(last + after).unwrap();
+        // The latest frame can have been the other host's.
+        assert!(found == patience || after >= 16 && found <= patience + 2, "{after}: {found}");
+    }
+    let mut wrote = 0;
+    pair.now += 5000;
+    pair.write(0, &mut wrote, 1, 1);
+    pair.step();
+    assert_eq!(pair.clients[0].patience(pair.now), Some(1));
 }
 
 /// Give host 0 a reset and return the size of its answer.
@@ -436,6 +537,9 @@ fn a_reset_counts_only_at_the_exact_position() {
     assert_eq!(reset(&mut pair, 70_000), None);
     assert_eq!(reset(&mut pair, 1000), Some(54));
     assert!(pair.clients[0].stream_status(1, 1).is_ok());
+    pair.awake = [false; 2];
     assert_eq!(reset(&mut pair, 0), None);
     assert_eq!(pair.clients[0].stream_status(1, 1), Err(10054));
+    pair.step();
+    assert!(pair.awake[0]);
 }

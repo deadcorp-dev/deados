@@ -80,6 +80,15 @@ pub(crate) struct WaitRequest {
     alertable: bool,
     pub(super) deadline: Option<u64>,
 }
+/// A blocked TCP_WAIT.
+#[derive(Debug)]
+pub(crate) struct StreamWait {
+    address: u64,
+    deadline: Option<u64>,
+    sequence: u64,
+    entries: [u64; abi::TCP_WAIT_LIMIT],
+    count: usize,
+}
 impl WaitRequest {
     fn new(count: usize, flags: u64, deadline: Option<u64>) -> Self {
         Self {
@@ -775,6 +784,87 @@ impl World {
             .expect("address wait");
         None
     }
+    /// Park until the waiters of an address are woken or an entry holds.
+    pub(crate) fn wait_streams(
+        &mut self,
+        slot: usize,
+        request: u64,
+        count: u64,
+        bytes: u64,
+    ) -> Option<u64> {
+        let count = count as usize;
+        if count > abi::TCP_WAIT_LIMIT || !matches!(bytes, 4 | 8) {
+            return Some(abi::TCP_ERROR | 10022);
+        }
+        let Ok(request) = self.read::<abi::TcpWait>(slot, request) else {
+            return Some(abi::TCP_ERROR | 10014);
+        };
+        if request.address != 0 {
+            let mut word = [0; 8];
+            if self
+                .capture_user(slot, request.address, &mut word[..bytes as usize])
+                .is_err()
+            {
+                return Some(abi::TCP_ERROR | 10014);
+            }
+            if u64::from_le_bytes(word) != request.seen {
+                return Some(0);
+            }
+        }
+        let now = self.clock.milliseconds();
+        let wait = StreamWait {
+            address: request.address,
+            deadline: (request.timeout != u64::MAX).then(|| now.saturating_add(request.timeout)),
+            sequence: self.address_wait_order,
+            entries: request.entries,
+            count,
+        };
+        if let Some(status) = self.poll_streams(slot, &wait, true) {
+            return Some(status);
+        }
+        let Some(next) = wait.sequence.checked_add(1) else {
+            return Some(abi::TCP_ERROR | 10055);
+        };
+        self.address_wait_order = next;
+        let tid = self.scheduler.current().unwrap();
+        self.scheduler.current_context_mut().unwrap().pending = Some(Pending::Streams(wait));
+        self.scheduler
+            .wait_current(u64::from(tid.raw()))
+            .expect("stream wait");
+        None
+    }
+
+    /// The result of a stream wait that is over. The entries count only if
+    /// something may have changed for them.
+    pub(super) fn poll_streams(
+        &self,
+        slot: usize,
+        wait: &StreamWait,
+        changed: bool,
+    ) -> Option<u64> {
+        let now = self.clock.milliseconds();
+        if changed && wait.entries[..wait.count].iter().any(|&e| self.stream_ready(slot, e, now)) {
+            return Some(1);
+        }
+        wait.deadline.is_some_and(|end| now >= end).then_some(0x102)
+    }
+
+    fn stream_ready(&self, slot: usize, entry: u64, now: u64) -> bool {
+        let (owner, token) = (self.pids[slot], entry as u32);
+        if entry & abi::TCP_WAIT_LOCAL != 0 {
+            return self.loopback.ready(owner, token, entry);
+        }
+        let mut clients = self.devices.networks.iter().flatten().map(|(_, net)| &net.ip.client);
+        if entry & abi::TCP_WAIT_DNS != 0 {
+            clients.all(|client| client.lookup_ready(now, owner, token))
+        } else {
+            match clients.find(|client| client.owns_stream(owner, token)) {
+                Some(client) => client.stream_ready(owner, token, entry),
+                None => entry & abi::TCP_WAIT_ERROR != 0,
+            }
+        }
+    }
+
     pub(crate) fn wake_address(&mut self, slot: usize, address: u64, all: bool) {
         loop {
             let first = self
@@ -788,6 +878,9 @@ impl World {
                         sequence,
                         ..
                     }) if at == address => Some((sequence, t.tid)),
+                    Some(Pending::Streams(ref wait)) if wait.address == address => {
+                        Some((wait.sequence, t.tid))
+                    }
                     _ => None,
                 })
                 .min_by_key(|(sequence, _)| *sequence);

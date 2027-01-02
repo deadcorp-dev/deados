@@ -1,5 +1,6 @@
 //! Adapter and loopback TCP streams. Endpoint aliases share a token.
 use super::*;
+use core::sync::atomic::{AtomicUsize, Ordering};
 use deados_abi as abi;
 
 #[derive(Clone, Copy)]
@@ -123,6 +124,105 @@ impl Stream {
     }
 }
 
+// What a call needs from a stream before it can go on. Each matches the check
+// that the call then makes, or it would never sleep.
+pub(super) const READ: u64 = abi::TCP_WAIT_READ | abi::TCP_WAIT_ERROR;
+pub(super) const WRITE: u64 = abi::TCP_WAIT_WRITE | abi::TCP_WAIT_ERROR;
+pub(super) const WRITABLE: u64 = abi::TCP_WAIT_WRITE;
+pub(super) const CONNECTED: u64 = abi::TCP_WAIT_CONNECTED | abi::TCP_WAIT_ERROR;
+
+/// The streams that one thread waits for.
+pub(super) struct Waits {
+    request: abi::TcpWait,
+    count: usize,
+    // There were more streams than the kernel takes.
+    more: bool,
+}
+
+impl Waits {
+    pub fn new() -> Self {
+        let request = abi::TcpWait {
+            address: 0,
+            seen: 0,
+            timeout: u64::MAX,
+            entries: [0; abi::TCP_WAIT_LIMIT],
+        };
+        Self { request, count: 0, more: false }
+    }
+
+    pub fn add(&mut self, net: &Net, id: usize, ready: u64) {
+        let Some(Stream(token, kind)) = net.get(id).ok().and_then(|s| s.stream) else {
+            return;
+        };
+        let local = if kind == abi::TCP_LOOPBACK { abi::TCP_WAIT_LOCAL } else { 0 };
+        let entry = u64::from(token) | local;
+        let same = |e: &&mut u64| (**e ^ entry) & (abi::TCP_WAIT_LOCAL | 0xffff_ffff) == 0;
+        if let Some(e) = self.request.entries[..self.count].iter_mut().find(same) {
+            *e |= ready;
+        } else if let Some(e) = self.request.entries.get_mut(self.count) {
+            *e = entry | ready;
+            self.count += 1;
+        } else {
+            self.more = true;
+        }
+    }
+
+    fn block(&self) -> u64 {
+        let request = [
+            abi::TCP_WAIT,
+            &raw const self.request as u64,
+            self.count as u64,
+            size_of::<usize>() as u64,
+        ];
+        unsafe { crate::arch::service(abi::TCP_SERVICE, &request) }
+    }
+
+    /// Release LOCK until `signal`, until a stream is ready or for `ms`. Return
+    /// whether a stream was ready. `sample` limits a wait that the streams
+    /// would end at once although the caller cannot go on.
+    pub unsafe fn rest(&mut self, ms: u32, sample: bool) -> Result<bool> {
+        unsafe {
+            if self.count == 0 || self.more || sample {
+                let ms = if self.count == 0 { ms } else { ms.min(10) };
+                let slept = SleepConditionVariableSRW(&raw mut READY, &raw mut LOCK, ms, 0);
+                return if slept != 0 || GetLastError() == 1460 { Ok(false) } else { Err(10004) };
+            }
+            // As SleepConditionVariableSRW does: a wake after this point
+            // changes the word.
+            let word = &raw mut READY.ptr;
+            self.request.address = word as u64;
+            self.request.seen = AtomicUsize::from_ptr(word).load(Ordering::Acquire) as u64;
+            self.request.timeout = if ms == u32::MAX { u64::MAX } else { ms.into() };
+            ReleaseSRWLockExclusive(&raw mut LOCK);
+            let status = self.block();
+            AcquireSRWLockExclusive(&raw mut LOCK);
+            if status & abi::TCP_ERROR != 0 { Err(status as u32) } else { Ok(status == 1) }
+        }
+    }
+}
+
+/// Wait for the end of a DNS query of this process.
+pub(super) fn wait_query(token: u32) {
+    let mut waits = Waits::new();
+    waits.request.entries[0] = u64::from(token) | abi::TCP_WAIT_DNS;
+    waits.count = 1;
+    waits.block();
+}
+
+/// The event that the kernel signals when a stream of this process changes, or
+/// zero.
+fn activity(net: &mut Net) -> Handle {
+    if net.activity == 0 {
+        let event = unsafe { CreateEventW(ptr::null(), 0, 0, ptr::null()) };
+        if event != 0 && Stream(0, 0).call(abi::TCP_WATCH, event as u64, 0).is_err() {
+            unsafe { CloseHandle(event) };
+        } else {
+            net.activity = event;
+        }
+    }
+    net.activity
+}
+
 impl Endpoint {
     pub(super) fn readable(&self) -> bool {
         if let Some(stream) = self.stream {
@@ -164,7 +264,9 @@ pub(super) fn monitor(net: &mut Net) -> Result<()> {
 }
 
 unsafe extern "system" fn pump(_: *mut c_void) -> u32 {
-    while locked(|net| {
+    while let Some(event) = locked(|net| {
+        // First, because a finished transfer can make its socket writable.
+        extended::progress(net);
         let mut active = false;
         let pending = !net.transfers.is_empty();
         for s in &mut net.sockets {
@@ -175,11 +277,14 @@ unsafe extern "system" fn pump(_: *mut c_void) -> u32 {
                 s.refresh(stream);
             }
         }
-        extended::progress(net);
         net.monitoring = active;
-        active
+        active.then(|| activity(net))
     }) {
-        unsafe { Sleep(10) };
+        // Look again twice a second in any case.
+        if event == 0 || unsafe { WaitForSingleObject(event, 500) } == u32::MAX {
+            locked(|net| net.activity = 0);
+            unsafe { Sleep(10) };
+        }
     }
     0
 }
@@ -223,7 +328,9 @@ impl Endpoint {
         if status as u32 != 0 {
             self.selection.notify(events::READ);
         } else if status & abi::TCP_EOF != 0 {
-            self.eof = true;
+            if !core::mem::replace(&mut self.eof, true) {
+                signal();
+            }
             self.selection.notify(events::CLOSE);
         }
     }

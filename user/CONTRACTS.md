@@ -896,8 +896,17 @@ are rejected even with SO_REUSEADDR.
 
 Each direction has a 16 KiB receive queue. Calls may transfer fewer bytes
 than requested. Send shutdown allows queued data to drain before EOF
-and leaves the reverse direction available. Blocking waits and Winsock
-event registrations sample kernel readiness at intervals up to 10 ms.
+and leaves the reverse direction available.
+
+A blocking call sleeps in the kernel until one of its own streams is ready,
+another thread of the process changes a socket, or its timeout ends. A call
+that waits for more than 64 different streams samples them every 10 ms. One
+thread per process delivers WSAEventSelect and WSAAsyncSelect notifications
+and overlapped results when the kernel reports a change. Ending a thread that
+sleeps in a call is safe. Ending or suspending one while it runs inside WS2_32
+can leave the provider's lock held, and then other Winsock calls of the
+process wait.
+
 The process owns up to 256 socket handles before aliases. Its final
 WSACleanup closes its endpoints. Process exit also releases kernel state.
 UDP delivery remains process-local. Readiness sets hold up to 64 sockets.

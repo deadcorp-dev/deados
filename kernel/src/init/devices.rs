@@ -762,6 +762,7 @@ impl Devices {
                 input,
                 storage,
                 networks,
+                network_lost: false,
                 wlan,
                 wlan_startup,
                 wifi_enabled,

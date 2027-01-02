@@ -2650,6 +2650,11 @@ network adapters each have a separate protocol client and IPv4 lease.
 In each pass the scheduler receives up to 16 frames per adapter. It then sends
 up to 16 while the adapter has a free transmit slot. A link loss or
 driver fault on one port preserves the others and their interface indices.
+A pass runs at most once per millisecond, except that a connect, send, close,
+DNS query or window update starts one at once. While a stream or DNS query is
+open, an idle processor looks for frames after an eighth of the time since the
+last one, but at least 1 ms and at most the timer period, which is 10 ms unless
+a program requests less.
 A one-time local gateway echo diagnostic records its actual result in
 the serial log, and the adapter responds to rate-limited
 unicast local-subnet echo requests.

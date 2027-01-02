@@ -98,6 +98,8 @@ pub(super) struct Stream {
     deadline: u64,
     keepalive: Option<KeepAlive>,
     error: u32,
+    // A waiting program could go on since this was last reported.
+    changed: bool,
 }
 
 fn number(bytes: &[u8]) -> u32 {
@@ -149,6 +151,20 @@ impl Stream {
         self.route.learn(ip, mac);
     }
 
+    fn fail(&mut self, error: u32) {
+        self.error = error;
+        self.changed = true;
+    }
+
+    fn writable(&self) -> bool {
+        !self.shutdown && self.send.room() >= WRITABLE
+    }
+
+    /// The owner, if something changed for it since the last call.
+    pub(super) fn take_change(&mut self) -> Option<u32> {
+        core::mem::take(&mut self.changed).then_some(self.owner)
+    }
+
     fn restart_keepalive(&mut self, now: u64) {
         if let Some(timer) = &mut self.keepalive {
             timer.next = now.saturating_add(u64::from(timer.idle_ms));
@@ -169,7 +185,7 @@ impl Stream {
         }
         let pending = self.syn || self.send.pending();
         if pending && now >= self.deadline {
-            self.error = 10060;
+            self.fail(10060);
             return None;
         }
         if self.route.mac == [0; 6] {
@@ -212,7 +228,7 @@ impl Stream {
                 return None;
             }
             if timer.probes == 10 {
-                self.error = 10052; // WSAENETRESET for outstanding operations.
+                self.fail(10052); // WSAENETRESET for outstanding operations.
                 return None;
             }
             timer.probes += 1;
@@ -248,7 +264,7 @@ impl Stream {
             return;
         }
         if flags & RST != 0 {
-            self.error = 10061;
+            self.fail(10061);
             return;
         }
         if flags & (SYN | FIN) != SYN {
@@ -262,22 +278,25 @@ impl Stream {
         self.send.start(now, seq, ack, window, mss, self.attempts > 1);
         self.receive.start(seq.wrapping_add(1));
         self.syn = false;
+        self.changed = true;
     }
 
-    pub(super) fn receive(&mut self, now: u64, c: Config, ip: &Ipv4<'_>, rings: &mut Rings) {
+    /// Whether a packet belongs to this stream and is intact.
+    pub(super) fn matches(&self, c: Config, ip: &Ipv4<'_>) -> bool {
         let p = ip.payload;
         // ARP selects the outbound hop. Replies can arrive through another
         // Ethernet peer, so demultiplex TCP by the address and port pair.
-        if self.error != 0
-            || ip.dst != c.address
-            || ip.src != self.peer
-            || p.len() < 20
-            || be16(p, 0) != Some(self.port)
-            || be16(p, 2) != Some(self.local)
-            || transport_checksum(ip.src, ip.dst, 6, p) != 0
-        {
-            return;
-        }
+        self.error == 0
+            && ip.dst == c.address
+            && ip.src == self.peer
+            && p.len() >= 20
+            && be16(p, 0) == Some(self.port)
+            && be16(p, 2) == Some(self.local)
+            && transport_checksum(ip.src, ip.dst, 6, p) == 0
+    }
+
+    /// Process a segment that `matches` has accepted.
+    pub(super) fn receive(&mut self, now: u64, p: &[u8], rings: &mut Rings) {
         let header = usize::from(p[12] >> 4) * 4;
         if header < 20 || header > p.len() {
             return;
@@ -298,7 +317,7 @@ impl Stream {
             if seq == self.receive.next {
                 // After both FINs nothing is lost (RFC 9293, 3.10.7.4).
                 if !(self.finished && self.receive.eof) {
-                    self.error = 10054;
+                    self.fail(10054);
                 }
             } else if admitted {
                 self.receive.owe();
@@ -318,6 +337,7 @@ impl Stream {
             return;
         }
         self.restart_keepalive(now);
+        let before = (self.receive.next, self.writable());
         if advance >= 0 {
             let window = u16::from_be_bytes([p[14], p[15]]).into();
             let fin_sent = self.send.fin;
@@ -331,6 +351,7 @@ impl Stream {
             self.finished |= fin_sent && !self.send.fin;
         }
         self.receive.accept(&mut rings.receive, seq, data, fin);
+        self.changed |= before != (self.receive.next, self.writable());
     }
 
     /// A router reported that a packet of this stream did not fit into `mtu`.
@@ -449,6 +470,7 @@ impl Client {
             deadline: now.saturating_add(PATIENCE),
             keepalive: None,
             error: 0,
+            changed: false,
         });
         Ok((c.address, local))
     }
@@ -506,8 +528,28 @@ impl Client {
         Ok((
             s.receive.used,
             s.receive.eof,
-            !s.shutdown && s.send.room() >= WRITABLE,
+            s.writable(),
         ))
+    }
+
+    /// Whether one of the TCP_WAIT conditions in `wanted` holds. `changes`
+    /// reports whenever this could have become true.
+    pub fn stream_ready(&self, owner: u32, token: u32, wanted: u64) -> bool {
+        use deados_abi::{TCP_WAIT_CONNECTED, TCP_WAIT_ERROR, TCP_WAIT_READ, TCP_WAIT_WRITE};
+        let mut streams = self.transport.streams.iter().flatten();
+        let holds = match streams.find(|s| s.owned(owner) && s.token == token) {
+            Some(s) if s.error == 0 => {
+                if s.syn {
+                    return false;
+                }
+                let read = s.receive.used != 0 || s.receive.eof;
+                TCP_WAIT_CONNECTED
+                    | if read { TCP_WAIT_READ } else { 0 }
+                    | if s.writable() { TCP_WAIT_WRITE } else { 0 }
+            }
+            _ => TCP_WAIT_ERROR,
+        };
+        holds & wanted != 0
     }
 
     /// How much `send` accepts now.
@@ -546,14 +588,15 @@ impl Client {
         Ok(s.receive.read(&rings.receive, skip, out))
     }
 
-    /// Drop bytes that `peek` has returned.
-    pub fn consume(&mut self, owner: u32, token: u32, count: usize) -> Result<(), u32> {
+    /// Drop bytes that `peek` has returned. Returns whether the peer should
+    /// hear about the space.
+    pub fn consume(&mut self, owner: u32, token: u32, count: usize) -> Result<bool, u32> {
         let (s, _) = self.open_stream(owner, token)?;
         if count > s.receive.used {
             return Err(10022);
         }
         s.receive.consume(count, s.send.mss);
-        Ok(())
+        Ok(s.receive.acks != 0)
     }
 
     pub fn shutdown(&mut self, now: u64, owner: u32, token: u32) -> Result<(), u32> {

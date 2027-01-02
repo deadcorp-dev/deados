@@ -35,6 +35,7 @@ struct Socket {
     limit: usize,
     fin: bool,
     reset: bool,
+    changed: bool,
 }
 impl Socket {
     const EMPTY: Self = Self {
@@ -50,6 +51,7 @@ impl Socket {
         limit: 0,
         fin: false,
         reset: false,
+        changed: false,
     };
 }
 
@@ -60,6 +62,8 @@ pub struct Loopback<const N: usize = { abi::TCP_LOCAL_LIMIT }, const CAP: usize 
     data: [[u8; CAP]; N],
     last: u32,
     ephemeral: u16,
+    // Some socket has `changed` set.
+    changed: bool,
 }
 impl<const N: usize, const CAP: usize> Loopback<N, CAP> {
     pub const fn empty() -> Self {
@@ -69,6 +73,24 @@ impl<const N: usize, const CAP: usize> Loopback<N, CAP> {
             data: [[0; CAP]; N],
             last: 0,
             ephemeral: 0,
+            changed: false,
+        }
+    }
+
+    /// A program that waits for socket `i` could go on.
+    fn change(&mut self, i: usize) {
+        self.sockets[i].changed = true;
+        self.changed = true;
+    }
+
+    /// Name the owner of each socket that changed since the last call.
+    pub fn changes(&mut self, mut wake: impl FnMut(u32)) {
+        if core::mem::take(&mut self.changed) {
+            for s in &mut self.sockets {
+                if core::mem::take(&mut s.changed) {
+                    wake(s.owner);
+                }
+            }
         }
     }
     fn find(&self, token: u32) -> Option<usize> {
@@ -201,8 +223,19 @@ impl<const N: usize, const CAP: usize> Loopback<N, CAP> {
             return Err(INVALID);
         }
         let i = self.index(owner, token)?;
-        self.sockets[i].limit = limit.min(CAP);
+        self.resize(i, |s| s.limit = limit.min(CAP));
         Ok(())
+    }
+
+    /// Change a receive queue, and tell a peer that waited for space in it.
+    fn resize(&mut self, i: usize, change: impl FnOnce(&mut Socket)) {
+        let s = &mut self.sockets[i];
+        let full = s.bytes >= s.limit;
+        change(s);
+        let (room, peer) = (s.bytes < s.limit, s.peer);
+        if full && room && let Some(j) = self.find(peer) {
+            self.change(j);
+        }
     }
     fn queued(&self, token: u32) -> impl Iterator<Item = &Socket> {
         self.sockets.iter().filter(move |s| s.listener == token)
@@ -216,11 +249,12 @@ impl<const N: usize, const CAP: usize> Loopback<N, CAP> {
         if client.backlog != 0 || dst >> 48 != 0 || dst as u8 != 127 || port(dst) == 0 {
             return Err(INVALID);
         }
-        let l = *self
+        let index = self
             .sockets
             .iter()
-            .find(|s| s.backlog != 0 && matches(s.local, dst))
+            .position(|s| s.backlog != 0 && matches(s.local, dst))
             .ok_or(10061u32)?;
+        let l = self.sockets[index];
         if self.queued(l.token).count() >= l.backlog {
             return Err(10061);
         }
@@ -236,6 +270,8 @@ impl<const N: usize, const CAP: usize> Loopback<N, CAP> {
         self.sockets[i].peer = self.sockets[j].token;
         self.sockets[i].local = src;
         self.sockets[i].remote = dst;
+        self.change(index);
+        self.change(i);
         Ok(())
     }
     pub fn accept(&mut self, owner: u32, token: u32, wait_data: bool) -> Result<u32> {
@@ -272,6 +308,23 @@ impl<const N: usize, const CAP: usize> Loopback<N, CAP> {
         }
         Ok(status)
     }
+    /// Whether one of the TCP_WAIT conditions in `wanted` holds. `changes`
+    /// reports whenever this could have become true.
+    pub fn ready(&self, owner: u32, token: u32, wanted: u64) -> bool {
+        let holds = match self.status(owner, token) {
+            Ok(status) => {
+                let read = status as u32 != 0 || status & abi::TCP_EOF != 0;
+                let s = self.index(owner, token).map(|i| self.sockets[i]);
+                let alone = s.is_ok_and(|s| s.remote != 0 && self.find(s.peer).is_none());
+                abi::TCP_WAIT_CONNECTED
+                    | if read { abi::TCP_WAIT_READ } else { 0 }
+                    | if status & abi::TCP_WRITABLE != 0 { abi::TCP_WAIT_WRITE } else { 0 }
+                    | if alone { abi::TCP_WAIT_ERROR } else { 0 }
+            }
+            Err(_) => abi::TCP_WAIT_ERROR,
+        };
+        holds & wanted != 0
+    }
     pub fn send(&mut self, owner: u32, token: u32, input: &[u8]) -> Result<usize> {
         let s = self.sockets[self.index(owner, token)?];
         if s.remote == 0 {
@@ -291,6 +344,9 @@ impl<const N: usize, const CAP: usize> Loopback<N, CAP> {
         self.data[j][tail..tail + first].copy_from_slice(&input[..first]);
         self.data[j][..len - first].copy_from_slice(&input[first..len]);
         dst.bytes += len;
+        if len != 0 {
+            self.change(j);
+        }
         Ok(len)
     }
     pub fn recv(&mut self, owner: u32, token: u32, out: &mut [u8], peek: bool) -> Result<usize> {
@@ -308,8 +364,10 @@ impl<const N: usize, const CAP: usize> Loopback<N, CAP> {
         out[..first].copy_from_slice(&self.data[i][s.head..s.head + first]);
         out[first..len].copy_from_slice(&self.data[i][..len - first]);
         if !peek {
-            s.head = (s.head + len) % CAP;
-            s.bytes -= len;
+            self.resize(i, |s| {
+                s.head = (s.head + len) % CAP;
+                s.bytes -= len;
+            });
         }
         Ok(len)
     }
@@ -319,6 +377,9 @@ impl<const N: usize, const CAP: usize> Loopback<N, CAP> {
             return Err(NOT_CONNECTED);
         }
         self.sockets[i].fin = true;
+        if let Some(j) = self.find(self.sockets[i].peer) {
+            self.change(j);
+        }
         Ok(())
     }
     fn retire(&mut self, i: usize, reset: bool) {
@@ -326,6 +387,7 @@ impl<const N: usize, const CAP: usize> Loopback<N, CAP> {
         if let Some(j) = self.find(old.peer) {
             self.sockets[j].peer = 0;
             self.sockets[j].reset = reset;
+            self.change(j);
         }
     }
     fn drop_socket(&mut self, i: usize) {
@@ -356,6 +418,7 @@ impl<const N: usize, const CAP: usize> Loopback<N, CAP> {
 
 #[cfg(test)]
 mod tests {
+    extern crate std;
     use super::*;
     type Net = Loopback<8, 8>;
     const SERVER: u32 = 17;
@@ -427,6 +490,115 @@ mod tests {
         let local = n.bind_available(CLIENT, address(LOCAL, 49152), 8, free).unwrap();
         assert_eq!(n.adapter_port(CLIENT, local), Err(10049));
     }
+    fn woken(n: &mut Net) -> std::vec::Vec<u32> {
+        let mut owners = std::vec::Vec::new();
+        n.changes(|owner| owners.push(owner));
+        owners
+    }
+
+    #[test]
+    fn each_change_wakes_the_process_that_can_go_on() {
+        let mut n = Net::empty();
+        let l = listener(&mut n);
+        assert_eq!(woken(&mut n), []);
+        let c = dial(&mut n);
+        assert_eq!(woken(&mut n), [SERVER, CLIENT]);
+        assert_eq!(woken(&mut n), []);
+        // AcceptEx can wait for data on a connection that is still queued.
+        n.send(CLIENT, c, b"12").unwrap();
+        assert_eq!(woken(&mut n), [SERVER]);
+        let s = n.accept(SERVER, l, true).unwrap();
+        let mut buf = [0; 8];
+        n.recv(SERVER, s, &mut buf, false).unwrap();
+        assert_eq!(woken(&mut n), []);
+        // Space counts only after the queue was full.
+        n.send(CLIENT, c, b"12345678").unwrap();
+        assert_eq!(n.send(CLIENT, c, b"9"), Err(AGAIN));
+        assert_eq!(woken(&mut n), [SERVER]);
+        n.recv(SERVER, s, &mut buf, true).unwrap();
+        assert_eq!(woken(&mut n), []);
+        n.recv(SERVER, s, &mut buf[..1], false).unwrap();
+        assert_eq!(woken(&mut n), [CLIENT]);
+        n.recv(SERVER, s, &mut buf[..1], false).unwrap();
+        assert_eq!(woken(&mut n), []);
+        n.set_limit(SERVER, s, 4).unwrap();
+        assert_eq!(woken(&mut n), []);
+        n.set_limit(SERVER, s, 8).unwrap();
+        assert_eq!(woken(&mut n), [CLIENT]);
+        n.shutdown(SERVER, s).unwrap();
+        assert_eq!(woken(&mut n), [CLIENT]);
+        n.release(CLIENT);
+        assert_eq!(woken(&mut n), [SERVER]);
+        // A listener resets the connections that it never accepted.
+        dial(&mut n);
+        woken(&mut n);
+        n.close(SERVER, l).unwrap();
+        assert_eq!(woken(&mut n), [CLIENT]);
+    }
+
+    #[test]
+    fn a_sleeping_thread_hears_of_each_condition_that_comes_true() {
+        const BITS: [u64; 3] = [abi::TCP_WAIT_READ, abi::TCP_WAIT_WRITE, abi::TCP_WAIT_ERROR];
+        let holds = |n: &Net, owner, token| -> u64 {
+            BITS.into_iter().filter(|&bit| n.ready(owner, token, bit)).sum()
+        };
+        let mut n = Net::empty();
+        let mut random = 1u32;
+        // Owner, token and the conditions that hold.
+        let mut sockets = std::vec::Vec::<(u32, u32, u64)>::new();
+        let mut seen = [0; 3];
+        for _ in 0..50_000 {
+            let mut roll = |limit: usize| {
+                random ^= random << 13;
+                random ^= random >> 17;
+                random ^= random << 5;
+                random as usize % limit
+            };
+            let owner = [SERVER, CLIENT][roll(2)];
+            let some = (!sockets.is_empty()).then(|| roll(sockets.len()));
+            let (user, token, _) = some.map_or((owner, 0, 0), |i| sockets[i]);
+            let size = 1 + roll(8);
+            let mut buffer = [0; 8];
+            let action = roll(40);
+            let mut new = None;
+            // Most attempts are for a socket in another state, and fail.
+            let _ = match action {
+                0..4 => n.bind(owner, address(0, 0), 8).map(|t| new = Some((owner, t, 0))).is_ok(),
+                4 | 5 => {
+                    let bound = n.bind(owner, address(0, 1234), 8);
+                    bound.map(|t| n.listen(owner, t, 2).map(|()| new = Some((owner, t, 0)))).is_ok()
+                }
+                6..14 => n.connect(user, token, address(LOCAL, 1234)).is_ok(),
+                14..18 => n.accept(user, token, size > 4).map(|t| new = Some((user, t, 0))).is_ok(),
+                18..27 => n.send(user, token, &buffer[..size]).is_ok(),
+                27..36 => n.recv(user, token, &mut buffer[..size], size == 3).is_ok(),
+                36 => n.set_limit(user, token, size).is_ok(),
+                37 => n.shutdown(user, token).is_ok(),
+                38 => n.close(user, token).is_ok(),
+                _ if size == 1 => {
+                    n.release(owner);
+                    true
+                }
+                _ => false,
+            };
+            if let Some((owner, token, _)) = new {
+                sockets.push((owner, token, holds(&n, owner, token)));
+            }
+            let told = woken(&mut n);
+            sockets.retain(|&(owner, token, _)| n.status(owner, token) != Err(10038));
+            for (owner, token, before) in &mut sockets {
+                let after = holds(&n, *owner, *token);
+                let risen = after & !*before;
+                assert!(risen == 0 || told.contains(owner), "{action}: {risen:x}");
+                for (count, bit) in seen.iter_mut().zip(BITS) {
+                    *count += u32::from(risen & bit != 0);
+                }
+                *before = after;
+            }
+        }
+        assert!(seen.iter().all(|&count| count > 200), "{seen:?}");
+    }
+
     #[test]
     fn process_ownership_and_exit() {
         let mut n = Net::empty();
